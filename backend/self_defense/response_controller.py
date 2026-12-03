@@ -371,6 +371,14 @@ class AutonomousResponseController:
         from backend.self_defense.intelligence_guard import intelligence_guard
         return intelligence_guard.is_safe_mode_active()
 
+    def reset_for_test(self):
+        """Helper to reset internal test state and clear containment store."""
+        self._automated_blocks_suspended = False
+        from backend.self_defense.intelligence_guard import intelligence_guard
+        intelligence_guard.deactivate_safe_mode_for_test()
+        if hasattr(self, "containment_manager") and hasattr(self.containment_manager, "_containment_store"):
+            self.containment_manager._containment_store.clear()
+
     # ==========================================================================
     # 3. Authorized Sensor Recovery
     # ==========================================================================

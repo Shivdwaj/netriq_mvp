@@ -192,9 +192,9 @@ class SensorTrustEngine:
                 if len(state.heartbeat_intervals) > 10:
                     state.heartbeat_intervals = state.heartbeat_intervals[-10:]
 
-                # Check missed heartbeat
+                # Check missed heartbeat (clamp expected floor to 1.0s to avoid sub-millisecond timer jitter)
                 expected_interval = (
-                    statistics.mean(state.heartbeat_intervals[:-1])
+                    max(statistics.mean(state.heartbeat_intervals[:-1]), 1.0)
                     if len(state.heartbeat_intervals) > 2
                     else DEFAULT_EXPECTED_INTERVAL_SECONDS
                 )

@@ -477,11 +477,11 @@ async def test_containment_state_persists_across_backend_restart(mock_db):
 
 
 @pytest.mark.asyncio
-async def test_all_containment_and_recovery_operations_have_sealed_audit_proof(mock_db, alert_sink):
+async def test_all_containment_and_recovery_operations_have_sealed_audit_proof(mock_db, alert_sink, tmp_path):
     """Every containment and recovery action creates cryptographically verified sealed audit records."""
-    from backend.self_defense.audit_ledger import CryptographicallySealedAuditLedger
+    from backend.self_defense.audit_ledger import CryptographicallySealedAuditLedger, ExternalAnchorStore
 
-    ledger = CryptographicallySealedAuditLedger()
+    ledger = CryptographicallySealedAuditLedger(anchor_store=ExternalAnchorStore(tmp_path / "anchors.jsonl"))
     controller = AutonomousResponseController(
         audit_ledger_instance=ledger,
         alert_sinks=[alert_sink],
