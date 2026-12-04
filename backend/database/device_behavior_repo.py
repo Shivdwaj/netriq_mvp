@@ -162,5 +162,20 @@ class DeviceBehaviorRepository(BaseRepository):
             }
         )
 
+    async def update_by_mac(self, mac: str, updates: Dict[str, Any]) -> None:
+        """Updates arbitrary behavioral profile fields keyed by uppercase MAC."""
+        mac_clean = mac.upper()
+        payload = dict(updates)
+        payload.setdefault("updated_at", time.time())
+        await self.collection.update_one({"mac": mac_clean}, {"$set": payload})
+
+    async def add_allowed_destination(self, mac: str, destination_ip: str) -> None:
+        """Adds a destination IP to the device's allowed destinations set without duplication."""
+        mac_clean = mac.upper()
+        await self.collection.update_one(
+            {"mac": mac_clean},
+            {"$addToSet": {"network_policy.allowed_destinations": destination_ip}},
+        )
+
 device_behaviors_repo = DeviceBehaviorRepository()
 

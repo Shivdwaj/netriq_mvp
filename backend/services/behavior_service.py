@@ -147,11 +147,7 @@ class BehaviorEngine:
         # If clean and normal: dynamically learn the destination into allowed whitelist
         if dst_ip and not is_internal_ip(dst_ip):
             try:
-                # Add to set without duplication
-                await device_behaviors_repo.collection.update_one(
-                    {"mac": mac},
-                    {"$addToSet": {"network_policy.allowed_destinations": dst_ip}}
-                )
+                await device_behaviors_repo.add_allowed_destination(mac, dst_ip)
             except Exception:
                 pass
 

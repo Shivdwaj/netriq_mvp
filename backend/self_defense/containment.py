@@ -186,29 +186,30 @@ class SensorContainmentManager:
             # 2. Database Update (Fail-Closed: NEVER swallow DB failure)
             repo = self._get_repo()
             update_success = False
+            stage1_updates = {
+                "status": "quarantined",
+                "is_active": False,
+                "quarantined_at": now,
+                "quarantine_reason": trigger_reason,
+                "trust_score": trust_score,
+            }
             try:
-                if hasattr(repo, "collection") and hasattr(repo.collection, "update_one"):
+                if hasattr(repo, "update_sensor_fields"):
+                    update_success = await repo.update_sensor_fields(
+                        sensor_id=sensor_id,
+                        updates=stage1_updates,
+                        tenant_id=tenant_id,
+                    )
+                elif hasattr(repo, "collection") and hasattr(repo.collection, "update_one"):
                     res = await repo.collection.update_one(
                         {"sensor_id": sensor_id, "tenant_id": tenant_id},
-                        {"$set": {
-                            "status": "quarantined",
-                            "is_active": False,
-                            "quarantined_at": now,
-                            "quarantine_reason": trigger_reason,
-                            "trust_score": trust_score,
-                        }}
+                        {"$set": stage1_updates}
                     )
                     update_success = res.modified_count > 0 or getattr(res, "matched_count", 0) > 0 or hasattr(repo.collection, "_docs")
                 elif hasattr(repo, "update"):
                     update_success = await repo.update(
                         {"sensor_id": sensor_id, "tenant_id": tenant_id},
-                        {
-                            "status": "quarantined",
-                            "is_active": False,
-                            "quarantined_at": now,
-                            "quarantine_reason": trigger_reason,
-                            "trust_score": trust_score,
-                        }
+                        stage1_updates,
                     )
                 else:
                     update_success = True
@@ -240,10 +241,13 @@ class SensorContainmentManager:
                 # Rollback database update on audit failure
                 logger.critical(f"[SensorContainment] FAIL-CLOSED: Audit append failed for Stage 1 on {sensor_id}: {ae}. Enforcing rollback.")
                 try:
-                    if hasattr(repo, "collection") and hasattr(repo.collection, "update_one"):
+                    rollback_updates = {"status": "active", "is_active": True}
+                    if hasattr(repo, "update_sensor_fields"):
+                        await repo.update_sensor_fields(sensor_id, rollback_updates, tenant_id=tenant_id)
+                    elif hasattr(repo, "collection") and hasattr(repo.collection, "update_one"):
                         await repo.collection.update_one(
                             {"sensor_id": sensor_id, "tenant_id": tenant_id},
-                            {"$set": {"status": "active", "is_active": True}}
+                            {"$set": rollback_updates}
                         )
                 except Exception:
                     pass
@@ -345,26 +349,24 @@ class SensorContainmentManager:
 
             # 3. Database Update for Revocation (Fail-Closed)
             repo = self._get_repo()
+            stage2_updates = {
+                "status": "revoked",
+                "is_active": False,
+                "revoked_at": now_stage2,
+                "revocation_reason": confirmation_reason,
+            }
             try:
-                if hasattr(repo, "collection") and hasattr(repo.collection, "update_one"):
+                if hasattr(repo, "update_sensor_fields"):
+                    await repo.update_sensor_fields(sensor_id, stage2_updates, tenant_id=tenant_id)
+                elif hasattr(repo, "collection") and hasattr(repo.collection, "update_one"):
                     await repo.collection.update_one(
                         {"sensor_id": sensor_id, "tenant_id": tenant_id},
-                        {"$set": {
-                            "status": "revoked",
-                            "is_active": False,
-                            "revoked_at": now_stage2,
-                            "revocation_reason": confirmation_reason,
-                        }}
+                        {"$set": stage2_updates}
                     )
                 elif hasattr(repo, "update"):
                     await repo.update(
                         {"sensor_id": sensor_id, "tenant_id": tenant_id},
-                        {
-                            "status": "revoked",
-                            "is_active": False,
-                            "revoked_at": now_stage2,
-                            "revocation_reason": confirmation_reason,
-                        }
+                        stage2_updates,
                     )
             except Exception as dbe:
                 logger.critical(f"[SensorContainment] FAIL-CLOSED: DB revocation update failed for {sensor_id}: {dbe}")

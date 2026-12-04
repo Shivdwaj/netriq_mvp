@@ -13,33 +13,19 @@ router = APIRouter(prefix="/history", tags=["history"])
 @router.get("/threats", response_model=List[RawLog], dependencies=[Depends(require_permission(Capabilities.VIEW_SMART_SUMMARY))])
 async def get_raw_logs(req: Request, query: LogQuery = Depends()):
     try:
-        filters = {}
-        if query.severity and query.severity.upper() != "ALL":
-            filters["severity"] = query.severity.lower()
-        if query.search:
-            s = query.search.strip()
-            filters["$or"] = [
-                {"src_ip": {"$regex": s, "$options": "i"}},
-                {"dst_ip": {"$regex": s, "$options": "i"}},
-                {"prediction": {"$regex": s, "$options": "i"}},
-            ]
-        elif query.ip:
-            filters["$or"] = [
-                {"src_ip": query.ip.strip()},
-                {"dst_ip": query.ip.strip()},
-            ]
-        else:
-            if query.src_ip:
-                filters["src_ip"] = query.src_ip.strip()
-            if query.dst_ip:
-                filters["dst_ip"] = query.dst_ip.strip()
-        if query.start_time is not None:
-            filters.setdefault("timestamp", {})["$gte"] = query.start_time
-        if query.end_time is not None:
-            filters.setdefault("timestamp", {})["$lte"] = query.end_time
-
         role = get_request_role(req)
-        results = await history_service.get_raw_logs(role=role, filters=filters, limit=query.limit, skip=query.offset)
+        results = await history_service.search_raw_logs(
+            role=role,
+            severity=query.severity,
+            search=query.search,
+            ip=query.ip,
+            src_ip=query.src_ip,
+            dst_ip=query.dst_ip,
+            start_time=query.start_time,
+            end_time=query.end_time,
+            limit=query.limit,
+            skip=query.offset,
+        )
         return [RawLog(**item) for item in results]
     except Exception as e:
         logger.error(f"Failed to retrieve logs: {e}", exc_info=True)
@@ -51,9 +37,9 @@ async def clear_all_threat_logs():
     """Clears old threat logs so the system only reflects fresh live flows."""
     try:
         from backend.database.collections import threats_repo
-        res = await threats_repo.collection.delete_many({})
-        logger.info(f"Cleared {res.deleted_count} threat logs from MongoDB.")
-        return {"status": "success", "deleted_count": res.deleted_count}
+        deleted_count = await threats_repo.clear_all()
+        logger.info(f"Cleared {deleted_count} threat logs.")
+        return {"status": "success", "deleted_count": deleted_count}
     except Exception as e:
         logger.error(f"Failed to clear threat logs: {e}", exc_info=True)
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Failed to clear threat logs: {str(e)}")

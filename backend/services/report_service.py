@@ -1,5 +1,5 @@
 import time
-from typing import Dict, Any, List, Tuple
+from typing import Dict, Any, List, Tuple, Optional
 from backend.utils.logger import get_logger
 from backend.auth.roles import Role
 from backend.database.collections import reports_repo, threats_repo

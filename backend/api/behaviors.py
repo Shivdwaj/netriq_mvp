@@ -80,10 +80,7 @@ async def update_device_policy(mac: str, req: UpdateProfilePolicyReq):
             net_pol["forbidden_ports"] = req.forbidden_ports
         updates["network_policy"] = net_pol
 
-        await device_behaviors_repo.collection.update_one(
-            {"mac": mac.upper()},
-            {"$set": updates}
-        )
+        await device_behaviors_repo.update_by_mac(mac, updates)
         # Invalidate in-memory engine cache so new policy takes effect immediately
         behavior_engine._profile_cache.pop(mac.upper(), None)
         if "current_ip" in doc:
@@ -195,11 +192,8 @@ async def receive_agent_heartbeat(payload: AgentHeartbeatReq):
                 violations=violations
             )
 
-        # Update MongoDB document
-        await device_behaviors_repo.collection.update_one(
-            {"mac": mac},
-            {"$set": agent_fields}
-        )
+        # Update behavior profile
+        await device_behaviors_repo.update_by_mac(mac, agent_fields)
 
         # Check if SOC Admin has quarantined this device
         is_quar = (profile.get("status") == "QUARANTINED")

@@ -136,8 +136,9 @@ class SensorTrustEngine:
                 "trust_state": state.model_dump(),
                 "updated_at": state.updated_at,
             }
-            # Update sensor record by composite or sensor_id
-            if hasattr(repo, "collection") and hasattr(repo.collection, "update_one"):
+            if hasattr(repo, "upsert_trust_state"):
+                await repo.upsert_trust_state(state.sensor_id, state.tenant_id, payload)
+            elif hasattr(repo, "collection") and hasattr(repo.collection, "update_one"):
                 await repo.collection.update_one(
                     {"sensor_id": state.sensor_id, "tenant_id": state.tenant_id},
                     {"$set": payload},

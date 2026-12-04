@@ -155,7 +155,9 @@ class SensorRecoveryManager:
             update_doc["api_key_hash"] = recovery_request.new_api_key_hash
 
         try:
-            if hasattr(repo, "collection") and hasattr(repo.collection, "update_one"):
+            if hasattr(repo, "update_sensor_fields"):
+                await repo.update_sensor_fields(sensor_id, update_doc, tenant_id=tenant_id)
+            elif hasattr(repo, "collection") and hasattr(repo.collection, "update_one"):
                 await repo.collection.update_one(
                     {"sensor_id": sensor_id, "tenant_id": tenant_id},
                     {"$set": update_doc}

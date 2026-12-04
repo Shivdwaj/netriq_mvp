@@ -100,11 +100,8 @@ async def ingest_endpoint_telemetry(payload: EndpointTelemetryReq):
                 violations=violations
             )
 
-        # 5. Update MongoDB profile
-        await device_behaviors_repo.collection.update_one(
-            {"mac": mac},
-            {"$set": agent_fields}
-        )
+        # 5. Update behavior profile
+        await device_behaviors_repo.update_by_mac(mac, agent_fields)
 
         is_quar = (profile.get("status") == "QUARANTINED")
         quar_reason = profile.get("quarantine_reason", "Quarantined by SOC Admin")

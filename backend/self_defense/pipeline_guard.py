@@ -243,8 +243,42 @@ class PipelineIntegrityGuard:
 
         composite_key = f"{tenant_id}:{sensor_id}"
         repo = self._get_repo()
-        collection = repo.collection
         now = get_utc_now_timestamp()
+
+        if hasattr(repo, "advance_sequence"):
+            status, current_last_seq = await repo.advance_sequence(
+                tenant_id=tenant_id,
+                sensor_id=sensor_id,
+                sequence=sequence,
+                timestamp=timestamp,
+                now_ts=now,
+            )
+            if status == "duplicate":
+                logger.warning(f"[PipelineGuard] Replay attack detected: duplicate sequence={sequence} for {composite_key}")
+                raise ReplaySequenceError(
+                    f"Duplicate sequence number {sequence} rejected: batch has already been processed (anti-replay)."
+                )
+            if status == "out_of_order":
+                logger.warning(f"[PipelineGuard] Out-of-order sequence={sequence} < current={current_last_seq} for {composite_key}")
+                raise ReplaySequenceError(
+                    f"Out-of-order sequence {sequence} rejected: current committed sequence is {current_last_seq}."
+                )
+            if status == "race_conflict":
+                logger.warning(f"[PipelineGuard] Concurrent race detected: atomic CAS failed for sequence={sequence} on {composite_key}")
+                raise ReplaySequenceError(
+                    f"Atomic sequence update failed for sequence {sequence}: concurrent publisher advanced the sequence."
+                )
+            gap = sequence - current_last_seq
+            gap_detected = (sequence > 1 if current_last_seq == 0 else gap > self.max_allowed_gap)
+            gap_size = (sequence - 1 if current_last_seq == 0 else gap - 1) if gap_detected else 0
+            if gap_detected and current_last_seq > 0:
+                logger.warning(
+                    f"[PipelineGuard] Sequence gap detected for {composite_key}: "
+                    f"jumped from {current_last_seq} to {sequence} (gap={gap-1} batches)."
+                )
+            return gap_detected, gap_size
+
+        collection = repo.collection
 
         # Step 1: Query current sequence record
         existing = await collection.find_one({"_id": composite_key})

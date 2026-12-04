@@ -136,21 +136,12 @@ class CorrelationEngine:
         try:
             now = time.time()
             cutoff = now - max(self.window_seconds * 2, 7200.0)
-            filter_q: Dict[str, Any] = {
-                "status": {"$in": ["new", "investigating", "open", "in_progress"]},
-                "updated_at": {"$gte": cutoff},
-                "$or": [{"src_ip": key}, {"affected_assets": key}]
-            }
-            if tenant_id and tenant_id != "global":
-                filter_q["tenant_id"] = tenant_id
-
-            active_incidents = await incidents_repo.list(
-                filter_query=filter_q,
-                limit=1,
-                sort_by=[("updated_at", -1)]
+            inc = await incidents_repo.find_active_for_device(
+                device_key=key,
+                cutoff_ts=cutoff,
+                tenant_id=tenant_id,
             )
-            if active_incidents:
-                inc = active_incidents[0]
+            if inc:
                 tracker.active_incident_id = inc.get("id") or str(inc.get("_id", ""))
                 # Rehydrate recent evidence events from incident
                 for ev in inc.get("evidence", []):

@@ -257,14 +257,8 @@ class IncidentService:
             updates["closed_by"] = user
             updates["resolution_notes"] = resolution_notes or reason
 
-        # Push audit history atomically into MongoDB
-        await incidents_repo.collection.update_one(
-            {"_id": incidents_repo._parse_id(incident_id)},
-            {
-                "$set": updates,
-                "$push": {"audit_history": audit_entry}
-            }
-        )
+        # Push audit history atomically via repository
+        await incidents_repo.update_with_audit(incident_id, updates, audit_entry)
 
         logger.info(f"[IncidentManagement] Incident {incident_id} status changed from {curr_status} -> {norm_new_status} by {user}")
         return await self.get_required(incident_id, tenant_id=tenant_id)
@@ -306,13 +300,7 @@ class IncidentService:
             "reason": reason or f"Assigned to {assigned_to}"
         }
 
-        await incidents_repo.collection.update_one(
-            {"_id": incidents_repo._parse_id(incident_id)},
-            {
-                "$set": updates,
-                "$push": {"audit_history": audit_entry}
-            }
-        )
+        await incidents_repo.update_with_audit(incident_id, updates, audit_entry)
 
         logger.info(f"[IncidentManagement] Incident {incident_id} assigned to {assigned_to} by {user}")
         return await self.get_required(incident_id, tenant_id=tenant_id)
@@ -348,16 +336,7 @@ class IncidentService:
             "reason": "Investigation note recorded"
         }
 
-        await incidents_repo.collection.update_one(
-            {"_id": incidents_repo._parse_id(incident_id)},
-            {
-                "$set": {"updated_at": now, "notes": content}, # maintain legacy notes string
-                "$push": {
-                    "investigation_notes": note_entry,
-                    "audit_history": audit_entry
-                }
-            }
-        )
+        await incidents_repo.add_note_with_audit(incident_id, now, content, note_entry, audit_entry)
 
         logger.info(f"[IncidentManagement] Note added to Incident {incident_id} by {author}")
         return await self.get_required(incident_id, tenant_id=tenant_id)
@@ -390,12 +369,10 @@ class IncidentService:
             "reason": reason
         }
 
-        await incidents_repo.collection.update_one(
-            {"_id": incidents_repo._parse_id(incident_id)},
-            {
-                "$set": {"severity": norm_sev, "updated_at": now},
-                "$push": {"audit_history": audit_entry}
-            }
+        await incidents_repo.update_with_audit(
+            incident_id,
+            {"severity": norm_sev, "updated_at": now},
+            audit_entry,
         )
 
         logger.info(f"[IncidentManagement] Incident {incident_id} severity changed from {old_severity} to {norm_sev} by {user}")
@@ -427,16 +404,7 @@ class IncidentService:
             "reason": reason or "Forensic evidence attached"
         }
 
-        await incidents_repo.collection.update_one(
-            {"_id": incidents_repo._parse_id(incident_id)},
-            {
-                "$set": {"updated_at": now},
-                "$push": {
-                    "evidence": evidence_item,
-                    "audit_history": audit_entry
-                }
-            }
-        )
+        await incidents_repo.attach_evidence_with_audit(incident_id, now, evidence_item, audit_entry)
 
         logger.info(f"[IncidentManagement] Evidence attached to Incident {incident_id} by {user}")
         return await self.get_required(incident_id, tenant_id=tenant_id)

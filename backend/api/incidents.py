@@ -236,10 +236,11 @@ async def get_incident_events(incident_id: str, req: Request):
         event_ids = [l["event_id"] for l in links if l.get("event_id")]
         events_by_id = {}
         if event_ids:
-            raw_events = await network_events_repo.list_by_tenant(
+            raw_events = await network_events_repo.list_by_field_in(
                 tenant_id=tenant_id,
-                filter_query={"event_id": {"$in": event_ids}},
-                limit=100
+                field="event_id",
+                values=event_ids,
+                limit=100,
             )
             events_by_id = {e.get("event_id"): e for e in raw_events}
 
@@ -281,9 +282,9 @@ async def clear_all_incidents():
     """Wipes historical test incident records so the live SOC console starts completely fresh."""
     try:
         from backend.database.collections import incidents_repo
-        res = await incidents_repo.collection.delete_many({})
-        logger.info(f"Cleared {res.deleted_count} historical incidents from MongoDB.")
-        return {"status": "success", "deleted_count": res.deleted_count}
+        deleted_count = await incidents_repo.clear_all()
+        logger.info(f"Cleared {deleted_count} historical incidents.")
+        return {"status": "success", "deleted_count": deleted_count}
     except Exception as e:
         logger.error(f"Failed to clear incidents: {e}", exc_info=True)
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to clear incidents")

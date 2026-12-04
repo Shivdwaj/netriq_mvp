@@ -22,6 +22,8 @@ RUN pip install --upgrade pip && \
 
 # Copy backend application code
 COPY backend/ /app/backend/
+COPY migrations/ /app/migrations/
+COPY alembic.ini /app/alembic.ini
 COPY preprocessing/ /app/preprocessing/
 COPY models/ /app/models/
 

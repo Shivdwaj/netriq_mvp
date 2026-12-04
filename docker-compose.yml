@@ -1,12 +1,71 @@
 services:
-  mongodb:
-    image: mongo:7.0
-    container_name: netriq-mongodb
+  # Local PostgreSQL container (optional profile: use when not pointing DATABASE_URL at Neon Cloud)
+  postgres:
+    image: postgres:17-alpine
+    container_name: netriq-postgres
+    profiles: ["local-postgres"]
     restart: unless-stopped
-    # Public port exposure removed for security: MongoDB is isolated exclusively
-    # within the internal Docker network 'netriq-network' (Finding 2).
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-netriq}
+      POSTGRES_USER: ${POSTGRES_USER:-netriq_app}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change_this_postgres_password}
     volumes:
-      - mongo_data:/data/db
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-netriq_app} -d ${POSTGRES_DB:-netriq}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - netriq-network
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.8-alpine
+    container_name: netriq-clickhouse
+    restart: unless-stopped
+    # Isolated inside netriq-network (no public host port exposure)
+    environment:
+      CLICKHOUSE_DB: ${CLICKHOUSE_DATABASE:-netriq_analytics}
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-netriq_analytics}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-change_this_clickhouse_password}
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+    volumes:
+      - clickhouse_data:/var/lib/clickhouse
+    healthcheck:
+      test: ["CMD", "clickhouse-client", "--query", "SELECT 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - netriq-network
+
+  minio:
+    image: minio/minio:latest
+    container_name: netriq-minio
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    # Isolated inside netriq-network (no public host port exposure)
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-netriq_minio_admin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-change_this_minio_root_password}
+    volumes:
+      - minio_data:/data
+    networks:
+      - netriq-network
+
+  redis:
+    image: redis:7.4-alpine
+    container_name: netriq-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASSWORD:-change_this_redis_password}"]
+    # Isolated inside netriq-network (no public host port exposure)
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD:-change_this_redis_password}", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
     networks:
       - netriq-network
 
@@ -16,24 +75,40 @@ services:
       dockerfile: Dockerfile.backend
     container_name: netriq-backend
     restart: unless-stopped
-    # Direct host port mapping REMOVED (Finding 3).
-    # Backend is placed behind the Nginx reverse proxy and strictly isolated within 'netriq-network'.
-    # Port 8000 is accessible only internally by the reverse proxy.
     expose:
       - "8000"
     environment:
-      - MONGO_URI=${MONGO_URI:-mongodb://mongodb:27017/netriq_db}
-      # JWT_SECRET_KEY loaded from environment/.env. Never hardcode secrets in Compose (Finding 1).
+      - ENVIRONMENT=${ENVIRONMENT:-production}
+      - DATABASE_URL=${DATABASE_URL:?DATABASE_URL (Neon or Postgres) must be configured}
+      - DATABASE_DIRECT_URL=${DATABASE_DIRECT_URL:-}
+      - CLICKHOUSE_ENABLED=${CLICKHOUSE_ENABLED:-true}
+      - CLICKHOUSE_HOST=${CLICKHOUSE_HOST:-clickhouse}
+      - CLICKHOUSE_PORT=${CLICKHOUSE_PORT:-8123}
+      - CLICKHOUSE_USER=${CLICKHOUSE_USER:-netriq_analytics}
+      - CLICKHOUSE_PASSWORD=${CLICKHOUSE_PASSWORD:-change_this_clickhouse_password}
+      - CLICKHOUSE_DATABASE=${CLICKHOUSE_DATABASE:-netriq_analytics}
+      - MINIO_ENABLED=${MINIO_ENABLED:-true}
+      - MINIO_ENDPOINT=${MINIO_ENDPOINT:-http://minio:9000}
+      - MINIO_ACCESS_KEY=${MINIO_ACCESS_KEY:-netriq_minio_admin}
+      - MINIO_SECRET_KEY=${MINIO_SECRET_KEY:-change_this_minio_root_password}
+      - MINIO_BUCKET=${MINIO_BUCKET:-netriq-evidence}
+      - REDIS_ENABLED=${REDIS_ENABLED:-true}
+      - REDIS_URL=${REDIS_URL:-redis://:${REDIS_PASSWORD:-change_this_redis_password}@redis:6379/0}
       - JWT_SECRET_KEY=${JWT_SECRET_KEY:?JWT_SECRET_KEY must be provided via environment or .env}
       - JWT_ALGORITHM=${JWT_ALGORITHM:-HS256}
       - JWT_ACCESS_EXPIRY_MINUTES=${JWT_ACCESS_EXPIRY_MINUTES:-1440}
       - JWT_REFRESH_EXPIRY_DAYS=${JWT_REFRESH_EXPIRY_DAYS:-7}
+      - NETRIQ_AUDIT_SIGNING_KEY=${NETRIQ_AUDIT_SIGNING_KEY:?NETRIQ_AUDIT_SIGNING_KEY must be provided}
+      - NETRIQ_PIPELINE_MASTER_SECRET=${NETRIQ_PIPELINE_MASTER_SECRET:?NETRIQ_PIPELINE_MASTER_SECRET must be provided}
       - RATE_LIMIT_DEFAULT=${RATE_LIMIT_DEFAULT:-120}
       - ANOMALY_DETECTOR_ENABLED=${ANOMALY_DETECTOR_ENABLED:-True}
       - ZERO_DAY_WEIGHT=${ZERO_DAY_WEIGHT:-0.8}
       - HIGH_ANOMALY_THRESHOLD=${HIGH_ANOMALY_THRESHOLD:-70.0}
     depends_on:
-      - mongodb
+      clickhouse:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
     networks:
       - netriq-network
 
@@ -43,7 +118,6 @@ services:
       dockerfile: Dockerfile.frontend
     container_name: netriq-frontend
     restart: unless-stopped
-    # Reverse proxy entry points: HTTPS (443) and HTTP-to-HTTPS redirect (80)
     ports:
       - "80:80"
       - "443:443"
@@ -59,4 +133,7 @@ networks:
     driver: bridge
 
 volumes:
-  mongo_data:
+  postgres_data:
+  clickhouse_data:
+  minio_data:
+  redis_data:

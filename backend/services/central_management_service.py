@@ -133,10 +133,7 @@ class CentralManagementService:
         await sensors_repo.create(sensor_doc)
 
         # Increment sensor count on organisation doc
-        await organisations_repo.collection.update_one(
-            {"tenant_id": req.tenant_id},
-            {"$inc": {"sensor_count": 1}}
-        )
+        await organisations_repo.increment_sensor_count(req.tenant_id, delta=1)
 
         logger.info(f"[CentralManagement] Registered software sensor {sensor_id} ({sensor_type}) for tenant {req.tenant_id}")
 
@@ -224,10 +221,7 @@ class CentralManagementService:
             b_v = BENCHMARK_SOFTWARE_VERSIONS.get(stype, "1.0.0")
             updates["is_version_outdated"] = req.software_version < b_v
 
-        await sensors_repo.collection.update_one(
-            {"sensor_id": req.sensor_id},
-            {"$set": updates}
-        )
+        await sensors_repo.update_sensor_fields(req.sensor_id, updates)
 
         return {
             "status": "success",
@@ -291,15 +285,14 @@ class CentralManagementService:
         clean_cfg = {k: v for k, v in config.model_dump().items() if v is not None}
         now = time.time()
 
-        await sensors_repo.collection.update_one(
-            {"sensor_id": sensor_id},
+        await sensors_repo.update_sensor_fields(
+            sensor_id,
             {
-                "$set": {
-                    "config": clean_cfg,
-                    "listening_interface": config.listening_interface or sensors[0].get("listening_interface"),
-                    "updated_at": now
-                }
-            }
+                "config": clean_cfg,
+                "listening_interface": config.listening_interface or sensors[0].get("listening_interface"),
+                "updated_at": now,
+            },
+            tenant_id=tenant_id,
         )
 
         logger.info(f"[CentralManagement] Remote config updated for sensor {sensor_id} (tenant={tenant_id})")

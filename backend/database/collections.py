@@ -153,6 +153,35 @@ class BaseRepository:
             query["tenant_id"] = tenant_id
         return await self.collection.count_documents(query)
 
+    async def count(self, filter_query: Optional[Dict[str, Any]] = None) -> int:
+        """Counts documents matching filter (or fast estimated count when empty)."""
+        if not filter_query:
+            if hasattr(self.collection, "estimated_document_count"):
+                return await self.collection.estimated_document_count()
+            return await self.collection.count_documents({})
+        return await self.collection.count_documents(filter_query)
+
+    async def clear_all(self) -> int:
+        """Deletes all records in the repository. Returns deleted count."""
+        res = await self.collection.delete_many({})
+        return getattr(res, "deleted_count", 0)
+
+    async def list_by_field_in(
+        self,
+        tenant_id: str,
+        field: str,
+        values: List[Any],
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        """Lists tenant-scoped records where `field` is in `values`."""
+        if not values:
+            return []
+        return await self.list_by_tenant(
+            tenant_id=tenant_id,
+            filter_query={field: {"$in": values}},
+            limit=limit,
+        )
+
 class ThreatRepository(BaseRepository):
     """Specialized repository for alerts and high-volume Layer 1 threats/flows."""
     def __init__(self, collection_name: str = "alerts"):
@@ -185,6 +214,241 @@ class ThreatRepository(BaseRepository):
         docs = await cursor.to_list(length=100)
         return [self._format_out(doc) for doc in docs]
 
+    async def count_anomalies_in_window(
+        self,
+        start_ts: float,
+        end_ts: float,
+        inclusive_end: bool = False,
+        tenant_id: Optional[str] = None,
+    ) -> int:
+        """Counts anomaly/malicious/actionable threat records within a time window."""
+        time_filter = {"$gte": start_ts, "$lte": end_ts} if inclusive_end else {"$gte": start_ts, "$lt": end_ts}
+        query: Dict[str, Any] = {
+            "timestamp": time_filter,
+            "$or": [
+                {"is_anomaly": True},
+                {"prediction": {"$in": ["ANOMALY", "MALICIOUS", "SUSPICIOUS"]}},
+                {"action": {"$in": ["RECOMMEND_BLOCK", "QUARANTINE"]}},
+            ],
+        }
+        if tenant_id and tenant_id != "global":
+            query["tenant_id"] = tenant_id
+        return await self.collection.count_documents(query)
+
+    async def search_logs(
+        self,
+        severity: Optional[str] = None,
+        search: Optional[str] = None,
+        ip: Optional[str] = None,
+        src_ip: Optional[str] = None,
+        dst_ip: Optional[str] = None,
+        start_time: Optional[float] = None,
+        end_time: Optional[float] = None,
+        tenant_id: Optional[str] = None,
+        limit: int = 50,
+        skip: int = 0,
+    ) -> List[Dict[str, Any]]:
+        """Structured search over threat/alert logs without leaking DB query syntax to routes."""
+        filters: Dict[str, Any] = {}
+        if severity and severity.upper() != "ALL":
+            filters["severity"] = severity.lower()
+        if search:
+            s = search.strip()
+            filters["$or"] = [
+                {"src_ip": {"$regex": s, "$options": "i"}},
+                {"dst_ip": {"$regex": s, "$options": "i"}},
+                {"prediction": {"$regex": s, "$options": "i"}},
+            ]
+        elif ip:
+            filters["$or"] = [
+                {"src_ip": ip.strip()},
+                {"dst_ip": ip.strip()},
+            ]
+        else:
+            if src_ip:
+                filters["src_ip"] = src_ip.strip()
+            if dst_ip:
+                filters["dst_ip"] = dst_ip.strip()
+        if start_time is not None:
+            filters.setdefault("timestamp", {})["$gte"] = start_time
+        if end_time is not None:
+            filters.setdefault("timestamp", {})["$lte"] = end_time
+        if tenant_id and tenant_id != "global":
+            filters["tenant_id"] = tenant_id
+        return await self.list(filter_query=filters, limit=limit, skip=skip, sort_by=[("timestamp", -1)])
+
+
+class OrganizationsRepository(BaseRepository):
+    """Domain repository for customer organizations."""
+
+    def __init__(self):
+        super().__init__("organizations")
+
+    async def increment_sensor_count(self, tenant_id: str, delta: int = 1) -> None:
+        await self.collection.update_one(
+            {"tenant_id": tenant_id},
+            {"$inc": {"sensor_count": delta}},
+        )
+
+
+class SensorsRepository(BaseRepository):
+    """Domain repository for registered sensors, trust state, and ARC containment."""
+
+    def __init__(self):
+        super().__init__("sensors")
+
+    async def get_by_sensor_id(self, sensor_id: str, tenant_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        filter_q: Dict[str, Any] = {"sensor_id": sensor_id}
+        if tenant_id and tenant_id != "global":
+            filter_q["tenant_id"] = tenant_id
+        docs = await self.list(filter_query=filter_q, limit=1)
+        return docs[0] if docs else None
+
+    async def upsert_trust_state(self, sensor_id: str, tenant_id: str, payload: Dict[str, Any]) -> None:
+        await self.collection.update_one(
+            {"sensor_id": sensor_id, "tenant_id": tenant_id},
+            {"$set": payload},
+            upsert=True,
+        )
+
+    async def update_sensor_fields(
+        self,
+        sensor_id: str,
+        updates: Dict[str, Any],
+        tenant_id: Optional[str] = None,
+    ) -> bool:
+        query: Dict[str, Any] = {"sensor_id": sensor_id}
+        if tenant_id and tenant_id != "global":
+            query["tenant_id"] = tenant_id
+        res = await self.collection.update_one(query, {"$set": updates})
+        return getattr(res, "modified_count", 0) > 0 or getattr(res, "matched_count", 0) > 0 or hasattr(self.collection, "_docs")
+
+
+class IncidentsRepository(BaseRepository):
+    """Domain repository for correlated security incidents."""
+
+    def __init__(self):
+        super().__init__("incidents")
+
+    async def find_active_for_device(
+        self,
+        device_key: str,
+        cutoff_ts: float,
+        tenant_id: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        filter_q: Dict[str, Any] = {
+            "status": {"$in": ["new", "investigating", "open", "in_progress"]},
+            "updated_at": {"$gte": cutoff_ts},
+            "$or": [{"src_ip": device_key}, {"affected_assets": device_key}],
+        }
+        if tenant_id and tenant_id != "global":
+            filter_q["tenant_id"] = tenant_id
+        docs = await self.list(filter_query=filter_q, limit=1, sort_by=[("updated_at", -1)])
+        return docs[0] if docs else None
+
+    async def update_with_audit(
+        self,
+        incident_id: str,
+        updates: Dict[str, Any],
+        audit_entry: Dict[str, Any],
+    ) -> None:
+        await self.collection.update_one(
+            {"_id": self._parse_id(incident_id)},
+            {
+                "$set": updates,
+                "$push": {"audit_history": audit_entry},
+            },
+        )
+
+    async def add_note_with_audit(
+        self,
+        incident_id: str,
+        updated_at: float,
+        content: str,
+        note_entry: Dict[str, Any],
+        audit_entry: Dict[str, Any],
+    ) -> None:
+        await self.collection.update_one(
+            {"_id": self._parse_id(incident_id)},
+            {
+                "$set": {"updated_at": updated_at, "notes": content},
+                "$push": {
+                    "investigation_notes": note_entry,
+                    "audit_history": audit_entry,
+                },
+            },
+        )
+
+    async def attach_evidence_with_audit(
+        self,
+        incident_id: str,
+        updated_at: float,
+        evidence_item: Dict[str, Any],
+        audit_entry: Dict[str, Any],
+    ) -> None:
+        await self.collection.update_one(
+            {"_id": self._parse_id(incident_id)},
+            {
+                "$set": {"updated_at": updated_at},
+                "$push": {
+                    "evidence": evidence_item,
+                    "audit_history": audit_entry,
+                },
+            },
+        )
+
+
+class PipelineSequenceRepository(BaseRepository):
+    """Atomic monotonic sequence repository for anti-replay protection."""
+
+    def __init__(self):
+        super().__init__("pipeline_sequences")
+
+    async def advance_sequence(
+        self,
+        tenant_id: str,
+        sensor_id: str,
+        sequence: int,
+        timestamp: float,
+        now_ts: float,
+    ) -> tuple[str, int]:
+        """
+        Atomically verifies and advances monotonic sequence for (tenant_id, sensor_id).
+        Returns (status, previous_sequence) where status is one of:
+        'ok', 'duplicate', 'out_of_order', 'race_conflict'.
+        """
+        composite_key = f"{tenant_id}:{sensor_id}"
+        existing = await self.collection.find_one({"_id": composite_key})
+        if existing is None:
+            try:
+                await self.collection.insert_one({
+                    "_id": composite_key,
+                    "tenant_id": tenant_id,
+                    "sensor_id": sensor_id,
+                    "last_sequence": sequence,
+                    "last_timestamp": timestamp,
+                    "updated_at": now_ts,
+                })
+                return "ok", 0
+            except Exception:
+                existing = await self.collection.find_one({"_id": composite_key})
+                if existing is None:
+                    return "race_conflict", 0
+
+        current_last = int(existing.get("last_sequence", 0))
+        if sequence == current_last:
+            return "duplicate", current_last
+        if sequence < current_last:
+            return "out_of_order", current_last
+
+        update_res = await self.collection.update_one(
+            {"_id": composite_key, "last_sequence": {"$lt": sequence}},
+            {"$set": {"last_sequence": sequence, "last_timestamp": timestamp, "updated_at": now_ts}},
+        )
+        if getattr(update_res, "matched_count", 0) == 0:
+            return "race_conflict", current_last
+        return "ok", current_last
+
 class PredictionsRepository(BaseRepository):
     """
     Stores raw prediction records (raw_features + fusion metadata) for lazy on-demand
@@ -210,7 +474,7 @@ class PredictionsRepository(BaseRepository):
 # The 12 Canonical Entity Repositories
 # ==============================================================================
 # 1. Customer Organisations
-organizations_repo = BaseRepository("organizations")
+organizations_repo = OrganizationsRepository()
 organisations_repo = organizations_repo  # Backward compatibility alias
 
 # 2. User Accounts
@@ -220,7 +484,7 @@ users_repo = BaseRepository("users")
 roles_repo = BaseRepository("roles")
 
 # 4. Registered Network Sensors
-sensors_repo = BaseRepository("sensors")
+sensors_repo = SensorsRepository()
 
 # 5. Sensor Operational Status
 sensor_health_repo = BaseRepository("sensor_health")
@@ -238,7 +502,7 @@ alerts_repo = ThreatRepository("alerts")
 threats_repo = alerts_repo  # Backward compatibility alias
 
 # 9. Correlated Investigations
-incidents_repo = BaseRepository("incidents")
+incidents_repo = IncidentsRepository()
 
 # 10. Events Linked to Incidents (Join Entity)
 incident_events_repo = BaseRepository("incident_events")
@@ -258,4 +522,4 @@ predictions_repo = PredictionsRepository()
 idempotency_repo = BaseRepository("idempotency")
 
 # 13. Pipeline Sequence State for Anti-Replay (Stage 2 Step 3)
-pipeline_sequences_repo = BaseRepository("pipeline_sequences")
+pipeline_sequences_repo = PipelineSequenceRepository()

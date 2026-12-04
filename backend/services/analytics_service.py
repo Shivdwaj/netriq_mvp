@@ -26,15 +26,10 @@ class AnalyticsService:
                 return entry["data"]
 
         try:
-            filter_q = {"tenant_id": tenant_id} if tenant_id and tenant_id != "global" else {}
-            if filter_q:
-                total_flows = await threats_repo.collection.count_documents(filter_q)
-                total_responses = await responses_repo.collection.count_documents(filter_q)
-                total_incidents = await incidents_repo.collection.count_documents(filter_q)
-            else:
-                total_flows = await threats_repo.collection.estimated_document_count()
-                total_responses = await responses_repo.collection.estimated_document_count()
-                total_incidents = await incidents_repo.collection.estimated_document_count()
+            filter_q = {"tenant_id": tenant_id} if tenant_id and tenant_id != "global" else None
+            total_flows = await threats_repo.count(filter_q)
+            total_responses = await responses_repo.count(filter_q)
+            total_incidents = await incidents_repo.count(filter_q)
 
             # Sample the most recent 1000 flows for live statistical distribution scoped to tenant
             recent_flows = await threats_repo.list(filter_q, limit=1000, sort_by=[("timestamp", -1)])
@@ -126,19 +121,12 @@ class AnalyticsService:
             for i in range(10):
                 b_start = start + (i * step)
                 b_end = b_start + step
-                time_filter = {"$gte": b_start, "$lte": b_end} if i == 9 else {"$gte": b_start, "$lt": b_end}
-                query: Dict[str, Any] = {
-                    "timestamp": time_filter,
-                    "$or": [
-                        {"is_anomaly": True},
-                        {"prediction": {"$in": ["ANOMALY", "MALICIOUS", "SUSPICIOUS"]}},
-                        {"action": {"$in": ["RECOMMEND_BLOCK", "QUARANTINE"]}}
-                    ]
-                }
-                if tenant_id and tenant_id != "global":
-                    query["tenant_id"] = tenant_id
-
-                count = await threats_repo.collection.count_documents(query)
+                count = await threats_repo.count_anomalies_in_window(
+                    start_ts=b_start,
+                    end_ts=b_end,
+                    inclusive_end=(i == 9),
+                    tenant_id=tenant_id,
+                )
                 points.append({
                     "timestamp": b_start,
                     "value": count
