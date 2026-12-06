@@ -12,11 +12,15 @@ class DeviceBehaviorRepository(BaseRepository):
     Enforces a strict unique index on 'mac' to guarantee zero duplication.
     """
     def __init__(self):
-        super().__init__("device_behaviors")
+        from backend.database.postgres.repositories import PostgresDeviceBehaviorRepository
+        super().__init__("device_behaviors", pg_repo=PostgresDeviceBehaviorRepository())
         self._index_initialized = False
 
     async def ensure_indexes(self):
         """Ensures unique indexing on 'mac' and supporting index on 'current_ip'."""
+        if self._active_pg_delegate() is not None:
+            self._index_initialized = True
+            return
         if self._index_initialized:
             return
         try:
@@ -30,12 +34,18 @@ class DeviceBehaviorRepository(BaseRepository):
             logger.warning(f"[DeviceBehaviorRepository] Index setup notice: {e}")
 
     async def get_by_mac(self, mac: str) -> Optional[Dict[str, Any]]:
+        pg = self._active_pg_delegate()
+        if pg is not None:
+            return await pg.get_by_mac(mac)
         if not mac:
             return None
         doc = await self.collection.find_one({"mac": mac.upper()})
         return self._format_out(doc) if doc else None
 
     async def get_by_ip(self, ip: str) -> Optional[Dict[str, Any]]:
+        pg = self._active_pg_delegate()
+        if pg is not None:
+            return await pg.get_by_ip(ip)
         if not ip:
             return None
         doc = await self.collection.find_one({"current_ip": ip})
@@ -46,6 +56,9 @@ class DeviceBehaviorRepository(BaseRepository):
         Atomic upsert using '$setOnInsert' for baseline templates and '$set' for runtime state.
         Guarantees zero duplicate documents.
         """
+        pg = self._active_pg_delegate()
+        if pg is not None:
+            return await pg.upsert_device(mac, profile_data)
         await self.ensure_indexes()
         mac_clean = mac.upper()
         now = time.time()
@@ -124,6 +137,10 @@ class DeviceBehaviorRepository(BaseRepository):
 
     async def log_violation(self, mac: str, violation: Dict[str, Any], new_status: str = "COMPROMISED", anomaly_score: float = 0.85):
         """Pushes a violation into a capped 20-entry sliding window without document bloat."""
+        pg = self._active_pg_delegate()
+        if pg is not None:
+            await pg.log_violation(mac, violation, new_status=new_status, anomaly_score=anomaly_score)
+            return
         mac_clean = mac.upper()
         now = time.time()
         violation["timestamp"] = now
@@ -146,6 +163,10 @@ class DeviceBehaviorRepository(BaseRepository):
         )
 
     async def set_quarantine_status(self, mac: str, is_quarantined: bool, reason: str = ""):
+        pg = self._active_pg_delegate()
+        if pg is not None:
+            await pg.set_quarantine_status(mac, is_quarantined, reason=reason)
+            return
         mac_clean = mac.upper()
         now = time.time()
         new_status = "QUARANTINED" if is_quarantined else "NORMAL"
@@ -164,6 +185,10 @@ class DeviceBehaviorRepository(BaseRepository):
 
     async def update_by_mac(self, mac: str, updates: Dict[str, Any]) -> None:
         """Updates arbitrary behavioral profile fields keyed by uppercase MAC."""
+        pg = self._active_pg_delegate()
+        if pg is not None:
+            await pg.update_by_mac(mac, updates)
+            return
         mac_clean = mac.upper()
         payload = dict(updates)
         payload.setdefault("updated_at", time.time())
@@ -171,6 +196,10 @@ class DeviceBehaviorRepository(BaseRepository):
 
     async def add_allowed_destination(self, mac: str, destination_ip: str) -> None:
         """Adds a destination IP to the device's allowed destinations set without duplication."""
+        pg = self._active_pg_delegate()
+        if pg is not None:
+            await pg.add_allowed_destination(mac, destination_ip)
+            return
         mac_clean = mac.upper()
         await self.collection.update_one(
             {"mac": mac_clean},

@@ -7,8 +7,18 @@ from pymongo.errors import DuplicateKeyError as MongoDuplicateKeyError
 from backend.database.exceptions import DuplicateKeyError
 
 class BaseRepository:
-    def __init__(self, collection_name: str):
+    def __init__(self, collection_name: str, pg_repo: Optional[Any] = None):
         self.collection_name = collection_name
+        self._pg_repo = pg_repo
+
+    def _active_pg_delegate(self) -> Optional[Any]:
+        """Returns the PostgreSQL repository delegate when PostgresManager is active."""
+        if self._pg_repo is None:
+            return None
+        from backend.database.postgres.connection import PostgresManager
+        if PostgresManager.is_connected():
+            return self._pg_repo
+        return None
 
     @property
     def collection(self):
@@ -35,6 +45,9 @@ class BaseRepository:
 
     async def get(self, doc_id: str) -> dict:
         """Retrieves a single document by ID."""
+        pg = self._active_pg_delegate()
+        if pg is not None:
+            return await pg.get(doc_id)
         obj_id = self._parse_id(doc_id)
         doc = await self.collection.find_one({"_id": obj_id})
         if not doc:
@@ -43,6 +56,9 @@ class BaseRepository:
 
     async def create(self, data: dict) -> str:
         """Inserts a new document."""
+        pg = self._active_pg_delegate()
+        if pg is not None:
+            return await pg.create(self._prepare_doc(data))
         clean_data = self._prepare_doc(data)
         # Remove 'id' if passed, MongoDB uses '_id'
         clean_data.pop("id", None) 
@@ -55,6 +71,9 @@ class BaseRepository:
 
     async def update(self, doc_id: str, data: dict) -> bool:
         """Updates a document by ID."""
+        pg = self._active_pg_delegate()
+        if pg is not None:
+            return await pg.update(doc_id, self._prepare_doc(data))
         obj_id = self._parse_id(doc_id)
         clean_data = self._prepare_doc(data)
         clean_data.pop("id", None)
@@ -76,6 +95,9 @@ class BaseRepository:
 
     async def delete(self, doc_id: str) -> bool:
         """Deletes a document by ID."""
+        pg = self._active_pg_delegate()
+        if pg is not None:
+            return await pg.delete(doc_id)
         obj_id = self._parse_id(doc_id)
         result = await self.collection.delete_one({"_id": obj_id})
         if result.deleted_count == 0:
@@ -84,6 +106,9 @@ class BaseRepository:
 
     async def list(self, filter_query: Optional[Dict[str, Any]] = None, limit: int = 50, skip: int = 0, sort_by: Optional[List[Any]] = None) -> List[Dict[str, Any]]:
         """Lists documents matching the filter."""
+        pg = self._active_pg_delegate()
+        if pg is not None:
+            return await pg.list(filter_query=filter_query, limit=limit, skip=skip, sort_by=sort_by)
         query = filter_query or {}
         cursor = self.collection.find(query).skip(skip).limit(limit)
         
@@ -96,6 +121,9 @@ class BaseRepository:
     # --- Tenant-Scoped Enforcement Methods ---
     async def get_by_tenant(self, tenant_id: str, doc_id: str) -> dict:
         """Retrieves a single document by ID, strictly enforcing tenant isolation."""
+        pg = self._active_pg_delegate()
+        if pg is not None:
+            return await pg.get_by_tenant(tenant_id, doc_id)
         obj_id = self._parse_id(doc_id)
         query: Dict[str, Any] = {"_id": obj_id}
         if tenant_id and tenant_id != "global":
@@ -114,6 +142,9 @@ class BaseRepository:
         sort_by: Optional[List[Any]] = None
     ) -> List[Dict[str, Any]]:
         """Lists documents matching the filter, scoped strictly to the specified tenant."""
+        pg = self._active_pg_delegate()
+        if pg is not None:
+            return await pg.list_by_tenant(tenant_id, filter_query=filter_query, limit=limit, skip=skip, sort_by=sort_by)
         query = dict(filter_query) if filter_query else {}
         if tenant_id and tenant_id != "global":
             query["tenant_id"] = tenant_id
@@ -121,6 +152,9 @@ class BaseRepository:
 
     async def update_by_tenant(self, tenant_id: str, doc_id: str, data: dict) -> bool:
         """Updates a document by ID, strictly enforcing tenant isolation."""
+        pg = self._active_pg_delegate()
+        if pg is not None:
+            return await pg.update_by_tenant(tenant_id, doc_id, self._prepare_doc(data))
         obj_id = self._parse_id(doc_id)
         query: Dict[str, Any] = {"_id": obj_id}
         if tenant_id and tenant_id != "global":
@@ -137,6 +171,9 @@ class BaseRepository:
 
     async def delete_by_tenant(self, tenant_id: str, doc_id: str) -> bool:
         """Deletes a document by ID, strictly enforcing tenant isolation."""
+        pg = self._active_pg_delegate()
+        if pg is not None:
+            return await pg.delete_by_tenant(tenant_id, doc_id)
         obj_id = self._parse_id(doc_id)
         query: Dict[str, Any] = {"_id": obj_id}
         if tenant_id and tenant_id != "global":
@@ -148,6 +185,9 @@ class BaseRepository:
 
     async def count_by_tenant(self, tenant_id: str, filter_query: Optional[dict] = None) -> int:
         """Counts documents for a tenant matching the filter."""
+        pg = self._active_pg_delegate()
+        if pg is not None:
+            return await pg.count_by_tenant(tenant_id, filter_query=filter_query)
         query = dict(filter_query) if filter_query else {}
         if tenant_id and tenant_id != "global":
             query["tenant_id"] = tenant_id
@@ -155,6 +195,9 @@ class BaseRepository:
 
     async def count(self, filter_query: Optional[Dict[str, Any]] = None) -> int:
         """Counts documents matching filter (or fast estimated count when empty)."""
+        pg = self._active_pg_delegate()
+        if pg is not None:
+            return await pg.count(filter_query=filter_query)
         if not filter_query:
             if hasattr(self.collection, "estimated_document_count"):
                 return await self.collection.estimated_document_count()
@@ -163,6 +206,9 @@ class BaseRepository:
 
     async def clear_all(self) -> int:
         """Deletes all records in the repository. Returns deleted count."""
+        pg = self._active_pg_delegate()
+        if pg is not None:
+            return await pg.clear_all()
         res = await self.collection.delete_many({})
         return getattr(res, "deleted_count", 0)
 
@@ -282,9 +328,14 @@ class OrganizationsRepository(BaseRepository):
     """Domain repository for customer organizations."""
 
     def __init__(self):
-        super().__init__("organizations")
+        from backend.database.postgres.repositories import PostgresOrganizationsRepository
+        super().__init__("organizations", pg_repo=PostgresOrganizationsRepository())
 
     async def increment_sensor_count(self, tenant_id: str, delta: int = 1) -> None:
+        pg = self._active_pg_delegate()
+        if pg is not None:
+            await pg.increment_sensor_count(tenant_id, delta=delta)
+            return
         await self.collection.update_one(
             {"tenant_id": tenant_id},
             {"$inc": {"sensor_count": delta}},
@@ -295,9 +346,13 @@ class SensorsRepository(BaseRepository):
     """Domain repository for registered sensors, trust state, and ARC containment."""
 
     def __init__(self):
-        super().__init__("sensors")
+        from backend.database.postgres.repositories import PostgresSensorsRepository
+        super().__init__("sensors", pg_repo=PostgresSensorsRepository())
 
     async def get_by_sensor_id(self, sensor_id: str, tenant_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        pg = self._active_pg_delegate()
+        if pg is not None:
+            return await pg.get_by_sensor_id(sensor_id, tenant_id=tenant_id)
         filter_q: Dict[str, Any] = {"sensor_id": sensor_id}
         if tenant_id and tenant_id != "global":
             filter_q["tenant_id"] = tenant_id
@@ -305,6 +360,10 @@ class SensorsRepository(BaseRepository):
         return docs[0] if docs else None
 
     async def upsert_trust_state(self, sensor_id: str, tenant_id: str, payload: Dict[str, Any]) -> None:
+        pg = self._active_pg_delegate()
+        if pg is not None:
+            await pg.upsert_trust_state(sensor_id, tenant_id, payload)
+            return
         await self.collection.update_one(
             {"sensor_id": sensor_id, "tenant_id": tenant_id},
             {"$set": payload},
@@ -317,6 +376,9 @@ class SensorsRepository(BaseRepository):
         updates: Dict[str, Any],
         tenant_id: Optional[str] = None,
     ) -> bool:
+        pg = self._active_pg_delegate()
+        if pg is not None:
+            return await pg.update_sensor_fields(sensor_id, updates, tenant_id=tenant_id)
         query: Dict[str, Any] = {"sensor_id": sensor_id}
         if tenant_id and tenant_id != "global":
             query["tenant_id"] = tenant_id
@@ -328,7 +390,8 @@ class IncidentsRepository(BaseRepository):
     """Domain repository for correlated security incidents."""
 
     def __init__(self):
-        super().__init__("incidents")
+        from backend.database.postgres.repositories import PostgresIncidentsRepository
+        super().__init__("incidents", pg_repo=PostgresIncidentsRepository())
 
     async def find_active_for_device(
         self,
@@ -336,6 +399,9 @@ class IncidentsRepository(BaseRepository):
         cutoff_ts: float,
         tenant_id: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
+        pg = self._active_pg_delegate()
+        if pg is not None:
+            return await pg.find_active_for_device(device_key, cutoff_ts, tenant_id=tenant_id)
         filter_q: Dict[str, Any] = {
             "status": {"$in": ["new", "investigating", "open", "in_progress"]},
             "updated_at": {"$gte": cutoff_ts},
@@ -352,6 +418,10 @@ class IncidentsRepository(BaseRepository):
         updates: Dict[str, Any],
         audit_entry: Dict[str, Any],
     ) -> None:
+        pg = self._active_pg_delegate()
+        if pg is not None:
+            await pg.update_with_audit(incident_id, updates, audit_entry)
+            return
         await self.collection.update_one(
             {"_id": self._parse_id(incident_id)},
             {
@@ -368,6 +438,10 @@ class IncidentsRepository(BaseRepository):
         note_entry: Dict[str, Any],
         audit_entry: Dict[str, Any],
     ) -> None:
+        pg = self._active_pg_delegate()
+        if pg is not None:
+            await pg.add_note_with_audit(incident_id, updated_at, content, note_entry, audit_entry)
+            return
         await self.collection.update_one(
             {"_id": self._parse_id(incident_id)},
             {
@@ -386,6 +460,10 @@ class IncidentsRepository(BaseRepository):
         evidence_item: Dict[str, Any],
         audit_entry: Dict[str, Any],
     ) -> None:
+        pg = self._active_pg_delegate()
+        if pg is not None:
+            await pg.attach_evidence_with_audit(incident_id, updated_at, evidence_item, audit_entry)
+            return
         await self.collection.update_one(
             {"_id": self._parse_id(incident_id)},
             {
@@ -402,7 +480,8 @@ class PipelineSequenceRepository(BaseRepository):
     """Atomic monotonic sequence repository for anti-replay protection."""
 
     def __init__(self):
-        super().__init__("pipeline_sequences")
+        from backend.database.postgres.repositories import PostgresPipelineSequenceRepository
+        super().__init__("pipeline_sequences", pg_repo=PostgresPipelineSequenceRepository())
 
     async def advance_sequence(
         self,
@@ -417,6 +496,9 @@ class PipelineSequenceRepository(BaseRepository):
         Returns (status, previous_sequence) where status is one of:
         'ok', 'duplicate', 'out_of_order', 'race_conflict'.
         """
+        pg = self._active_pg_delegate()
+        if pg is not None:
+            return await pg.advance_sequence(tenant_id, sensor_id, sequence, timestamp, now_ts)
         composite_key = f"{tenant_id}:{sensor_id}"
         existing = await self.collection.find_one({"_id": composite_key})
         if existing is None:
@@ -449,6 +531,20 @@ class PipelineSequenceRepository(BaseRepository):
             return "race_conflict", current_last
         return "ok", current_last
 
+
+class AuditLogsRepository(BaseRepository):
+    """Sealed audit log repository with serialized PostgreSQL chain appends."""
+
+    def __init__(self):
+        from backend.database.postgres.repositories import PostgresAuditLogsRepository
+        super().__init__("audit_logs", pg_repo=PostgresAuditLogsRepository())
+
+    async def append_sealed_entry_atomic(self, genesis_hash: str, build_entry_fn: Any) -> Dict[str, Any]:
+        pg = self._active_pg_delegate()
+        if pg is not None:
+            return await pg.append_sealed_entry_atomic(genesis_hash, build_entry_fn)
+        raise RuntimeError("append_sealed_entry_atomic requires active PostgreSQL connection")
+
 class PredictionsRepository(BaseRepository):
     """
     Stores raw prediction records (raw_features + fusion metadata) for lazy on-demand
@@ -470,6 +566,12 @@ class PredictionsRepository(BaseRepository):
         return await self.get(prediction_id)
 
 
+def _build_pg_repo(model_name: str, collection_name: str):
+    from backend.database.postgres import models as pg_models
+    from backend.database.postgres.repositories import PostgresBaseRepository
+    return PostgresBaseRepository(getattr(pg_models, model_name), collection_name)
+
+
 # ==============================================================================
 # The 12 Canonical Entity Repositories
 # ==============================================================================
@@ -478,10 +580,10 @@ organizations_repo = OrganizationsRepository()
 organisations_repo = organizations_repo  # Backward compatibility alias
 
 # 2. User Accounts
-users_repo = BaseRepository("users")
+users_repo = BaseRepository("users", pg_repo=_build_pg_repo("UserModel", "users"))
 
 # 3. Access Permissions / Roles
-roles_repo = BaseRepository("roles")
+roles_repo = BaseRepository("roles", pg_repo=_build_pg_repo("RoleModel", "roles"))
 
 # 4. Registered Network Sensors
 sensors_repo = SensorsRepository()
@@ -494,7 +596,7 @@ network_events_repo = BaseRepository("network_events")
 events_repo = network_events_repo  # Backward compatibility alias
 
 # 7. Detection Configurations
-detection_rules_repo = BaseRepository("detection_rules")
+detection_rules_repo = BaseRepository("detection_rules", pg_repo=_build_pg_repo("DetectionRuleModel", "detection_rules"))
 rules_repo = detection_rules_repo  # Backward compatibility alias
 
 # 8. Individual Detection Alerts
@@ -505,21 +607,25 @@ threats_repo = alerts_repo  # Backward compatibility alias
 incidents_repo = IncidentsRepository()
 
 # 10. Events Linked to Incidents (Join Entity)
-incident_events_repo = BaseRepository("incident_events")
+incident_events_repo = BaseRepository("incident_events", pg_repo=_build_pg_repo("IncidentEventModel", "incident_events"))
 
 # 11. Supporting Evidence References (External PCAP & File Metadata)
-evidence_repo = BaseRepository("evidence")
+evidence_repo = BaseRepository("evidence", pg_repo=_build_pg_repo("EvidenceModel", "evidence"))
 
 # 12. User and Administrative Action Audit Logs
-audit_logs_repo = BaseRepository("audit_logs")
+audit_logs_repo = AuditLogsRepository()
 
 # Supporting operational stores
-responses_repo = BaseRepository("responses")
-feedback_repo = BaseRepository("feedback")
-reports_repo = BaseRepository("reports")
-settings_repo = BaseRepository("settings")
+responses_repo = BaseRepository("responses", pg_repo=_build_pg_repo("ResponseRecordModel", "responses"))
+feedback_repo = BaseRepository("feedback", pg_repo=_build_pg_repo("FeedbackModel", "feedback"))
+reports_repo = BaseRepository("reports", pg_repo=_build_pg_repo("ReportModel", "reports"))
+settings_repo = BaseRepository("settings", pg_repo=_build_pg_repo("SettingModel", "settings"))
 predictions_repo = PredictionsRepository()
-idempotency_repo = BaseRepository("idempotency")
+idempotency_repo = BaseRepository("idempotency", pg_repo=_build_pg_repo("IdempotencyRecordModel", "idempotency"))
 
 # 13. Pipeline Sequence State for Anti-Replay (Stage 2 Step 3)
 pipeline_sequences_repo = PipelineSequenceRepository()
+
+# 14. Transactional Outbox for ARC & Durable Command Dispatch
+from backend.database.postgres.repositories import PostgresOutboxRepository
+outbox_repo = BaseRepository("outbox_events", pg_repo=PostgresOutboxRepository())

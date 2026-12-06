@@ -258,68 +258,88 @@ class CryptographicallySealedAuditLedger:
         now_iso = get_utc_now_iso()
 
         async with self._write_lock:
-            last_seq, last_hash = await self._resolve_tail()
-            new_seq = last_seq + 1
-            prev_hash = last_hash
-
-            entry_hash = self.compute_entry_hash(
-                sequence_number=new_seq,
-                timestamp=now,
-                tenant_id=tenant_id,
-                actor=actor,
-                action=action,
-                resource_type=resource_type,
-                resource_id=resource_id,
-                status=status,
-                details=details,
-                prev_hash=prev_hash,
-            )
-            signature = self.compute_signature(entry_hash)
-
-            record = AuditRecord(
-                sequence_number=new_seq,
-                timestamp=now,
-                timestamp_iso=now_iso,
-                tenant_id=tenant_id,
-                actor=actor,
-                action=action,
-                resource_type=resource_type,
-                resource_id=resource_id,
-                details=details,
-                status=status,
-                prev_hash=prev_hash,
-                entry_hash=entry_hash,
-                signature=signature,
-            )
-
-            # Persist to repository
             repo = self._get_repo()
-            try:
-                record_dict = record.model_dump()
-                await repo.create(record_dict)
-            except Exception as e:
-                logger.error(f"[AuditLedger] Storage error while writing record seq={new_seq}: {e}")
-                raise AuditStorageError(f"Database write failed for audit record seq={new_seq}: {e}") from e
+
+            def _build_record_and_dict(last_seq: int, last_hash: str) -> tuple[AuditRecord, Dict[str, Any]]:
+                new_seq = last_seq + 1
+                prev_hash = last_hash
+                entry_hash = self.compute_entry_hash(
+                    sequence_number=new_seq,
+                    timestamp=now,
+                    tenant_id=tenant_id,
+                    actor=actor,
+                    action=action,
+                    resource_type=resource_type,
+                    resource_id=resource_id,
+                    status=status,
+                    details=details,
+                    prev_hash=prev_hash,
+                )
+                signature = self.compute_signature(entry_hash)
+                record = AuditRecord(
+                    sequence_number=new_seq,
+                    timestamp=now,
+                    timestamp_iso=now_iso,
+                    tenant_id=tenant_id,
+                    actor=actor,
+                    action=action,
+                    resource_type=resource_type,
+                    resource_id=resource_id,
+                    details=details,
+                    status=status,
+                    prev_hash=prev_hash,
+                    entry_hash=entry_hash,
+                    signature=signature,
+                )
+                doc = record.model_dump()
+                doc["hmac_signature"] = signature
+                doc["user_id"] = str(actor.get("user_id") or actor.get("sub") or "system")
+                doc["username"] = str(actor.get("username") or actor.get("component") or "system")
+                return record, doc
+
+            pg_delegate = getattr(repo, "_active_pg_delegate", None)
+            pg_delegate = pg_delegate() if callable(pg_delegate) else None
+            if pg_delegate is not None and hasattr(pg_delegate, "append_sealed_entry_atomic"):
+                built_holder: Dict[str, AuditRecord] = {}
+                try:
+                    def _pg_builder(last_seq: int, last_hash: str) -> Dict[str, Any]:
+                        rec, doc = _build_record_and_dict(last_seq, last_hash)
+                        built_holder["rec"] = rec
+                        return doc
+
+                    await pg_delegate.append_sealed_entry_atomic(GENESIS_HASH, _pg_builder)
+                    record = built_holder["rec"]
+                except Exception as e:
+                    logger.error(f"[AuditLedger] Storage error while writing record atomically: {e}")
+                    raise AuditStorageError(f"Database write failed for audit record: {e}") from e
+            else:
+                last_seq, last_hash = await self._resolve_tail()
+                record, record_dict = _build_record_and_dict(last_seq, last_hash)
+                try:
+                    await repo.create(record_dict)
+                except Exception as e:
+                    logger.error(f"[AuditLedger] Storage error while writing record seq={record.sequence_number}: {e}")
+                    raise AuditStorageError(f"Database write failed for audit record seq={record.sequence_number}: {e}") from e
 
             # Update cached tail
-            self._last_seq = new_seq
-            self._last_hash = entry_hash
+            self._last_seq = record.sequence_number
+            self._last_hash = record.entry_hash
 
             # External Hash Anchoring
-            if new_seq % self.anchor_frequency == 0:
-                anchor_sig = self.compute_anchor_signature(new_seq, entry_hash)
+            if record.sequence_number % self.anchor_frequency == 0:
+                anchor_sig = self.compute_anchor_signature(record.sequence_number, record.entry_hash)
                 anchor = AuditAnchor(
-                    sequence_number=new_seq,
-                    entry_hash=entry_hash,
+                    sequence_number=record.sequence_number,
+                    entry_hash=record.entry_hash,
                     timestamp=now,
                     timestamp_iso=now_iso,
                     signature=anchor_sig,
                 )
                 try:
                     await self.anchor_store.append_anchor(anchor)
-                    logger.info(f"[AuditLedger] External anchor committed at seq={new_seq} (hash={entry_hash[:10]}...)")
+                    logger.info(f"[AuditLedger] External anchor committed at seq={record.sequence_number} (hash={record.entry_hash[:10]}...)")
                 except Exception as anchor_err:
-                    logger.critical(f"[AuditLedger] CRITICAL: Failed to write external anchor at seq={new_seq}: {anchor_err}")
+                    logger.critical(f"[AuditLedger] CRITICAL: Failed to write external anchor at seq={record.sequence_number}: {anchor_err}")
                     # Re-raise so callers know anchor persistence had an issue
                     raise
 

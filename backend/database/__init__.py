@@ -23,7 +23,9 @@ from backend.database.collections import (
     reports_repo,
     settings_repo,
     predictions_repo,
-    idempotency_repo
+    idempotency_repo,
+    pipeline_sequences_repo,
+    outbox_repo,
 )
 from backend.database.indexes import ensure_indexes
 from backend.database.backup import run_backup
@@ -61,6 +63,8 @@ __all__ = [
     "settings_repo",
     "predictions_repo",
     "idempotency_repo",
+    "pipeline_sequences_repo",
+    "outbox_repo",
     "ensure_indexes",
     "run_backup",
     "run_restore",

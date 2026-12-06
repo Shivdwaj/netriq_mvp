@@ -253,7 +253,22 @@ class SensorContainmentManager:
                     pass
                 raise ContainmentAuditError(f"Audit append failed during quarantine of sensor {sensor_id}: {ae}")
 
-            # 4. Commit into in-memory store
+            # 4. Transactional Outbox record when PostgreSQL is active
+            try:
+                from backend.database.postgres.connection import PostgresManager
+                if PostgresManager.is_connected():
+                    from backend.database.collections import outbox_repo
+                    await outbox_repo._active_pg_delegate().enqueue(
+                        tenant_id=tenant_id,
+                        aggregate_type="arc_containment",
+                        aggregate_id=sensor_id,
+                        event_type="STAGE_1_QUARANTINE",
+                        payload={"sensor_id": sensor_id, "trust_score": trust_score, "reason": trigger_reason},
+                    )
+            except Exception as ob_err:
+                logger.warning(f"[SensorContainment] Non-fatal outbox enqueue note: {ob_err}")
+
+            # 5. Commit into in-memory store
             record = ContainmentRecord(
                 tenant_id=tenant_id,
                 sensor_id=sensor_id,
@@ -391,7 +406,22 @@ class SensorContainmentManager:
                 logger.critical(f"[SensorContainment] FAIL-CLOSED: Audit append failed for Stage 2 on {sensor_id}: {ae}")
                 raise ContainmentAuditError(f"Audit append failed during revocation of sensor {sensor_id}: {ae}")
 
-            # 5. Transition in-memory record to REVOKED
+            # 5. Transactional Outbox record when PostgreSQL is active
+            try:
+                from backend.database.postgres.connection import PostgresManager
+                if PostgresManager.is_connected():
+                    from backend.database.collections import outbox_repo
+                    await outbox_repo._active_pg_delegate().enqueue(
+                        tenant_id=tenant_id,
+                        aggregate_type="arc_containment",
+                        aggregate_id=sensor_id,
+                        event_type="STAGE_2_REVOKE",
+                        payload={"sensor_id": sensor_id, "confirmation_reason": confirmation_reason},
+                    )
+            except Exception as ob_err:
+                logger.warning(f"[SensorContainment] Non-fatal outbox enqueue note: {ob_err}")
+
+            # 6. Transition in-memory record to REVOKED
             record = current or ContainmentRecord(
                 tenant_id=tenant_id,
                 sensor_id=sensor_id,
