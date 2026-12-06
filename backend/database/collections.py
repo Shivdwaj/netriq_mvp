@@ -7,9 +7,10 @@ from pymongo.errors import DuplicateKeyError as MongoDuplicateKeyError
 from backend.database.exceptions import DuplicateKeyError
 
 class BaseRepository:
-    def __init__(self, collection_name: str, pg_repo: Optional[Any] = None):
+    def __init__(self, collection_name: str, pg_repo: Optional[Any] = None, ch_repo: Optional[Any] = None):
         self.collection_name = collection_name
         self._pg_repo = pg_repo
+        self._ch_repo = ch_repo
 
     def _active_pg_delegate(self) -> Optional[Any]:
         """Returns the PostgreSQL repository delegate when PostgresManager is active."""
@@ -19,6 +20,18 @@ class BaseRepository:
         if PostgresManager.is_connected():
             return self._pg_repo
         return None
+
+    def _active_ch_delegate(self) -> Optional[Any]:
+        """Returns the ClickHouse repository delegate when ClickHouseManager is active."""
+        if self._ch_repo is None:
+            return None
+        from backend.database.clickhouse import ClickHouseManager
+        if ClickHouseManager.is_connected():
+            return self._ch_repo
+        return None
+
+    def _active_delegate(self) -> Optional[Any]:
+        return self._active_pg_delegate() or self._active_ch_delegate()
 
     @property
     def collection(self):
@@ -45,9 +58,9 @@ class BaseRepository:
 
     async def get(self, doc_id: str) -> dict:
         """Retrieves a single document by ID."""
-        pg = self._active_pg_delegate()
-        if pg is not None:
-            return await pg.get(doc_id)
+        delegate = self._active_delegate()
+        if delegate is not None:
+            return await delegate.get(doc_id)
         obj_id = self._parse_id(doc_id)
         doc = await self.collection.find_one({"_id": obj_id})
         if not doc:
@@ -56,9 +69,9 @@ class BaseRepository:
 
     async def create(self, data: dict) -> str:
         """Inserts a new document."""
-        pg = self._active_pg_delegate()
-        if pg is not None:
-            return await pg.create(self._prepare_doc(data))
+        delegate = self._active_delegate()
+        if delegate is not None:
+            return await delegate.create(self._prepare_doc(data))
         clean_data = self._prepare_doc(data)
         # Remove 'id' if passed, MongoDB uses '_id'
         clean_data.pop("id", None) 
@@ -106,9 +119,9 @@ class BaseRepository:
 
     async def list(self, filter_query: Optional[Dict[str, Any]] = None, limit: int = 50, skip: int = 0, sort_by: Optional[List[Any]] = None) -> List[Dict[str, Any]]:
         """Lists documents matching the filter."""
-        pg = self._active_pg_delegate()
-        if pg is not None:
-            return await pg.list(filter_query=filter_query, limit=limit, skip=skip, sort_by=sort_by)
+        delegate = self._active_delegate()
+        if delegate is not None:
+            return await delegate.list(filter_query=filter_query, limit=limit, skip=skip, sort_by=sort_by)
         query = filter_query or {}
         cursor = self.collection.find(query).skip(skip).limit(limit)
         
@@ -142,9 +155,9 @@ class BaseRepository:
         sort_by: Optional[List[Any]] = None
     ) -> List[Dict[str, Any]]:
         """Lists documents matching the filter, scoped strictly to the specified tenant."""
-        pg = self._active_pg_delegate()
-        if pg is not None:
-            return await pg.list_by_tenant(tenant_id, filter_query=filter_query, limit=limit, skip=skip, sort_by=sort_by)
+        delegate = self._active_delegate()
+        if delegate is not None and hasattr(delegate, "list_by_tenant"):
+            return await delegate.list_by_tenant(tenant_id, filter_query=filter_query, limit=limit, skip=skip, sort_by=sort_by)
         query = dict(filter_query) if filter_query else {}
         if tenant_id and tenant_id != "global":
             query["tenant_id"] = tenant_id
@@ -195,9 +208,9 @@ class BaseRepository:
 
     async def count(self, filter_query: Optional[Dict[str, Any]] = None) -> int:
         """Counts documents matching filter (or fast estimated count when empty)."""
-        pg = self._active_pg_delegate()
-        if pg is not None:
-            return await pg.count(filter_query=filter_query)
+        delegate = self._active_delegate()
+        if delegate is not None and hasattr(delegate, "count"):
+            return await delegate.count(filter_query=filter_query)
         if not filter_query:
             if hasattr(self.collection, "estimated_document_count"):
                 return await self.collection.estimated_document_count()
@@ -206,9 +219,9 @@ class BaseRepository:
 
     async def clear_all(self) -> int:
         """Deletes all records in the repository. Returns deleted count."""
-        pg = self._active_pg_delegate()
-        if pg is not None:
-            return await pg.clear_all()
+        delegate = self._active_delegate()
+        if delegate is not None and hasattr(delegate, "clear_all"):
+            return await delegate.clear_all()
         res = await self.collection.delete_many({})
         return getattr(res, "deleted_count", 0)
 
@@ -220,6 +233,9 @@ class BaseRepository:
         limit: int = 100,
     ) -> List[Dict[str, Any]]:
         """Lists tenant-scoped records where `field` is in `values`."""
+        delegate = self._active_delegate()
+        if delegate is not None and hasattr(delegate, "list_by_field_in"):
+            return await delegate.list_by_field_in(tenant_id, field, values, limit=limit)
         if not values:
             return []
         return await self.list_by_tenant(
@@ -231,7 +247,8 @@ class BaseRepository:
 class ThreatRepository(BaseRepository):
     """Specialized repository for alerts and high-volume Layer 1 threats/flows."""
     def __init__(self, collection_name: str = "alerts"):
-        super().__init__(collection_name)
+        from backend.database.clickhouse_repos import ClickHouseAlertsRepository
+        super().__init__(collection_name, ch_repo=ClickHouseAlertsRepository())
 
     def _prepare_doc(self, doc: dict) -> dict:
         clean = super()._prepare_doc(doc)
@@ -249,6 +266,9 @@ class ThreatRepository(BaseRepository):
         Specialized method leveraging the compound index for the dashboard.
         Query matches order: timestamp -> severity -> src_ip (implied).
         """
+        ch = self._active_ch_delegate()
+        if ch is not None:
+            return await ch.get_dashboard_stats(time_range_start, time_range_end, severity=severity)
         query: Dict[str, Any] = {
             "timestamp": {"$gte": time_range_start, "$lte": time_range_end}
         }
@@ -268,6 +288,9 @@ class ThreatRepository(BaseRepository):
         tenant_id: Optional[str] = None,
     ) -> int:
         """Counts anomaly/malicious/actionable threat records within a time window."""
+        ch = self._active_ch_delegate()
+        if ch is not None:
+            return await ch.count_anomalies_in_window(start_ts, end_ts, inclusive_end=inclusive_end, tenant_id=tenant_id)
         time_filter = {"$gte": start_ts, "$lte": end_ts} if inclusive_end else {"$gte": start_ts, "$lt": end_ts}
         query: Dict[str, Any] = {
             "timestamp": time_filter,
@@ -295,6 +318,13 @@ class ThreatRepository(BaseRepository):
         skip: int = 0,
     ) -> List[Dict[str, Any]]:
         """Structured search over threat/alert logs without leaking DB query syntax to routes."""
+        ch = self._active_ch_delegate()
+        if ch is not None:
+            return await ch.search_logs(
+                severity=severity, search=search, ip=ip, src_ip=src_ip, dst_ip=dst_ip,
+                start_time=start_time, end_time=end_time, tenant_id=tenant_id,
+                limit=limit, skip=skip,
+            )
         filters: Dict[str, Any] = {}
         if severity and severity.upper() != "ALL":
             filters["severity"] = severity.lower()
@@ -549,20 +579,23 @@ class PredictionsRepository(BaseRepository):
     """
     Stores raw prediction records (raw_features + fusion metadata) for lazy on-demand
     explainability. Each document corresponds to one inference call.
-
-    DATA RETENTION NOTE: Documents contain raw_features (71 network flow statistics).
-    Apply TTL index or anonymisation policy before production deployment.
-    See PredictionRecord docstring in contracts.py.
     """
     def __init__(self):
-        super().__init__("predictions")
+        from backend.database.clickhouse_repos import ClickHousePredictionsRepository
+        super().__init__("predictions", ch_repo=ClickHousePredictionsRepository())
 
     async def store_prediction(self, record: dict) -> str:
         """Inserts a prediction record and returns its string ID."""
+        ch = self._active_ch_delegate()
+        if ch is not None:
+            return await ch.store_prediction(record)
         return await self.create(record)
 
     async def get_prediction(self, prediction_id: str) -> dict:
         """Retrieves a prediction record by ID. Raises DocumentNotFoundError if absent."""
+        ch = self._active_ch_delegate()
+        if ch is not None:
+            return await ch.get_prediction(prediction_id)
         return await self.get(prediction_id)
 
 
@@ -588,11 +621,16 @@ roles_repo = BaseRepository("roles", pg_repo=_build_pg_repo("RoleModel", "roles"
 # 4. Registered Network Sensors
 sensors_repo = SensorsRepository()
 
+def _build_ch_repo(cls_name: str):
+    from backend.database import clickhouse_repos
+    return getattr(clickhouse_repos, cls_name)()
+
+
 # 5. Sensor Operational Status
-sensor_health_repo = BaseRepository("sensor_health")
+sensor_health_repo = BaseRepository("sensor_health", ch_repo=_build_ch_repo("ClickHouseSensorHealthRepository"))
 
 # 6. Normalised Events
-network_events_repo = BaseRepository("network_events")
+network_events_repo = BaseRepository("network_events", ch_repo=_build_ch_repo("ClickHouseEventsRepository"))
 events_repo = network_events_repo  # Backward compatibility alias
 
 # 7. Detection Configurations

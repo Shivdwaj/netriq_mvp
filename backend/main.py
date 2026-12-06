@@ -21,6 +21,7 @@ from backend.utils.exceptions import NetriqException
 from backend.utils.logger import get_logger
 from backend.database.database import DatabaseManager
 from backend.database.postgres.connection import PostgresManager
+from backend.database.clickhouse import ClickHouseManager
 from backend.response.response_engine import ResponseEngine
 
 # Import Middlewares
@@ -61,6 +62,7 @@ async def lifespan(app: FastAPI):
     # --- STARTUP ---
     logger.info("Starting NETRIQ API...")
     await PostgresManager.connect()
+    await ClickHouseManager.connect()
     await DatabaseManager.connect_db()
     logger.info("Database connected.")
     from backend.services.settings_service import settings_service
@@ -99,6 +101,7 @@ async def lifespan(app: FastAPI):
     except Exception:
         pass
     await DatabaseManager.close_db()
+    await ClickHouseManager.close()
     await PostgresManager.close()
     await app.state.response_engine.close()
     logger.info("Cleanup complete.")
