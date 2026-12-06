@@ -22,6 +22,8 @@ from backend.utils.logger import get_logger
 from backend.database.database import DatabaseManager
 from backend.database.postgres.connection import PostgresManager
 from backend.database.clickhouse import ClickHouseManager
+from backend.database.minio_store import MinioManager
+from backend.database.redis_store import RedisManager
 from backend.response.response_engine import ResponseEngine
 
 # Import Middlewares
@@ -63,7 +65,12 @@ async def lifespan(app: FastAPI):
     logger.info("Starting NETRIQ API...")
     await PostgresManager.connect()
     await ClickHouseManager.connect()
-    await DatabaseManager.connect_db()
+    await MinioManager.connect()
+    await RedisManager.connect()
+    if not PostgresManager.is_connected():
+        await DatabaseManager.connect_db()
+    else:
+        logger.info("[Startup] Neon/PostgreSQL active as primary operational store; skipping legacy MongoDB connection.")
     logger.info("Database connected.")
     from backend.services.settings_service import settings_service
     await settings_service.load_persisted_settings()
@@ -101,6 +108,8 @@ async def lifespan(app: FastAPI):
     except Exception:
         pass
     await DatabaseManager.close_db()
+    await RedisManager.close()
+    await MinioManager.close()
     await ClickHouseManager.close()
     await PostgresManager.close()
     await app.state.response_engine.close()

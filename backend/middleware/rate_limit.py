@@ -103,6 +103,27 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         now = time.time()
 
         try:
+            from backend.database.redis_store import RedisManager
+            if RedisManager.is_connected():
+                redis_res = await RedisManager.incr_window(f"rl:{cache_key}", window)
+                if redis_res is not None:
+                    count, retry_after = redis_res
+                    if count > limit:
+                        logger.warning(
+                            f"[RateLimit] Redis rate limit exceeded for {client_ip} on [{bucket}] {path} "
+                            f"({count}/{limit}). Retry-After: {retry_after}s"
+                        )
+                        return JSONResponse(
+                            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                            content={
+                                "error": "TooManyRequests",
+                                "message": f"Rate limit exceeded for {bucket} tier. Try again in {retry_after} seconds.",
+                                "retry_after": retry_after
+                            },
+                            headers={"Retry-After": str(retry_after)}
+                        )
+                    return await call_next(request)
+
             async with self._lock:
                 if len(self._cache) >= MAX_CACHE_ENTRIES:
                     self._evict_stale_or_oldest(now)

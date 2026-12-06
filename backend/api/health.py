@@ -3,6 +3,10 @@ import platform
 from fastapi import APIRouter
 from typing import Dict, Any
 from backend.database.database import DatabaseManager
+from backend.database.postgres.connection import PostgresManager
+from backend.database.clickhouse import ClickHouseManager
+from backend.database.minio_store import MinioManager
+from backend.database.redis_store import RedisManager
 from backend.services.monitoring_service import monitoring_service
 from backend.ai.model_manager import ModelManager
 
@@ -13,29 +17,42 @@ except ImportError:
 
 router = APIRouter(prefix="/health", tags=["health"])
 
+
 @router.get("", response_model=Dict[str, Any])
 async def health_check():
     """
     Public health check endpoint.
-    Aggregates status of DB, model manager, live sniffer, and host OS hardware metrics.
-    Accurately identifies MongoDB vs volatile in-memory fallback, reporting degraded when MongoDB is offline.
+    Reports per-store health across Neon/PostgreSQL, ClickHouse, MinIO, Redis,
+    and legacy MongoDB fallback without allowing ClickHouse or Redis outages
+    to mark operational/ARC control planes offline.
     """
-    db_persistent_ok = await DatabaseManager.health_check()
-    is_in_memory = DatabaseManager.is_in_memory()
+    pg_ok = await PostgresManager.health_check()
+    ch_ok = await ClickHouseManager.health_check()
+    minio_ok = await MinioManager.health_check()
+    redis_ok = await RedisManager.health_check()
+    mongo_ok = False if pg_ok else await DatabaseManager.health_check()
+    is_in_memory = False if pg_ok else DatabaseManager.is_in_memory()
+
+    db_persistent_ok = pg_ok or mongo_ok
     mon_status = monitoring_service.get_status()
     monitor_online = mon_status.get("is_running", False)
-    
+
     mm = ModelManager()
     models_ready = bool(mm._models)
 
-    if db_persistent_ok:
+    if pg_ok:
         db_component_status = "online"
+        storage_name = "postgresql"
+    elif mongo_ok:
+        db_component_status = "online"
+        storage_name = "mongodb"
     elif is_in_memory:
         db_component_status = "degraded (in-memory fallback)"
+        storage_name = "in-memory"
     else:
         db_component_status = "offline"
+        storage_name = "none"
 
-    # Overall status: degraded if database is in-memory or offline, or models not ready
     overall = "healthy" if (db_persistent_ok and models_ready) else "degraded"
 
     host_info = {
@@ -68,11 +85,14 @@ async def health_check():
         "components": {
             "database": db_component_status,
             "database_persistent": db_persistent_ok,
-            "database_storage": "mongodb" if db_persistent_ok else ("in-memory" if is_in_memory else "none"),
+            "database_storage": storage_name,
+            "postgres": "online" if pg_ok else "offline",
+            "clickhouse": "online" if ch_ok else "degraded/offline",
+            "minio": "online" if minio_ok else "offline",
+            "redis": "online" if redis_ok else "inactive",
             "model_manager": "online" if models_ready else "initializing",
-            "live_monitor": "running" if monitor_online else "stopped"
+            "live_monitor": "running" if monitor_online else "stopped",
         },
         "host": host_info,
-        "timestamp": time.time()
+        "timestamp": time.time(),
     }
-

@@ -24,6 +24,7 @@ from backend.database.collections import (
     audit_logs_repo,
     incidents_repo
 )
+from backend.database.minio_store import MinioManager, EvidenceStorageError
 from backend.schemas.entities import (
     Evidence,
     EvidenceType,
@@ -111,21 +112,37 @@ class EvidenceService:
         expires_at = now + (retention_days * 86400)
         expires_at_iso = datetime.fromtimestamp(expires_at, tz=timezone.utc).isoformat()
 
-        # Build external storage directory: storage/evidence/<tenant_id>/<incident_id>/
-        incident_dir = self.storage_dir / tenant_id / incident_id
-        incident_dir.mkdir(parents=True, exist_ok=True)
-        file_path = incident_dir / f"{evidence_id}.pcap"
-
         # Generate binary content and SHA-256 digest
         pcap_bytes = self._build_pcap_bytes(packets)
         file_hash = hashlib.sha256(pcap_bytes).hexdigest()
         file_size = len(pcap_bytes)
 
-        # Write to external file storage
-        with open(file_path, "wb") as f:
-            f.write(pcap_bytes)
-
-        relative_path = str(file_path.relative_to(self.storage_dir.parent)).replace("\\", "/")
+        object_key = f"{tenant_id}/{incident_id}/{evidence_id}.pcap"
+        if MinioManager.is_enabled() or MinioManager.is_connected():
+            # Fail loudly if MinIO is enabled but unavailable/failing
+            await MinioManager.put_object(
+                object_key=object_key,
+                data=pcap_bytes,
+                content_type="application/vnd.tcpdump.pcap",
+                metadata={
+                    "evidence_id": evidence_id,
+                    "tenant_id": tenant_id,
+                    "incident_id": incident_id,
+                    "sensor_id": sensor_id,
+                    "sha256": file_hash,
+                },
+            )
+            storage_backend = "minio"
+            stored_path = object_key
+        else:
+            # Local disk fallback only when MinIO is not enabled (e.g. offline unit tests)
+            incident_dir = self.storage_dir / tenant_id / incident_id
+            incident_dir.mkdir(parents=True, exist_ok=True)
+            file_path = incident_dir / f"{evidence_id}.pcap"
+            with open(file_path, "wb") as f:
+                f.write(pcap_bytes)
+            storage_backend = "local_disk"
+            stored_path = str(file_path.relative_to(self.storage_dir.parent)).replace("\\", "/")
 
         evidence = Evidence(
             evidence_id=evidence_id,
@@ -133,10 +150,10 @@ class EvidenceService:
             incident_id=incident_id,
             sensor_id=sensor_id,
             evidence_type=EvidenceType.SELECTIVE_PCAP,
-            file_path=relative_path,
+            file_path=stored_path,
             file_hash_sha256=file_hash,
             file_size_bytes=file_size,
-            storage_backend="local_disk",
+            storage_backend=storage_backend,
             packet_count=len(packets),
             filter_criteria=filter_criteria or {},
             captured_at=now,
@@ -168,21 +185,33 @@ class EvidenceService:
         doc = results[0]
         stored_hash = doc.get("file_hash_sha256")
         file_path_str = doc.get("file_path", "")
+        storage_backend = doc.get("storage_backend", "local_disk")
 
-        # Resolve full path on disk
-        full_path = self.storage_dir.parent / file_path_str
-        if not full_path.exists():
-            return {
-                "evidence_id": evidence_id,
-                "verified": False,
-                "error": f"Underlying storage file missing: {file_path_str}",
-                "stored_hash": stored_hash
-            }
+        if storage_backend in ("minio", "s3"):
+            try:
+                content = await MinioManager.get_object(file_path_str)
+            except EvidenceStorageError as exc:
+                return {
+                    "evidence_id": evidence_id,
+                    "verified": False,
+                    "error": str(exc),
+                    "stored_hash": stored_hash,
+                    "storage_backend": storage_backend,
+                }
+        else:
+            full_path = self.storage_dir.parent / file_path_str
+            if not full_path.exists():
+                return {
+                    "evidence_id": evidence_id,
+                    "verified": False,
+                    "error": f"Underlying storage file missing: {file_path_str}",
+                    "stored_hash": stored_hash,
+                    "storage_backend": storage_backend,
+                }
+            with open(full_path, "rb") as f:
+                content = f.read()
 
-        with open(full_path, "rb") as f:
-            content = f.read()
         computed_hash = hashlib.sha256(content).hexdigest()
-
         is_valid = (computed_hash == stored_hash)
         return {
             "evidence_id": evidence_id,
@@ -192,6 +221,7 @@ class EvidenceService:
             "computed_hash": computed_hash,
             "file_size_bytes": len(content),
             "file_path": file_path_str,
+            "storage_backend": storage_backend,
             "is_tampered": not is_valid
         }
 

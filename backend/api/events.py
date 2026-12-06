@@ -125,7 +125,9 @@ async def ingest_event_batch(
 
     # Check if the entire batch has already been processed (safe idempotent retry)
     cached_batch_key = f"batch:{payload.sensor_id}:{effective_idem_key}"
-    if cached_batch_key in _IDEMPOTENCY_CACHE:
+    from backend.database.redis_store import RedisManager
+    redis_claimed_batch = await RedisManager.check_and_set_idempotency(f"idem:{cached_batch_key}", ttl_seconds=86400)
+    if cached_batch_key in _IDEMPOTENCY_CACHE or redis_claimed_batch is False:
         all_ids = [e.event_id or f"{batch_id}-{idx}" for idx, e in enumerate(payload.events)]
         return BatchIngestResponse(
             status="acknowledged",
