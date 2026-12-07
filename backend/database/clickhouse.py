@@ -10,7 +10,11 @@ Non-blocking ClickHouse connection manager for NetrIQ high-volume analytics:
 
 import asyncio
 import os
+import re
+import threading
 from collections import deque
+from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Deque, Dict, List, Optional, Tuple
 
 import clickhouse_connect
@@ -21,6 +25,108 @@ from backend.utils.logger import get_logger
 logger = get_logger(__name__)
 
 _MAX_RETRY_BUFFER = int(os.getenv("CLICKHOUSE_RETRY_BUFFER_MAX", "10000"))
+_CH_PARAM_RE = re.compile(r"\{(\w+):([^}]+)\}")
+
+
+class DuckDBClickHouseClient:
+    """
+    Free local persistent columnar analytics client backed by DuckDB.
+    Implements the subset of clickhouse-connect's client API used by
+    ClickHouseManager (command, insert, query, close) so all NetrIQ
+    analytical repositories run natively on Windows without Docker/Cloud.
+    """
+
+    def __init__(self, db_path: str):
+        import duckdb
+
+        self._db_path = Path(db_path)
+        self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._conn = duckdb.connect(str(self._db_path))
+
+    @staticmethod
+    def _translate_ddl(sql: str) -> str:
+        cleaned = re.sub(r"\bENGINE\s*=.*$", "", sql.strip(), flags=re.IGNORECASE | re.DOTALL)
+        replacements = (
+            (r"DateTime64\([^)]+\)", "TIMESTAMPTZ"),
+            (r"LowCardinality\(\s*String\s*\)", "VARCHAR"),
+            (r"\bString\b", "VARCHAR"),
+            (r"\bFloat64\b", "DOUBLE"),
+            (r"\bUInt64\b", "BIGINT"),
+            (r"\bUInt32\b", "INTEGER"),
+            (r"\bUInt16\b", "INTEGER"),
+            (r"\bUInt8\b", "SMALLINT"),
+        )
+        for pattern, target in replacements:
+            cleaned = re.sub(pattern, target, cleaned)
+        return cleaned.strip()
+
+    @staticmethod
+    def _translate_query(sql: str, parameters: Optional[Dict[str, Any]] = None) -> Tuple[str, List[Any]]:
+        params = parameters or {}
+        translated = re.sub(r"\bcount\(\)", "COUNT(*)", sql, flags=re.IGNORECASE)
+        translated = re.sub(
+            r"positionCaseInsensitive\(\s*([^,]+?)\s*,\s*(\{[^}]+\})\s*\)",
+            r"STRPOS(LOWER(\1), LOWER(\2))",
+            translated,
+        )
+
+        bound: List[Any] = []
+
+        def _replace(match: re.Match) -> str:
+            pname = match.group(1)
+            ptype = match.group(2)
+            val = params.get(pname)
+            if ptype.startswith("Array("):
+                items = list(val or [])
+                if not items:
+                    return "(SELECT NULL WHERE FALSE)"
+                bound.extend(items)
+                return "(" + ", ".join(["?"] * len(items)) + ")"
+            bound.append(val)
+            return "?"
+
+        translated = _CH_PARAM_RE.sub(_replace, translated)
+        return translated, bound
+
+    def command(self, sql: str, parameters: Optional[Dict[str, Any]] = None) -> Any:
+        stripped = sql.strip()
+        upper = stripped.upper()
+        with self._lock:
+            if upper.startswith("CREATE TABLE"):
+                self._conn.execute(self._translate_ddl(stripped))
+                return 1
+            if upper.startswith("TRUNCATE TABLE"):
+                match = re.match(r"TRUNCATE\s+TABLE\s+(?:IF\s+EXISTS\s+)?(\w+)", stripped, flags=re.IGNORECASE)
+                if match:
+                    table = match.group(1)
+                    self._conn.execute(f"DELETE FROM {table}")
+                return 1
+            translated, bound = self._translate_query(stripped, parameters)
+            self._conn.execute(translated, bound)
+            return 1
+
+    def insert(self, table: str, rows: List[List[Any]], column_names: Optional[List[str]] = None) -> None:
+        if not rows:
+            return
+        cols = list(column_names or [])
+        col_sql = ", ".join(cols)
+        placeholders = ", ".join(["?"] * len(cols))
+        sql = f"INSERT INTO {table} ({col_sql}) VALUES ({placeholders})"
+        with self._lock:
+            self._conn.executemany(sql, rows)
+
+    def query(self, sql: str, parameters: Optional[Dict[str, Any]] = None) -> SimpleNamespace:
+        translated, bound = self._translate_query(sql, parameters)
+        with self._lock:
+            cur = self._conn.execute(translated, bound)
+            col_names = [desc[0] for desc in (cur.description or [])]
+            result_rows = cur.fetchall()
+        return SimpleNamespace(column_names=col_names, result_rows=result_rows)
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
 
 
 class ClickHouseManager:
@@ -44,6 +150,20 @@ class ClickHouseManager:
         if not enabled:
             logger.info("[ClickHouseManager] CLICKHOUSE_ENABLED=false; analytics store inactive.")
             return False
+
+        engine_mode = os.getenv("CLICKHOUSE_ENGINE", settings.clickhouse_engine).lower()
+        duckdb_path = os.getenv("CLICKHOUSE_DUCKDB_PATH", settings.clickhouse_duckdb_path)
+
+        if engine_mode == "duckdb":
+            try:
+                cls.client = await asyncio.to_thread(DuckDBClickHouseClient, duckdb_path)
+                await cls.ensure_tables()
+                logger.info(f"[ClickHouseManager] Connected local DuckDB analytics engine ({duckdb_path}).")
+                return True
+            except Exception as exc:
+                cls.client = None
+                logger.warning(f"[ClickHouseManager] Local DuckDB engine failed ({exc}); running in degraded mode.")
+                return False
 
         host = os.getenv("CLICKHOUSE_HOST", settings.clickhouse_host)
         port = int(os.getenv("CLICKHOUSE_PORT", str(settings.clickhouse_port)))
@@ -72,6 +192,17 @@ class ClickHouseManager:
             logger.info(f"[ClickHouseManager] Connected to ClickHouse ({host}:{port}/{database}, secure={secure}).")
             return True
         except Exception as exc:
+            if engine_mode == "auto" and host in ("localhost", "127.0.0.1"):
+                try:
+                    cls.client = await asyncio.to_thread(DuckDBClickHouseClient, duckdb_path)
+                    await cls.ensure_tables()
+                    logger.info(
+                        f"[ClickHouseManager] Local ClickHouse server unavailable ({exc}); "
+                        f"using persistent DuckDB analytics engine ({duckdb_path})."
+                    )
+                    return True
+                except Exception as duck_exc:
+                    logger.warning(f"[ClickHouseManager] DuckDB fallback failed ({duck_exc}).")
             cls.client = None
             logger.warning(
                 f"[ClickHouseManager] ClickHouse unavailable ({exc}); running in degraded mode "

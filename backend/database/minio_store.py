@@ -9,8 +9,11 @@ S3-compatible MinIO object storage manager for NetrIQ forensic evidence:
 """
 
 import asyncio
+import hashlib
+import json
 import os
-from typing import Any, Optional
+from pathlib import Path
+from typing import Any, Dict, Optional
 
 import boto3
 from botocore.client import Config
@@ -24,6 +27,84 @@ logger = get_logger(__name__)
 
 class EvidenceStorageError(RuntimeError):
     """Raised when MinIO/S3 evidence storage fails an upload, download, or bucket check."""
+
+
+class _LocalS3Body:
+    def __init__(self, data: bytes):
+        self._data = data
+
+    def read(self) -> bytes:
+        return self._data
+
+    def close(self) -> None:
+        return None
+
+
+class LocalDiskS3Client:
+    """
+    Free, persistent local S3-compatible disk object store for Windows/dev.
+    Implements head_bucket, create_bucket, put_object, and get_object so
+    MinioManager and EvidenceService persist PCAPs & forensic artifacts on disk
+    without requiring Docker or paid MinIO licenses.
+    """
+
+    def __init__(self, base_dir: str):
+        self._root = Path(base_dir).resolve()
+        self._root.mkdir(parents=True, exist_ok=True)
+
+    def _bucket_dir(self, bucket: str) -> Path:
+        safe_bucket = bucket.strip().replace("\\", "/")
+        if not safe_bucket or "/" in safe_bucket or ".." in safe_bucket:
+            raise ValueError(f"Invalid bucket name: {bucket}")
+        return (self._root / safe_bucket).resolve()
+
+    def _object_path(self, bucket: str, key: str) -> Path:
+        bucket_dir = self._bucket_dir(bucket)
+        rel = key.lstrip("/\\").replace("\\", "/")
+        target = (bucket_dir / rel).resolve()
+        if not target.is_relative_to(bucket_dir):
+            raise EvidenceStorageError(f"Unsafe object key traversal rejected: {key}")
+        return target
+
+    def head_bucket(self, Bucket: str) -> Dict[str, Any]:
+        bdir = self._bucket_dir(Bucket)
+        if not bdir.is_dir():
+            raise ClientError({"Error": {"Code": "404", "Message": "NoSuchBucket"}}, "HeadBucket")
+        return {}
+
+    def create_bucket(self, Bucket: str) -> Dict[str, Any]:
+        bdir = self._bucket_dir(Bucket)
+        bdir.mkdir(parents=True, exist_ok=True)
+        return {}
+
+    def put_object(
+        self,
+        Bucket: str,
+        Key: str,
+        Body: bytes,
+        ContentType: str = "application/octet-stream",
+        Metadata: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]:
+        self.create_bucket(Bucket)
+        obj_path = self._object_path(Bucket, Key)
+        obj_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = bytes(Body)
+        obj_path.write_bytes(payload)
+
+        meta_path = (self._bucket_dir(Bucket) / ".meta" / (Key.lstrip("/\\").replace("\\", "/") + ".json")).resolve()
+        if meta_path.is_relative_to(self._bucket_dir(Bucket)):
+            meta_path.parent.mkdir(parents=True, exist_ok=True)
+            meta_path.write_text(
+                json.dumps({"content_type": ContentType, "metadata": Metadata or {}}),
+                encoding="utf-8",
+            )
+        return {"ETag": hashlib.md5(payload).hexdigest()}
+
+    def get_object(self, Bucket: str, Key: str) -> Dict[str, Any]:
+        obj_path = self._object_path(Bucket, Key)
+        if not obj_path.is_file():
+            raise ClientError({"Error": {"Code": "NoSuchKey", "Message": f"Missing object {Key}"}}, "GetObject")
+        return {"Body": _LocalS3Body(obj_path.read_bytes())}
 
 
 class MinioManager:
@@ -49,7 +130,25 @@ class MinioManager:
             logger.info("[MinioManager] MINIO_ENABLED=false; MinIO evidence backend inactive.")
             return False
 
+        engine_mode = os.getenv("MINIO_ENGINE", settings.minio_engine).lower()
+        local_dir = os.getenv("MINIO_LOCAL_DIR", settings.minio_local_dir)
         endpoint = os.getenv("MINIO_ENDPOINT", settings.minio_endpoint)
+
+        if engine_mode == "local":
+            try:
+                def _open_local():
+                    c = LocalDiskS3Client(local_dir)
+                    c.create_bucket(cls.bucket)
+                    return c
+
+                cls.client = await asyncio.to_thread(_open_local)
+                logger.info(f"[MinioManager] Connected local persistent evidence store '{cls.bucket}' ({local_dir}).")
+                return True
+            except Exception as exc:
+                cls.client = None
+                logger.warning(f"[MinioManager] Local evidence store failed ({exc}); evidence uploads will fail safely.")
+                return False
+
         access_key = os.getenv("MINIO_ACCESS_KEY", settings.minio_access_key)
         secret_key = os.getenv("MINIO_SECRET_KEY", settings.minio_secret_key)
         region = os.getenv("MINIO_REGION", settings.minio_region)
@@ -81,6 +180,21 @@ class MinioManager:
             logger.info(f"[MinioManager] Connected to MinIO/S3 bucket '{cls.bucket}' ({endpoint}).")
             return True
         except Exception as exc:
+            if engine_mode == "auto" and ("localhost" in endpoint or "127.0.0.1" in endpoint):
+                try:
+                    def _open_local_fallback():
+                        c = LocalDiskS3Client(local_dir)
+                        c.create_bucket(cls.bucket)
+                        return c
+
+                    cls.client = await asyncio.to_thread(_open_local_fallback)
+                    logger.info(
+                        f"[MinioManager] Local MinIO HTTP endpoint unavailable ({exc}); "
+                        f"using persistent local S3 disk store '{cls.bucket}' ({local_dir})."
+                    )
+                    return True
+                except Exception as local_exc:
+                    logger.warning(f"[MinioManager] Local disk fallback failed ({local_exc}).")
             cls.client = None
             logger.warning(f"[MinioManager] MinIO unavailable ({exc}); evidence uploads will fail safely.")
             return False

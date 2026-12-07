@@ -8,6 +8,7 @@ if str(ROOT_DIR) not in sys.path:
 
 from dotenv import load_dotenv
 load_dotenv(Path(__file__).parent / ".env")  # Always load backend/.env regardless of CWD
+load_dotenv(ROOT_DIR / ".env.local", override=False)  # Fallback to Neon CLI .env.local
 
 # NETRIQ Main Entrypoint (Real ML models & WebSockets active - Updated live pipeline)
 import os
@@ -53,6 +54,7 @@ from backend.api.events import router as events_router
 from backend.api.threats import router as threats_router
 from backend.api.management import router as management_router
 from backend.api.rules import router as rules_router
+from backend.api.neon import router as neon_router
 from backend.api.websocket import router as websocket_router, websocket_endpoint
 
 logger = get_logger(__name__)
@@ -177,6 +179,7 @@ app.include_router(events_router, prefix="/api/v1")
 app.include_router(threats_router, prefix="/api/v1")
 app.include_router(management_router, prefix="/api/v1")
 app.include_router(rules_router, prefix="/api/v1")
+app.include_router(neon_router, prefix="/api/v1")
 app.include_router(health_router)  # Also expose root /health for docker/lb health checks
 app.include_router(websocket_router)  # WebSockets sit at root /ws
 app.websocket("/ws")(websocket_endpoint)

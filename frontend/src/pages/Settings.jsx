@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import api from '../services/api';
 import { settingsService } from '../services/settings';
+import { neonService } from '../services/neon';
 
 export const Settings = () => {
   // Real detection threshold states
@@ -341,6 +342,30 @@ export const Settings = () => {
               <Shield className="w-4 h-4 text-blue-600 shrink-0 mt-0.5" />
               <div className="text-[11px] text-blue-900 leading-relaxed">
                 <strong>Zero-Trust Configuration:</strong> Master API credentials and firewall secrets remain isolated in server environment variables to protect against browser inspection leaks.
+              </div>
+            </div>
+
+            {/* Neon Cloud Primitives Summary */}
+            <div className="p-3 rounded-xl border border-[#e2eaf4] bg-[#f8fafc] space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold text-[#0a1c3d]">Neon Cloud Branch</span>
+                <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
+                  {healthData?.components?.neon_branch || 'unconfigured'}
+                </span>
+              </div>
+              <div className="grid grid-cols-2 gap-2 text-[11px]">
+                <div className="text-[#687d9a]">
+                  Postgres: <span className="font-semibold text-[#0a1c3d]">{healthData?.components?.postgres || 'offline'}</span>
+                </div>
+                <div className="text-[#687d9a]">
+                  Functions: <span className="font-semibold text-[#0a1c3d]">{healthData?.components?.neon_functions || 'unconfigured'}</span>
+                </div>
+                <div className="text-[#687d9a]">
+                  Auth Client: <span className="font-semibold text-[#0a1c3d]">{neonService.isAuthConfigured() ? 'ready' : (healthData?.components?.neon_auth || 'unconfigured')}</span>
+                </div>
+                <div className="text-[#687d9a]">
+                  Realtime: <span className="font-semibold text-[#0a1c3d]">{neonService.isRealtimeConfigured() ? 'ready' : (healthData?.components?.neon_realtime || 'unconfigured')}</span>
+                </div>
               </div>
             </div>
           </div>

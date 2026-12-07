@@ -3,11 +3,17 @@
 import asyncio
 import os
 from logging.config import fileConfig
+from pathlib import Path
 
 from alembic import context
+from dotenv import load_dotenv
 from sqlalchemy import pool, text
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import async_engine_from_config
+
+_ROOT_DIR = Path(__file__).resolve().parent.parent
+load_dotenv(_ROOT_DIR / "backend" / ".env", override=False)
+load_dotenv(_ROOT_DIR / ".env.local", override=False)
 
 from backend.config.database import get_database_settings
 from backend.database.postgres.base import Base, NETRIQ_SCHEMAS, SQLITE_SCHEMA_TRANSLATE_MAP
@@ -27,6 +33,7 @@ def _resolve_migration_url() -> tuple[str, dict]:
     raw = (
         config.get_main_option("sqlalchemy.url")
         or os.getenv("DATABASE_DIRECT_URL")
+        or os.getenv("DATABASE_URL_UNPOOLED")
         or os.getenv("DATABASE_URL")
         or settings.effective_direct_url
         or "sqlite+aiosqlite:///./storage/netriq_dev.db"

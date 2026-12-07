@@ -80,6 +80,9 @@ async def health_check():
         except Exception:
             pass
 
+    from backend.services.neon_service import neon_service
+    neon_cfg = neon_service.get_public_config()
+
     return {
         "status": overall,
         "components": {
@@ -90,6 +93,11 @@ async def health_check():
             "clickhouse": "online" if ch_ok else "degraded/offline",
             "minio": "online" if minio_ok else "offline",
             "redis": "online" if redis_ok else "inactive",
+            "neon_branch": neon_cfg.get("branch") or "unconfigured",
+            "neon_auth": "configured" if neon_cfg["auth"]["configured"] else "unconfigured",
+            "neon_ai_gateway": "configured" if neon_cfg["ai_gateway"]["configured"] else "unconfigured",
+            "neon_functions": "configured" if neon_cfg["functions"]["configured"] else "unconfigured",
+            "neon_realtime": "configured" if neon_cfg["realtime"]["configured"] else "unconfigured",
             "model_manager": "online" if models_ready else "initializing",
             "live_monitor": "running" if monitor_online else "stopped",
         },

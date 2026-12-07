@@ -48,8 +48,8 @@ class RedisManager:
             client = aioredis.from_url(
                 redis_url,
                 decode_responses=True,
-                socket_connect_timeout=2,
-                socket_timeout=2,
+                socket_connect_timeout=5,
+                socket_timeout=5,
             )
             await client.ping()
             cls.client = client
