@@ -30,40 +30,77 @@ _PLACEHOLDER_SECRETS = {"", "secret", "secret_key", "changeme", "default", "plac
 _PLACEHOLDER_HOSTS = ("firewall.local", "sdn-controller.local", "localhost", "127.0.0.1")
 
 
+def _validate_adapter_endpoint(
+    name: str,
+    url: str,
+    key: str,
+    allow_insecure_http: bool,
+) -> Optional[str]:
+    """Validates non-placeholder credentials, host, and HTTPS requirement for an active production adapter."""
+    if key.strip().lower() in _PLACEHOLDER_SECRETS:
+        return f"{name}_API_KEY uses empty or placeholder production value"
+    url_norm = url.strip().lower()
+    if not url_norm or any(h in url_norm for h in _PLACEHOLDER_HOSTS):
+        return f"{name}_API_URL uses empty or placeholder host value"
+    if not allow_insecure_http and not url_norm.startswith("https://"):
+        return (
+            f"{name}_API_URL must use https:// in production "
+            "(set NETRIQ_ALLOW_HTTP_ENFORCEMENT_IN_PROD=true for approved exceptions)"
+        )
+    return None
+
+
 def validate_production_enforcement_config() -> Dict[str, Any]:
     """
-    Ensures production deployments never silently simulate containment using
-    NoOp adapters or placeholder endpoints/secrets unless explicitly overridden
-    for isolated drill testing via NETRIQ_ALLOW_NOOP_IN_PROD=true.
+    Validates production enforcement configuration with separated concerns:
+    - NoOp adapters are rejected in production unless NETRIQ_ALLOW_NOOP_IN_PROD=true.
+    - Active adapters are ALWAYS validated for non-placeholder credentials, hosts, and HTTPS
+      (unless NETRIQ_ALLOW_HTTP_ENFORCEMENT_IN_PROD=true), even if NETRIQ_ALLOW_NOOP_IN_PROD=true.
     """
     env = os.getenv("ENVIRONMENT", "development").strip().lower()
     is_prod = env in ("production", "prod")
     allow_noop = os.getenv("NETRIQ_ALLOW_NOOP_IN_PROD", "false").strip().lower() in ("true", "1", "yes")
+    allow_insecure_http = os.getenv("NETRIQ_ALLOW_HTTP_ENFORCEMENT_IN_PROD", "false").strip().lower() in (
+        "true",
+        "1",
+        "yes",
+    )
 
     fw_type = get_firewall_adapter_type()
-    fw_key = os.getenv("FIREWALL_API_KEY", "").strip()
-    fw_url = os.getenv("FIREWALL_API_URL", "").strip().lower()
+    fw_key = os.getenv("FIREWALL_API_KEY", "")
+    fw_url = os.getenv("FIREWALL_API_URL", "")
     q_mode = get_quarantine_mode()
-    q_key = os.getenv("QUARANTINE_API_KEY", "").strip()
-    q_url = os.getenv("QUARANTINE_API_URL", "").strip().lower()
+    q_key = os.getenv("QUARANTINE_API_KEY", "")
+    q_url = os.getenv("QUARANTINE_API_URL", "")
 
     issues: List[str] = []
-    if is_prod and not allow_noop:
-        if fw_type != "generic_rest":
+    if is_prod:
+        if fw_type == "noop":
+            if not allow_noop:
+                issues.append("FIREWALL_ADAPTER_TYPE='noop' (expected 'generic_rest')")
+        elif fw_type != "generic_rest":
             issues.append(f"FIREWALL_ADAPTER_TYPE={fw_type!r} (expected 'generic_rest')")
-        elif fw_key.lower() in _PLACEHOLDER_SECRETS or not fw_url or any(h in fw_url for h in _PLACEHOLDER_HOSTS):
-            issues.append("FIREWALL_API_URL/FIREWALL_API_KEY uses empty or placeholder production value")
+        else:
+            fw_issue = _validate_adapter_endpoint("FIREWALL", fw_url, fw_key, allow_insecure_http)
+            if fw_issue:
+                issues.append(fw_issue)
 
-        if q_mode != "active":
+        if q_mode == "noop":
+            if not allow_noop:
+                issues.append("QUARANTINE_MODE='noop' (expected 'active')")
+        elif q_mode != "active":
             issues.append(f"QUARANTINE_MODE={q_mode!r} (expected 'active')")
-        elif q_key.lower() in _PLACEHOLDER_SECRETS or not q_url or any(h in q_url for h in _PLACEHOLDER_HOSTS):
-            issues.append("QUARANTINE_API_URL/QUARANTINE_API_KEY uses empty or placeholder production value")
+        else:
+            q_issue = _validate_adapter_endpoint("QUARANTINE", q_url, q_key, allow_insecure_http)
+            if q_issue:
+                issues.append(q_issue)
 
     is_simulated = fw_type == "noop" or q_mode == "noop"
     return {
         "environment": env,
         "is_production": is_prod,
         "allow_noop_override": allow_noop,
+        "allow_insecure_http": allow_insecure_http,
         "simulated": is_simulated,
         "firewall_adapter_type": fw_type,
         "quarantine_mode": q_mode,
@@ -248,11 +285,25 @@ class ARCOutboxWorker:
         )
         return actions_taken
 
+    async def _publish_heartbeat(self) -> None:
+        try:
+            from backend.database.redis_store import RedisManager
+            if RedisManager.is_connected() and RedisManager.client is not None:
+                ttl = max(15, int(self.poll_interval * 5))
+                await RedisManager.client.set(
+                    "arc:outbox_worker:heartbeat",
+                    f"{self.worker_id}:{time.time()}",
+                    ex=ttl,
+                )
+        except Exception:
+            pass
+
     async def run_once(self) -> Dict[str, Any]:
         """Executes a single poll-and-dispatch cycle when PostgreSQL is connected."""
         if not PostgresManager.is_connected():
             return {"skipped": True, "reason": "postgres_disconnected"}
         self._cycles += 1
+        await self._publish_heartbeat()
         res = await self.dispatcher.dispatch_once(
             self.execute_command,
             reclaim_stale_seconds=self.stale_claim_seconds,
@@ -322,9 +373,11 @@ async def _run_standalone() -> None:
     load_dotenv("backend/.env", override=False)
     load_dotenv(".env.local", override=False)
     from backend.config.database import get_database_settings
+    from backend.database.redis_store import RedisManager
     get_database_settings.cache_clear()
 
     await PostgresManager.connect()
+    await RedisManager.connect()
     if not PostgresManager.is_connected():
         raise RuntimeError("Standalone ARC Outbox Worker requires PostgreSQL DATABASE_URL.")
 
@@ -351,6 +404,7 @@ async def _run_standalone() -> None:
         await stop_event.wait()
     finally:
         await worker.stop()
+        await RedisManager.close()
         await PostgresManager.close()
 
 

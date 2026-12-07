@@ -621,6 +621,20 @@ class PostgresOutboxRepository(PostgresBaseRepository):
             await sess.commit()
             return int(res.rowcount or 0)
 
+    async def get_oldest_pending_age_seconds(self) -> float:
+        """Returns age in seconds of the oldest unclaimed pending outbox event, or 0.0 if none."""
+        async with PostgresManager.session() as sess:
+            res = await sess.execute(
+                select(OutboxEventModel.created_at)
+                .where(OutboxEventModel.status == "pending")
+                .order_by(OutboxEventModel.created_at.asc())
+                .limit(1)
+            )
+            oldest = res.scalar_one_or_none()
+            if oldest is None:
+                return 0.0
+            return max(0.0, time.time() - float(oldest))
+
 
 class PostgresRateLimitRepository(PostgresBaseRepository):
     """Atomic shared fixed-window rate-limit counter store across backend instances."""

@@ -1,3 +1,4 @@
+import os
 import time
 import platform
 from fastapi import APIRouter
@@ -82,6 +83,8 @@ async def health_check():
 
     from backend.services.neon_service import neon_service
     from backend.self_defense.outbox_worker import arc_outbox_worker
+    from backend.database.collections import outbox_repo
+
     neon_cfg = neon_service.get_public_config()
     spool_status = ClickHouseManager.get_spool_status()
     outbox_status = arc_outbox_worker.get_status()
@@ -89,20 +92,53 @@ async def health_check():
     enforcement_valid = bool(enforcement_cfg.get("valid", True))
     enforcement_simulated = bool(enforcement_cfg.get("simulated", False))
     enforcement_is_prod = bool(enforcement_cfg.get("is_production", False))
+    external_worker_mode = os.getenv("ARC_OUTBOX_EXTERNAL_WORKER", "false").strip().lower() in ("true", "1", "yes")
+
+    consumer_available = True
+    outbox_component = "running" if outbox_status["running"] else ("external" if external_worker_mode else "stopped")
+
+    if pg_ok:
+        if outbox_status["running"]:
+            consumer_available = True
+            outbox_component = "running"
+        elif external_worker_mode:
+            external_ok = True
+            try:
+                stale_lag_sec = float(os.getenv("ARC_OUTBOX_STALE_LAG_SEC", "30.0"))
+                if await outbox_repo._active_pg_delegate().get_oldest_pending_age_seconds() > stale_lag_sec:
+                    external_ok = False
+            except Exception:
+                pass
+            if external_ok and redis_ok and RedisManager.client is not None:
+                try:
+                    if not await RedisManager.client.get("arc:outbox_worker:heartbeat"):
+                        external_ok = False
+                except Exception:
+                    external_ok = False
+            consumer_available = external_ok
+            outbox_component = "external (active)" if external_ok else "degraded (external_worker_unavailable)"
+        else:
+            consumer_available = False
+            outbox_component = "stopped (consumer_unavailable)"
+
     if not enforcement_valid:
         overall = "degraded"
         outbox_component = "degraded (noop_blocked_in_production)"
         enforcement_suffix = " (blocked_in_production)"
     elif enforcement_is_prod and enforcement_simulated:
         overall = "degraded"
-        outbox_component = (
-            "simulated (running_with_noop_override)"
-            if outbox_status["running"]
-            else "simulated (stopped)"
-        )
         enforcement_suffix = " (simulated_in_production)"
+        if pg_ok and not consumer_available:
+            outbox_component = "simulated (consumer_unavailable)"
+        elif outbox_status["running"]:
+            outbox_component = "simulated (running_with_noop_override)"
+        elif external_worker_mode:
+            outbox_component = "simulated (external)"
+        else:
+            outbox_component = "simulated (stopped)"
     else:
-        outbox_component = "running" if outbox_status["running"] else "stopped"
+        if pg_ok and not consumer_available:
+            overall = "degraded"
         enforcement_suffix = " (simulated)" if enforcement_simulated else ""
 
     return {

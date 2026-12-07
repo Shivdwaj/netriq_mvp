@@ -107,6 +107,8 @@ services:
       - QUARANTINE_MODE=${QUARANTINE_MODE:?QUARANTINE_MODE must be configured (e.g. active for production)}
       - QUARANTINE_API_URL=${QUARANTINE_API_URL:?QUARANTINE_API_URL must be configured}
       - QUARANTINE_API_KEY=${QUARANTINE_API_KEY:?QUARANTINE_API_KEY must be provided}
+      - ARC_OUTBOX_WORKER_ENABLED=${ARC_OUTBOX_WORKER_ENABLED:-false}
+      - ARC_OUTBOX_EXTERNAL_WORKER=${ARC_OUTBOX_EXTERNAL_WORKER:-true}
       - RATE_LIMIT_DEFAULT=${RATE_LIMIT_DEFAULT:-120}
       - ANOMALY_DETECTOR_ENABLED=${ANOMALY_DETECTOR_ENABLED:-True}
       - ZERO_DAY_WEIGHT=${ZERO_DAY_WEIGHT:-0.8}
@@ -140,6 +142,11 @@ services:
       - QUARANTINE_API_KEY=${QUARANTINE_API_KEY:?QUARANTINE_API_KEY must be provided}
       - NETRIQ_AUDIT_SIGNING_KEY=${NETRIQ_AUDIT_SIGNING_KEY:?NETRIQ_AUDIT_SIGNING_KEY must be provided}
       - NETRIQ_PIPELINE_MASTER_SECRET=${NETRIQ_PIPELINE_MASTER_SECRET:?NETRIQ_PIPELINE_MASTER_SECRET must be provided}
+      - REDIS_ENABLED=${REDIS_ENABLED:-true}
+      - REDIS_URL=${REDIS_URL:-redis://:${REDIS_PASSWORD:-change_this_redis_password}@redis:6379/0}
+    depends_on:
+      redis:
+        condition: service_healthy
     networks:
       - netriq-network
 

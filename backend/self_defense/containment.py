@@ -186,6 +186,24 @@ class SensorContainmentManager:
             logger.critical(f"[SensorContainment] Compensation rollback error for {sensor_id}: {err}")
             return False, f"rollback_exception:{err}"
 
+    def _write_compensation_fallback(self, entry: Dict[str, Any]) -> bool:
+        """Writes an emergency durable NDJSON fallback record when the sealed audit ledger is unreachable."""
+        try:
+            import json
+            from pathlib import Path
+
+            fallback_path = Path(
+                os.getenv("ARC_COMPENSATION_FALLBACK_LOG", "storage/arc_compensation_fallback.jsonl")
+            )
+            fallback_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(fallback_path, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(entry, default=str) + "\n")
+                fh.flush()
+            return True
+        except Exception as fb_err:
+            logger.critical(f"[SensorContainment] Emergency compensation fallback log failed: {fb_err}")
+            return False
+
     async def _record_compensation_audit(
         self,
         action: str,
@@ -194,8 +212,8 @@ class SensorContainmentManager:
         stage: str,
         details: Dict[str, Any],
         status: str = "COMPENSATED",
-    ) -> None:
-        """Emits a sealed audit entry reporting verified rollback (COMPENSATED) or failure (COMPENSATION_FAILED)."""
+    ) -> Tuple[bool, Optional[str]]:
+        """Emits a sealed audit entry reporting verified rollback or writes a durable fallback on failure."""
         try:
             await self._audit.append_entry(
                 action=action,
@@ -206,8 +224,25 @@ class SensorContainmentManager:
                 details=details,
                 status=status,
             )
+            return True, None
         except Exception as err:
-            logger.critical(f"[SensorContainment] Compensation audit append failed for {sensor_id}: {err}")
+            logger.critical(
+                f"[SensorContainment] ALERT COMPENSATION_AUDIT_FAILED for {sensor_id} ({stage}): {err}"
+            )
+            self._write_compensation_fallback(
+                {
+                    "condition": "COMPENSATION_AUDIT_FAILED",
+                    "action": action,
+                    "status": status,
+                    "sensor_id": sensor_id,
+                    "tenant_id": tenant_id,
+                    "stage": stage,
+                    "details": details,
+                    "audit_error": str(err),
+                    "timestamp": get_utc_now_timestamp(),
+                }
+            )
+            return False, str(err)
 
     async def _abort_with_compensated_rollback(
         self,
@@ -223,7 +258,8 @@ class SensorContainmentManager:
     ) -> None:
         """
         Rolls back persisted sensor state on fail-closed abort, verifies the restored state,
-        audits COMPENSATED or COMPENSATION_FAILED accurately, and raises ContainmentStorageError.
+        audits COMPENSATED or COMPENSATION_FAILED accurately, and propagates any compensation
+        or compensation-audit failure cleanly.
         """
         rollback_ok, verify_detail = await self._rollback_sensor_repo(
             repo, sensor_id, tenant_id, rollback_updates
@@ -235,7 +271,7 @@ class SensorContainmentManager:
                 f"[SensorContainment] ALERT COMPENSATION_FAILED during {stage_label} rollback "
                 f"for {sensor_id}: {verify_detail} (cause: {cause_error})"
             )
-        await self._record_compensation_audit(
+        audit_ok, audit_err = await self._record_compensation_audit(
             action=audit_action,
             sensor_id=sensor_id,
             tenant_id=tenant_id,
@@ -247,6 +283,11 @@ class SensorContainmentManager:
                 "verification": verify_detail,
             },
         )
+        if not audit_ok:
+            raise ContainmentAuditError(
+                f"Outbox enqueue failed for {stage_label} on {sensor_id}: {cause_error}; "
+                f"COMPENSATION_AUDIT_FAILED ({audit_err}) [rollback={verify_detail}]"
+            )
         if not rollback_ok:
             raise ContainmentStorageError(
                 f"Outbox enqueue failed for {stage_label} on {sensor_id}: {cause_error}; "
