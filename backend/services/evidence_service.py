@@ -132,6 +132,24 @@ class EvidenceService:
                     "sha256": file_hash,
                 },
             )
+            # Post-upload integrity verification: never record evidence as preserved until read-back digest matches
+            try:
+                read_back = await MinioManager.get_object(object_key)
+                read_back_hash = hashlib.sha256(read_back).hexdigest()
+                if read_back_hash != file_hash:
+                    raise EvidenceStorageError(
+                        f"Post-upload SHA-256 mismatch for '{object_key}': expected {file_hash}, got {read_back_hash}"
+                    )
+            except Exception as verify_err:
+                try:
+                    await MinioManager.delete_object(object_key)
+                except Exception:
+                    pass
+                if isinstance(verify_err, EvidenceStorageError):
+                    raise
+                raise EvidenceStorageError(
+                    f"Post-upload verification failed for '{object_key}': {verify_err}"
+                ) from verify_err
             storage_backend = "minio"
             stored_path = object_key
         else:
@@ -292,6 +310,56 @@ class EvidenceService:
         )
         await audit_logs_repo.create(audit_entry.model_dump())
         return audit_entry
+
+    async def delete_evidence(
+        self,
+        evidence_id: str,
+        tenant_id: str,
+        actor_id: str,
+        actor_role: str,
+        reason: str = "Retention cleanup",
+    ) -> Dict[str, Any]:
+        """
+        Enforces strict tenant ownership, ADMIN permission, and retention/immutability
+        protection before deleting any forensic evidence object.
+        """
+        if str(actor_role).lower() != "admin":
+            raise PermissionError("Forbidden: Only administrators can request evidence deletion.")
+
+        results = await evidence_repo.list_by_tenant(tenant_id, filter_query={"evidence_id": evidence_id}, limit=1)
+        if not results:
+            raise ValueError(f"Evidence '{evidence_id}' not found for tenant '{tenant_id}'.")
+
+        doc = results[0]
+        now = time.time()
+        expires_at = float(doc.get("expires_at") or 0.0)
+        is_immutable = bool(doc.get("is_immutable", True))
+        if is_immutable and now < expires_at:
+            raise PermissionError(
+                f"Evidence '{evidence_id}' is immutable under active retention until {doc.get('expires_at_iso')}."
+            )
+
+        file_path_str = doc.get("file_path", "")
+        storage_backend = doc.get("storage_backend", "local_disk")
+        if storage_backend in ("minio", "s3"):
+            await MinioManager.delete_object(file_path_str)
+        else:
+            full_path = self.storage_dir.parent / file_path_str
+            if full_path.exists():
+                full_path.unlink()
+
+        await evidence_repo.delete(doc.get("id") or evidence_id)
+        await self.log_audit_action(
+            tenant_id=tenant_id,
+            user_id=actor_id,
+            username=actor_id,
+            action="EVIDENCE_DELETED",
+            resource_type="evidence",
+            resource_id=evidence_id,
+            details={"reason": reason, "file_path": file_path_str, "sha256": doc.get("file_hash_sha256")},
+            status="SUCCESS",
+        )
+        return {"deleted": True, "evidence_id": evidence_id, "tenant_id": tenant_id}
 
 
 evidence_service = EvidenceService()

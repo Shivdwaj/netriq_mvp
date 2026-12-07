@@ -24,6 +24,7 @@ from backend.database.postgres.models import (
     OrganizationModel,
     OutboxEventModel,
     PipelineSequenceModel,
+    RateLimitCounterModel,
     SensorModel,
 )
 from backend.database.postgres.repositories.base import PostgresBaseRepository
@@ -473,19 +474,46 @@ class PostgresOutboxRepository(PostgresBaseRepository):
         aggregate_id: str,
         event_type: str,
         payload: Dict[str, Any],
+        idempotency_key: Optional[str] = None,
     ) -> str:
-        return await self.create(
-            {
-                "tenant_id": tenant_id,
-                "aggregate_type": aggregate_type,
-                "aggregate_id": aggregate_id,
-                "event_type": event_type,
-                "payload": payload,
-                "status": "pending",
-                "attempts": 0,
-                "created_at": time.time(),
-            }
-        )
+        async with PostgresManager.session() as sess:
+            if idempotency_key:
+                existing = (
+                    await sess.execute(
+                        select(OutboxEventModel.id).where(OutboxEventModel.idempotency_key == idempotency_key)
+                    )
+                ).scalar_one_or_none()
+                if existing is not None:
+                    return str(existing)
+
+            oid = uuid.uuid4().hex
+            obj = OutboxEventModel(
+                id=oid,
+                tenant_id=tenant_id,
+                aggregate_type=aggregate_type,
+                aggregate_id=aggregate_id,
+                event_type=event_type,
+                idempotency_key=idempotency_key,
+                payload=payload,
+                status="pending",
+                attempts=0,
+                created_at=time.time(),
+            )
+            sess.add(obj)
+            try:
+                await sess.commit()
+                return oid
+            except IntegrityError:
+                await sess.rollback()
+                if idempotency_key:
+                    existing = (
+                        await sess.execute(
+                            select(OutboxEventModel.id).where(OutboxEventModel.idempotency_key == idempotency_key)
+                        )
+                    ).scalar_one_or_none()
+                    if existing is not None:
+                        return str(existing)
+                raise
 
     async def fetch_pending(self, limit: int = 50) -> List[Dict[str, Any]]:
         return await self.list(
@@ -494,8 +522,163 @@ class PostgresOutboxRepository(PostgresBaseRepository):
             sort_by=[("created_at", 1)],
         )
 
-    async def mark_dispatched(self, outbox_id: str) -> None:
-        await self.update(outbox_id, {"status": "dispatched", "dispatched_at": time.time()})
+    async def claim_pending_batch(self, worker_id: str, limit: int = 20) -> List[Dict[str, Any]]:
+        """
+        Atomically claims pending outbox records for one worker.
+        Uses SELECT ... FOR UPDATE SKIP LOCKED on PostgreSQL so two concurrent
+        backend instances never claim or double-dispatch the same command.
+        """
+        now = time.time()
+        claimed: List[Dict[str, Any]] = []
+        async with PostgresManager.session() as sess:
+            if not PostgresManager.is_sqlite():
+                rows = (
+                    await sess.execute(
+                        text(
+                            "SELECT id FROM reliability.outbox_events "
+                            "WHERE status = 'pending' "
+                            "ORDER BY created_at ASC "
+                            "LIMIT :limit "
+                            "FOR UPDATE SKIP LOCKED"
+                        ),
+                        {"limit": int(limit)},
+                    )
+                ).fetchall()
+                ids = [r[0] for r in rows]
+                if not ids:
+                    return []
+                await sess.execute(
+                    update(OutboxEventModel)
+                    .where(OutboxEventModel.id.in_(ids), OutboxEventModel.status == "pending")
+                    .values(
+                        status="processing",
+                        worker_id=worker_id,
+                        claimed_at=now,
+                        attempts=OutboxEventModel.attempts + 1,
+                    )
+                )
+                await sess.commit()
+                objs = (
+                    await sess.execute(
+                        select(OutboxEventModel)
+                        .where(OutboxEventModel.id.in_(ids))
+                        .order_by(OutboxEventModel.created_at.asc())
+                    )
+                ).scalars().all()
+                return [self._to_dict(o) for o in objs]
+
+            # SQLite CAS fallback for unit/local tests
+            candidates = (
+                await sess.execute(
+                    select(OutboxEventModel)
+                    .where(OutboxEventModel.status == "pending")
+                    .order_by(OutboxEventModel.created_at.asc())
+                    .limit(int(limit))
+                )
+            ).scalars().all()
+            for obj in candidates:
+                res = await sess.execute(
+                    update(OutboxEventModel)
+                    .where(OutboxEventModel.id == obj.id, OutboxEventModel.status == "pending")
+                    .values(
+                        status="processing",
+                        worker_id=worker_id,
+                        claimed_at=now,
+                        attempts=OutboxEventModel.attempts + 1,
+                    )
+                )
+                if (res.rowcount or 0) == 1:
+                    await sess.refresh(obj)
+                    claimed.append(self._to_dict(obj))
+            await sess.commit()
+            return claimed
+
+    async def mark_dispatched(self, outbox_id: str, execution_result: Optional[Dict[str, Any]] = None) -> None:
+        now = time.time()
+        updates: Dict[str, Any] = {
+            "status": "dispatched",
+            "dispatched_at": now,
+            "completed_at": now,
+        }
+        if execution_result is not None:
+            updates["execution_result"] = execution_result
+        await self.update(outbox_id, updates)
 
     async def mark_failed(self, outbox_id: str, error: str, attempts: int) -> None:
         await self.update(outbox_id, {"status": "failed", "last_error": error, "attempts": attempts})
+
+    async def reclaim_stale_processing(self, stale_seconds: float = 60.0) -> int:
+        """Re-queues processing rows abandoned by a crashed worker after stale_seconds."""
+        cutoff = time.time() - stale_seconds
+        async with PostgresManager.session() as sess:
+            res = await sess.execute(
+                update(OutboxEventModel)
+                .where(
+                    OutboxEventModel.status == "processing",
+                    OutboxEventModel.claimed_at.is_not(None),
+                    OutboxEventModel.claimed_at < cutoff,
+                )
+                .values(status="pending", worker_id=None, claimed_at=None)
+            )
+            await sess.commit()
+            return int(res.rowcount or 0)
+
+
+class PostgresRateLimitRepository(PostgresBaseRepository):
+    """Atomic shared fixed-window rate-limit counter store across backend instances."""
+
+    def __init__(self):
+        super().__init__(RateLimitCounterModel, "rate_limit_counters")
+
+    async def incr_window(self, bucket_key: str, window_seconds: int) -> Tuple[int, int]:
+        now = time.time()
+        new_reset = now + float(window_seconds)
+        async with PostgresManager.session() as sess:
+            if not PostgresManager.is_sqlite():
+                row = (
+                    await sess.execute(
+                        text(
+                            "INSERT INTO reliability.rate_limit_counters (id, bucket_key, count, reset_at) "
+                            "VALUES (:id, :bucket_key, 1, :new_reset) "
+                            "ON CONFLICT (bucket_key) DO UPDATE SET "
+                            "count = CASE WHEN reliability.rate_limit_counters.reset_at <= :now "
+                            "THEN 1 ELSE reliability.rate_limit_counters.count + 1 END, "
+                            "reset_at = CASE WHEN reliability.rate_limit_counters.reset_at <= :now "
+                            "THEN :new_reset ELSE reliability.rate_limit_counters.reset_at END "
+                            "RETURNING count, reset_at"
+                        ),
+                        {
+                            "id": uuid.uuid4().hex,
+                            "bucket_key": bucket_key,
+                            "now": now,
+                            "new_reset": new_reset,
+                        },
+                    )
+                ).fetchone()
+                await sess.commit()
+                cnt = int(row[0])
+                retry_after = max(1, int(float(row[1]) - now))
+                return cnt, retry_after
+
+            obj = (
+                await sess.execute(
+                    select(RateLimitCounterModel).where(RateLimitCounterModel.bucket_key == bucket_key)
+                )
+            ).scalar_one_or_none()
+            if obj is None:
+                obj = RateLimitCounterModel(
+                    id=uuid.uuid4().hex,
+                    bucket_key=bucket_key,
+                    count=1,
+                    reset_at=new_reset,
+                )
+                sess.add(obj)
+                await sess.commit()
+                return 1, max(1, int(window_seconds))
+            if float(obj.reset_at) <= now:
+                obj.count = 1
+                obj.reset_at = new_reset
+            else:
+                obj.count = int(obj.count) + 1
+            await sess.commit()
+            return int(obj.count), max(1, int(float(obj.reset_at) - now))

@@ -124,6 +124,46 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
                         )
                     return await call_next(request)
 
+            # Shared atomic fallback across backend instances via PostgreSQL
+            from backend.database.postgres.connection import PostgresManager
+            if PostgresManager.is_connected():
+                from backend.database.postgres.repositories import PostgresRateLimitRepository
+                pg_res = await PostgresRateLimitRepository().incr_window(f"rl:{cache_key}", window)
+                count, retry_after = pg_res
+                if count > limit:
+                    logger.warning(
+                        f"[RateLimit] PostgreSQL shared fallback limit exceeded for {client_ip} on [{bucket}] {path} "
+                        f"({count}/{limit}). Retry-After: {retry_after}s"
+                    )
+                    return JSONResponse(
+                        status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                        content={
+                            "error": "TooManyRequests",
+                            "message": f"Rate limit exceeded for {bucket} tier. Try again in {retry_after} seconds.",
+                            "retry_after": retry_after,
+                        },
+                        headers={"Retry-After": str(retry_after)},
+                    )
+                return await call_next(request)
+
+            # Neither Redis nor PostgreSQL shared store is available.
+            # Security-critical auth endpoints fail closed when configured.
+            auth_fail_closed = os.getenv(
+                "RATE_LIMIT_AUTH_FAIL_CLOSED",
+                "true" if os.getenv("ENVIRONMENT", "development").lower() in ("production", "prod") else "false",
+            ).lower() in ("true", "1", "yes")
+            if bucket == "auth" and auth_fail_closed:
+                logger.critical(
+                    f"[RateLimit] FAIL-CLOSED: Shared rate-limit stores (Redis & PostgreSQL) unavailable for auth route {path}."
+                )
+                return JSONResponse(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    content={
+                        "error": "AuthRateLimitUnavailable",
+                        "message": "Authentication rate-limit verification unavailable; failing closed.",
+                    },
+                )
+
             async with self._lock:
                 if len(self._cache) >= MAX_CACHE_ENTRIES:
                     self._evict_stale_or_oldest(now)

@@ -579,6 +579,9 @@ class PredictionsRepository(BaseRepository):
     """
     Stores raw prediction records (raw_features + fusion metadata) for lazy on-demand
     explainability. Each document corresponds to one inference call.
+
+    DATA RETENTION: Raw flow prediction records follow configurable TTL retention
+    (default 30 days in ClickHouse/analytics store) to bound analytical storage growth.
     """
     def __init__(self):
         from backend.database.clickhouse_repos import ClickHousePredictionsRepository

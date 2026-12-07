@@ -106,6 +106,31 @@ class LocalDiskS3Client:
             raise ClientError({"Error": {"Code": "NoSuchKey", "Message": f"Missing object {Key}"}}, "GetObject")
         return {"Body": _LocalS3Body(obj_path.read_bytes())}
 
+    def delete_object(self, Bucket: str, Key: str) -> Dict[str, Any]:
+        obj_path = self._object_path(Bucket, Key)
+        if obj_path.is_file():
+            obj_path.unlink()
+        meta_path = (self._bucket_dir(Bucket) / ".meta" / (Key.lstrip("/\\").replace("\\", "/") + ".json")).resolve()
+        if meta_path.is_relative_to(self._bucket_dir(Bucket)) and meta_path.is_file():
+            meta_path.unlink()
+        return {}
+
+    def list_objects_v2(self, Bucket: str, Prefix: str = "") -> Dict[str, Any]:
+        bdir = self._bucket_dir(Bucket)
+        if not bdir.is_dir():
+            return {"Contents": []}
+        contents = []
+        clean_prefix = Prefix.lstrip("/\\").replace("\\", "/")
+        for p in sorted(bdir.rglob("*")):
+            if not p.is_file():
+                continue
+            rel = p.relative_to(bdir).as_posix()
+            if rel.startswith(".meta/"):
+                continue
+            if not clean_prefix or rel.startswith(clean_prefix):
+                contents.append({"Key": rel, "Size": p.stat().st_size})
+        return {"Contents": contents}
+
 
 class MinioManager:
     """Async wrapper around boto3 S3 API for MinIO evidence storage."""
@@ -263,3 +288,28 @@ class MinioManager:
             return await asyncio.to_thread(_fetch)
         except Exception as exc:
             raise EvidenceStorageError(f"Failed to read evidence '{object_key}' from MinIO: {exc}") from exc
+
+    @classmethod
+    async def delete_object(cls, object_key: str) -> bool:
+        if cls.client is None:
+            raise EvidenceStorageError("MinIO client is not connected; cannot delete evidence object.")
+        try:
+            if hasattr(cls.client, "delete_object"):
+                await asyncio.to_thread(cls.client.delete_object, Bucket=cls.bucket, Key=object_key)
+                return True
+            return False
+        except Exception as exc:
+            raise EvidenceStorageError(f"Failed to delete evidence '{object_key}' from MinIO: {exc}") from exc
+
+    @classmethod
+    async def list_objects(cls, prefix: str = "") -> list[str]:
+        if cls.client is None:
+            return []
+        try:
+            if hasattr(cls.client, "list_objects_v2"):
+                resp = await asyncio.to_thread(cls.client.list_objects_v2, Bucket=cls.bucket, Prefix=prefix)
+                return [item["Key"] for item in resp.get("Contents", []) if "Key" in item]
+            return []
+        except Exception as exc:
+            logger.warning(f"[MinioManager] list_objects failed: {exc}")
+            return []

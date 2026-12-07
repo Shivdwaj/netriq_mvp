@@ -8,6 +8,7 @@ from backend.database.postgres.repositories.domain import (
     PostgresOrganizationsRepository,
     PostgresOutboxRepository,
     PostgresPipelineSequenceRepository,
+    PostgresRateLimitRepository,
     PostgresSensorsRepository,
 )
 
@@ -20,4 +21,5 @@ __all__ = [
     "PostgresPipelineSequenceRepository",
     "PostgresAuditLogsRepository",
     "PostgresOutboxRepository",
+    "PostgresRateLimitRepository",
 ]
