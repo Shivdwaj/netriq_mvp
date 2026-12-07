@@ -391,25 +391,25 @@ class MonitoringService:
                         raise ValueError(f"Specified network interface '{interface}' not found. Available: {available}")
                     live_monitor.interface = interface
 
+                active_iface = getattr(live_monitor, "interface", None) or "default"
+                # Seal administrative action BEFORE/upon activation via CAL (fail-closed)
+                from backend.self_defense.audit_ledger import audit_ledger
+                await audit_ledger.append_entry(
+                    action="packet_monitoring_started",
+                    resource_type="packet_monitor",
+                    resource_id=active_iface,
+                    actor={
+                        "user_id": user_id,
+                        "role": role.value if hasattr(role, "value") else str(role),
+                    },
+                    details={"interface": active_iface},
+                    status="SUCCESS",
+                )
+
                 await live_monitor.start()
                 self._is_running = True
                 self._start_time = time.time()
-                active_iface = getattr(live_monitor, "interface", "default")
                 logger.info(f"Live Monitoring Pipeline Started on interface: {active_iface}")
-
-                # Immutable audit log
-                try:
-                    from backend.database.collections import audit_logs_repo
-                    await audit_logs_repo.create({
-                        "action": "packet_monitoring_started",
-                        "user": user_id,
-                        "role": role.value if hasattr(role, "value") else str(role),
-                        "interface": active_iface,
-                        "timestamp": time.time(),
-                        "status": "success"
-                    })
-                except Exception as audit_err:
-                    logger.warning(f"[MonitoringService] Could not write audit log: {audit_err}")
 
                 event = MonitorStatusEvent(payload={"status": "started", **self.get_status()})
                 res = broadcaster.publish(event)
@@ -979,18 +979,19 @@ class MonitoringService:
                 self._start_time = 0.0
                 logger.info("Live Monitoring Pipeline Stopped.")
 
-                # Immutable audit log
-                try:
-                    from backend.database.collections import audit_logs_repo
-                    await audit_logs_repo.create({
-                        "action": "packet_monitoring_stopped",
-                        "user": user_id,
+                # Cryptographically sealed audit log (fail-closed)
+                from backend.self_defense.audit_ledger import audit_ledger
+                await audit_ledger.append_entry(
+                    action="packet_monitoring_stopped",
+                    resource_type="packet_monitor",
+                    resource_id=getattr(live_monitor, "interface", None) or "default",
+                    actor={
+                        "user_id": user_id,
                         "role": role.value if hasattr(role, "value") else str(role),
-                        "timestamp": time.time(),
-                        "status": "stopped"
-                    })
-                except Exception as audit_err:
-                    logger.warning(f"[MonitoringService] Could not write audit log: {audit_err}")
+                    },
+                    details={"interface": getattr(live_monitor, "interface", None) or "default"},
+                    status="SUCCESS",
+                )
 
                 event = MonitorStatusEvent(payload={"status": "stopped", **self.get_status()})
                 res = broadcaster.publish(event)

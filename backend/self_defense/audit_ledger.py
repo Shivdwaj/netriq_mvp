@@ -12,6 +12,7 @@ Implements:
 """
 
 import os
+import inspect
 import json
 import time
 import hmac
@@ -20,6 +21,7 @@ import asyncio
 from pathlib import Path
 from typing import Dict, Any, Optional, List, Union
 
+from backend.config.security import validate_production_secret
 from backend.utils.logger import get_logger
 from backend.self_defense.schemas import (
     AuditRecord,
@@ -36,23 +38,22 @@ logger = get_logger(__name__)
 GENESIS_HASH = "0" * 64
 
 # Configurable signing key (isolated from standard JWT secret)
-_env_name = os.getenv("ENVIRONMENT", os.getenv("ENV", "development")).lower()
-_is_prod = _env_name in ("production", "prod")
-_raw_audit_key = os.getenv("NETRIQ_AUDIT_SIGNING_KEY")
-
-if not _raw_audit_key:
-    if _is_prod:
-        raise RuntimeError(
-            "FATAL SECURITY ERROR: NETRIQ_AUDIT_SIGNING_KEY must be explicitly configured via environment variable in production. "
-            "Startup aborted to prevent audit forgery."
-        )
-    _default_audit_key = "netriq_audit_isolated_signing_secret_key_2026!"
-    logger.warning("SECURITY WARNING: NETRIQ_AUDIT_SIGNING_KEY not set. Using local development fallback key.")
-else:
-    _default_audit_key = _raw_audit_key
+_default_audit_key = validate_production_secret(
+    "NETRIQ_AUDIT_SIGNING_KEY",
+    os.getenv("NETRIQ_AUDIT_SIGNING_KEY"),
+    dev_fallback="netriq_audit_isolated_signing_secret_key_2026!",
+)
 
 _default_anchor_file = os.getenv("NETRIQ_AUDIT_ANCHOR_FILE", "storage/audit_anchors.jsonl")
 _default_anchor_freq = int(os.getenv("NETRIQ_AUDIT_ANCHOR_FREQUENCY", "10"))
+
+
+def _chmod_restrictive(path: Path) -> None:
+    """Applies owner-only file permissions (0o600) where supported by OS."""
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
 
 
 class AuditStorageError(Exception):
@@ -94,6 +95,7 @@ class ExternalAnchorStore:
                     f.write(line)
                     f.flush()
                     os.fsync(f.fileno())
+                _chmod_restrictive(self.file_path)
             except Exception as e:
                 logger.error(f"[ExternalAnchorStore] Failed to write anchor to {self.file_path}: {e}")
                 raise AuditStorageError(f"External anchor store write failure: {e}") from e
@@ -358,33 +360,47 @@ class CryptographicallySealedAuditLedger:
         6. Reconciles all external anchors against the chain (detects full chain recalculation).
         """
         repo = self._get_repo()
+        records: List[AuditRecord] = []
+        page_size = int(os.getenv("NETRIQ_AUDIT_VERIFY_PAGE_SIZE", "5000"))
+        offset = 0
+        list_params = inspect.signature(repo.list).parameters
+        supports_skip = "skip" in list_params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in list_params.values()
+        )
         try:
-            # Retrieve all audit records ordered by sequence_number ascending
-            docs = await repo.list({}, limit=100000, sort_by=[("sequence_number", 1)])
+            # Paginated scan across the full audit chain (zero fixed 100k cap)
+            while True:
+                if supports_skip and offset > 0:
+                    batch = await repo.list({}, limit=page_size, skip=offset, sort_by=[("sequence_number", 1)])
+                else:
+                    batch = await repo.list({}, limit=page_size, sort_by=[("sequence_number", 1)])
+                if not batch:
+                    break
+                for d in batch:
+                    try:
+                        records.append(AuditRecord(**d))
+                    except Exception as pe:
+                        return AuditVerificationResult(
+                            is_valid=False,
+                            total_records=len(records),
+                            tamper_detected=True,
+                            tamper_type=TamperType.MODIFIED,
+                            error_message=f"Schema violation in audit record: {pe}",
+                        )
+                if not supports_skip or len(batch) < page_size:
+                    break
+                offset += page_size
         except Exception as e:
             logger.error(f"[AuditLedger] Failed to retrieve records for verification: {e}")
             raise AuditStorageError(f"Could not read audit records for verification: {e}") from e
 
-        if not docs:
+        if not records:
             return AuditVerificationResult(
                 is_valid=True,
                 total_records=0,
                 verified_anchors=0,
                 tamper_detected=False,
             )
-
-        records: List[AuditRecord] = []
-        for d in docs:
-            try:
-                records.append(AuditRecord(**d))
-            except Exception as pe:
-                return AuditVerificationResult(
-                    is_valid=False,
-                    total_records=len(docs),
-                    tamper_detected=True,
-                    tamper_type=TamperType.MODIFIED,
-                    error_message=f"Schema violation in audit record: {pe}",
-                )
 
         expected_seq = 1
         expected_prev_hash = GENESIS_HASH
@@ -467,6 +483,19 @@ class CryptographicallySealedAuditLedger:
 
         # E. External Anchor Reconciliation
         anchors = await self.anchor_store.load_anchors()
+        if len(records) >= self.anchor_frequency and not anchors:
+            return AuditVerificationResult(
+                is_valid=False,
+                total_records=len(records),
+                verified_anchors=0,
+                tamper_detected=True,
+                tamper_type=TamperType.ANCHOR_MISMATCH,
+                tampered_sequence=self.anchor_frequency,
+                error_message=(
+                    f"Missing expected external audit anchors for ledger of {len(records)} records "
+                    f"(anchor_frequency={self.anchor_frequency}). Anchor store missing or wiped."
+                ),
+            )
         record_map = {r.sequence_number: r for r in records}
         verified_anchor_count = 0
 
@@ -539,6 +568,47 @@ class CryptographicallySealedAuditLedger:
         except Exception as e:
             logger.error(f"[AuditLedger] Storage health check failed: {e}")
             raise AuditStorageError(f"Storage health check failed: {e}") from e
+
+    async def reconcile_compensation_fallback(self, fallback_file: Optional[Union[str, Path]] = None) -> int:
+        """Reconciles signed local emergency compensation fallback records back into the sealed ledger."""
+        path = Path(fallback_file or os.getenv("ARC_COMPENSATION_FALLBACK_LOG", "storage/arc_compensation_fallback.jsonl"))
+        if not path.exists():
+            return 0
+        lines = [ln for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        if not lines:
+            return 0
+
+        reconciled = 0
+        remaining: List[str] = []
+        for raw_line in lines:
+            try:
+                entry = json.loads(raw_line)
+                sig = entry.get("hmac_signature")
+                canonical = json.dumps({k: v for k, v in entry.items() if k != "hmac_signature"}, sort_keys=True, separators=(",", ":"))
+                expected_sig = self.compute_signature(hashlib.sha256(canonical.encode("utf-8")).hexdigest())
+                if sig and not hmac.compare_digest(str(sig), expected_sig):
+                    logger.critical("[AuditLedger] Rejected tampered compensation fallback record during reconciliation.")
+                    remaining.append(raw_line)
+                    continue
+                await self.append_entry(
+                    action=str(entry.get("action") or "COMPENSATION_RECONCILED"),
+                    resource_type="sensor",
+                    resource_id=str(entry.get("sensor_id") or "unknown"),
+                    actor={"component": "FallbackReconciler", "stage": str(entry.get("stage") or "RECOVERY")},
+                    tenant_id=str(entry.get("tenant_id") or "default"),
+                    details={**(entry.get("details") or {}), "reconciled_from_fallback": True, "original_status": entry.get("status")},
+                    status="COMPENSATED_RECONCILED",
+                )
+                reconciled += 1
+            except Exception as err:
+                logger.warning(f"[AuditLedger] Could not reconcile fallback entry yet: {err}")
+                remaining.append(raw_line)
+
+        if remaining:
+            path.write_text("\n".join(remaining) + "\n", encoding="utf-8")
+        else:
+            path.unlink(missing_ok=True)
+        return reconciled
 
 
 # Global singleton instance

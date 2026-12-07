@@ -108,6 +108,8 @@ class CentralManagementService:
             "benchmark_version": benchmark_v,
             "is_version_outdated": is_outdated,
             "hostname": req.hostname,
+            "ip_address": req.ip_address,
+            "mac_address": req.mac_address,
             "listening_interface": req.listening_interface or "eth0",
             "environment": req.environment,
             "api_key_hash": key_hash,
@@ -190,14 +192,22 @@ class CentralManagementService:
         else:
             status = SensorHealthStatus.HEALTHY.value
 
-        # Stage 2: Evaluate continuous Sensor Trust
+        # Stage 2: Evaluate continuous Sensor Trust (carrying verified host IP/MAC targets)
         tenant_id = sensor.get("tenant_id", "default")
+        resolved_ip = getattr(req, "ip_address", None) or sensor.get("ip_address")
+        resolved_mac = getattr(req, "mac_address", None) or sensor.get("mac_address")
+        hb_payload = req.model_dump()
+        if resolved_ip:
+            hb_payload.setdefault("ip_address", resolved_ip)
+        if resolved_mac:
+            hb_payload.setdefault("mac_address", resolved_mac)
+
         from backend.self_defense.sensor_trust import sensor_trust_engine
         reported_ts = getattr(req, "timestamp", None)
         trust_state = await sensor_trust_engine.evaluate_heartbeat(
             sensor_id=req.sensor_id,
             tenant_id=tenant_id,
-            heartbeat_data=req.model_dump(),
+            heartbeat_data=hb_payload,
             reported_timestamp=reported_ts,
         )
 
@@ -214,6 +224,10 @@ class CentralManagementService:
             "uptime_seconds": req.uptime_seconds,
             "updated_at": now
         }
+        if resolved_ip:
+            updates["ip_address"] = resolved_ip
+        if resolved_mac:
+            updates["mac_address"] = resolved_mac
 
         if req.software_version:
             updates["software_version"] = req.software_version

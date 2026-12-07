@@ -5,42 +5,12 @@ from datetime import datetime, timedelta, timezone
 from typing import Dict, Any, Optional
 from backend.utils.logger import get_logger
 from backend.auth.exceptions import TokenExpiredError, InvalidTokenError
+from backend.config.security import get_environment, is_production_env, validate_production_secret
 
 logger = get_logger(__name__)
 
-# Known insecure fallback keys that must never be permitted in production
-_INSECURE_FALLBACK_KEYS = {
-    "netriq_super_secret_jwt_key_32_bytes_min!!",
-    "netriq_production_demo_secret_key_32_chars_min!",
-    "secret",
-    "changeme",
-    "admin"
-}
-
-ENVIRONMENT = os.getenv("ENVIRONMENT", os.getenv("ENV", "development")).lower()
-_raw_key = os.getenv("JWT_SECRET_KEY")
-
-if not _raw_key or _raw_key in _INSECURE_FALLBACK_KEYS:
-    if ENVIRONMENT == "production":
-        raise RuntimeError(
-            "FATAL SECURITY ERROR: JWT_SECRET_KEY is either missing or set to an insecure default value. "
-            "A cryptographically strong secret must be supplied via environment variable in production. "
-            "Startup aborted to prevent token forgery."
-        )
-    else:
-        if not _raw_key:
-            JWT_SECRET_KEY = secrets.token_hex(32)
-            logger.warning(
-                "SECURITY WARNING: JWT_SECRET_KEY not set. Generated ephemeral random secret for this session."
-            )
-        else:
-            logger.warning(
-                f"SECURITY WARNING: JWT_SECRET_KEY is using a known demo/test key ('{_raw_key[:8]}...'). "
-                "Set a secure JWT_SECRET_KEY in production."
-            )
-            JWT_SECRET_KEY = _raw_key
-else:
-    JWT_SECRET_KEY = _raw_key
+ENVIRONMENT = get_environment()
+JWT_SECRET_KEY = validate_production_secret("JWT_SECRET_KEY", os.getenv("JWT_SECRET_KEY"))
 
 JWT_ALGORITHM = os.getenv("JWT_ALGORITHM", "HS256")
 JWT_ACCESS_EXPIRY_MINUTES = int(os.getenv("JWT_ACCESS_EXPIRY_MINUTES", "1440"))  # 24 hours
@@ -50,20 +20,29 @@ JWT_REFRESH_EXPIRY_DAYS = int(os.getenv("JWT_REFRESH_EXPIRY_DAYS", "7"))
 JWT_ISSUER = os.getenv("JWT_ISSUER", "netriq-api")
 JWT_AUDIENCE = os.getenv("JWT_AUDIENCE", "netriq-client")
 
-def create_access_token(user_id: str, role: str, tenant_id: Optional[str] = None) -> str:
+def create_access_token(
+    user_id: str,
+    role: str,
+    tenant_id: Optional[str] = None,
+    token_version: int = 0,
+) -> str:
     """
     Creates a short-lived access token.
-    Claims: sub, role, iat, exp, nbf, jti, iss, aud, type, tenant_id.
-    - jti (JWT ID): cryptographically random ID for future revocation support.
-    - nbf (not-before): prevents token use before issuance.
-    - iss/aud: issuer/audience for strict scope validation.
+    Claims: sub, role, iat, exp, nbf, jti, iss, aud, type, tenant_id, tv.
     """
+    resolved_tenant = (tenant_id or "").strip()
+    if not resolved_tenant:
+        if is_production_env():
+            raise InvalidTokenError("Cannot issue production access token without an explicit tenant_id.")
+        resolved_tenant = "default"
+
     now = datetime.now(timezone.utc)
     expire = now + timedelta(minutes=JWT_ACCESS_EXPIRY_MINUTES)
     to_encode = {
         "sub": user_id,
         "role": role,
-        "tenant_id": tenant_id or "default",
+        "tenant_id": resolved_tenant,
+        "tv": int(token_version),
         "iat": now,
         "nbf": now,
         "exp": expire,

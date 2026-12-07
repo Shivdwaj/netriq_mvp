@@ -7,8 +7,10 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect, status
 from backend.auth.jwt_handler import verify_token
 from backend.auth.exceptions import TokenExpiredError, InvalidTokenError
 from backend.auth.roles import Role
+from backend.config.security import get_verified_client_ip, is_jti_revoked, is_production_env
 from backend.websocket.manager import manager
 from backend.database.collections import users_repo
+from backend.database.exceptions import DocumentNotFoundError
 from backend.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -57,7 +59,7 @@ async def websocket_endpoint(websocket: WebSocket):
     3. Maximum frame size enforcement (64 KB) to prevent memory allocation attacks.
     4. Periodic session & role re-validation to revoke access for locked/deactivated accounts.
     """
-    client_ip = websocket.client.host if websocket.client else "unknown"
+    client_ip = get_verified_client_ip(websocket)
 
     slot_acquired = await _acquire_preauth_slot(client_ip)
     if not slot_acquired:
@@ -113,6 +115,37 @@ async def websocket_endpoint(websocket: WebSocket):
         user_id = payload.get("sub")
         role_str = payload.get("role", "viewer")
         tenant_id = payload.get("tenant_id") or "default"
+        token_jti = payload.get("jti")
+        token_tv = int(payload.get("tv", 0))
+
+        if await is_jti_revoked(token_jti):
+            logger.warning(f"WebSocket auth failed: revoked token jti for {user_id}")
+            await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+            return
+
+        try:
+            user_rec = await users_repo.get(user_id)
+        except DocumentNotFoundError:
+            user_rec = None
+        except Exception:
+            user_rec = None
+
+        if user_rec is not None:
+            if (
+                user_rec.get("is_active") is False
+                or str(user_rec.get("status", "active")).lower() in ("disabled", "inactive", "suspended", "revoked")
+                or float(user_rec.get("locked_until", 0) or 0) > time.time()
+                or token_tv != int(user_rec.get("token_version", 0))
+                or (user_rec.get("role") and user_rec.get("role") != role_str)
+            ):
+                logger.warning(f"WebSocket auth failed: user {user_id} disabled/locked/revoked")
+                await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+                return
+            tenant_id = user_rec.get("tenant_id") or tenant_id
+        elif is_production_env():
+            logger.warning(f"WebSocket auth failed: user {user_id} not found in production")
+            await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+            return
 
         try:
             role = Role(role_str)
@@ -156,9 +189,27 @@ async def websocket_endpoint(websocket: WebSocket):
             now = time.time()
             if now - last_session_check > SESSION_CHECK_INTERVAL_SECONDS:
                 last_session_check = now
-                user = await users_repo.get(user_id)
-                if not user or not user.get("is_active", True) or user.get("locked_until", 0) > now:
-                    logger.warning(f"[WebSocket] Account locked/inactive for user {user_id}. Terminating WebSocket session.")
+                if await is_jti_revoked(token_jti):
+                    await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+                    break
+                try:
+                    user = await users_repo.get(user_id)
+                except DocumentNotFoundError:
+                    user = None
+                if (
+                    (user is None and is_production_env())
+                    or (
+                        user is not None
+                        and (
+                            user.get("is_active") is False
+                            or str(user.get("status", "active")).lower() in ("disabled", "inactive", "suspended", "revoked")
+                            or float(user.get("locked_until", 0) or 0) > now
+                            or token_tv != int(user.get("token_version", 0))
+                            or (user.get("role") and user.get("role") != role_str)
+                        )
+                    )
+                ):
+                    logger.warning(f"[WebSocket] Account locked/inactive/revoked for user {user_id}. Terminating session.")
                     await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
                     break
 

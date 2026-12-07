@@ -85,6 +85,14 @@ async def lifespan(app: FastAPI):
     if PostgresManager.is_connected() and os.getenv("ARC_OUTBOX_WORKER_ENABLED", "true").lower() in ("true", "1", "yes"):
         arc_outbox_worker.start(response_engine=app.state.response_engine)
 
+    # Start Independent Security Watchdog if enabled in-process (when not run as external Compose service)
+    from backend.self_defense.watchdog import security_watchdog
+    if (
+        os.getenv("ARC_WATCHDOG_ENABLED", "true").lower() in ("true", "1", "yes")
+        and os.getenv("ARC_WATCHDOG_EXTERNAL", "false").lower() not in ("true", "1", "yes")
+    ):
+        security_watchdog.start_background()
+
     # Engage Layer 4 Correlation Engine on EventBus
     try:
         from backend.pipeline import event_bus
@@ -118,6 +126,11 @@ async def lifespan(app: FastAPI):
     try:
         from backend.self_defense.outbox_worker import arc_outbox_worker
         await arc_outbox_worker.stop()
+    except Exception:
+        pass
+    try:
+        from backend.self_defense.watchdog import security_watchdog
+        await security_watchdog.stop_async()
     except Exception:
         pass
     await DatabaseManager.close_db()

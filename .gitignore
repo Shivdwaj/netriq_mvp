@@ -60,6 +60,11 @@ env/
 backend/.env
 frontend/.env
 *.local
+docker/ssl/*.pem
+docker/ssl/*.key
+docker/ssl/*.crt
+*.pem
+*.key
 
 # Internal Agent & Scratch Files
 .brain/

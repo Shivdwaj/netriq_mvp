@@ -49,7 +49,7 @@ async def test_end_to_end_port_scan_pipeline_sequence(client, analyst_token):
         "software_version": "6.0.3",
         "hostname": "tap-switch-01",
         "listening_interface": "eth0"
-    })
+    }, headers={"Authorization": f"Bearer {analyst_token}"})
     assert reg_resp.status_code == 200
     sensor_info = reg_resp.json()
     sensor_id = sensor_info["sensor_id"]

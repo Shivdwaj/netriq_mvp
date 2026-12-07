@@ -1,9 +1,11 @@
 import hashlib
+import time
 from fastapi import Request
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse
 from backend.auth.jwt_handler import verify_token
 from backend.auth.exceptions import TokenExpiredError, InvalidTokenError
+from backend.config.security import is_jti_revoked, is_production_env
 from backend.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -86,6 +88,59 @@ class AuthMiddleware(BaseHTTPMiddleware):
 
         try:
             payload = verify_token(token, expected_type="access")
+            if await is_jti_revoked(payload.get("jti")):
+                return JSONResponse(
+                    status_code=401,
+                    headers={"WWW-Authenticate": "Bearer error=\"invalid_token\""},
+                    content={"error": "InvalidTokenError", "message": "Access token has been revoked."},
+                )
+
+            sub = payload.get("sub")
+            if sub:
+                from backend.database.collections import users_repo
+                from backend.database.exceptions import DocumentNotFoundError
+                try:
+                    user_rec = await users_repo.get(sub)
+                except DocumentNotFoundError:
+                    user_rec = None
+                except Exception:
+                    user_rec = None
+
+                if user_rec is not None:
+                    if (
+                        user_rec.get("is_active") is False
+                        or str(user_rec.get("status", "active")).lower()
+                        in ("disabled", "inactive", "suspended", "revoked")
+                        or float(user_rec.get("locked_until", 0) or 0) > time.time()
+                    ):
+                        return JSONResponse(
+                            status_code=401,
+                            headers={"WWW-Authenticate": "Bearer error=\"invalid_token\""},
+                            content={"error": "Unauthorized", "message": "Account is inactive, disabled, or locked."},
+                        )
+                    if int(payload.get("tv", 0)) != int(user_rec.get("token_version", 0)):
+                        return JSONResponse(
+                            status_code=401,
+                            headers={"WWW-Authenticate": "Bearer error=\"invalid_token\""},
+                            content={"error": "InvalidTokenError", "message": "Session revoked; please sign in again."},
+                        )
+                    db_role = user_rec.get("role")
+                    if db_role and payload.get("role") != db_role:
+                        return JSONResponse(
+                            status_code=401,
+                            headers={"WWW-Authenticate": "Bearer error=\"invalid_token\""},
+                            content={"error": "InvalidTokenError", "message": "Account permissions changed; please sign in again."},
+                        )
+                    db_tenant = (user_rec.get("tenant_id") or "").strip()
+                    if db_tenant:
+                        payload["tenant_id"] = db_tenant
+                elif is_production_env():
+                    return JSONResponse(
+                        status_code=401,
+                        headers={"WWW-Authenticate": "Bearer error=\"invalid_token\""},
+                        content={"error": "InvalidTokenError", "message": "User account not found."},
+                    )
+
             request.state.user = payload
         except TokenExpiredError:
             return JSONResponse(

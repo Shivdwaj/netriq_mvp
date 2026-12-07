@@ -5,6 +5,7 @@ from collections import OrderedDict
 from fastapi import Request, status
 from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
+from backend.config.security import get_verified_client_ip, is_production_env
 from backend.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -47,16 +48,9 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         self._lock = asyncio.Lock()
 
     def _get_client_ip(self, request: Request) -> str:
-        """Extracts client IP safely, taking X-Forwarded-For into account if present."""
-        forwarded = request.headers.get("X-Forwarded-For")
-        if forwarded:
-            # First IP in chain is original client
-            client_ip = forwarded.split(",")[0].strip()
-            if client_ip:
-                return client_ip
-        if request.client and request.client.host:
-            return request.client.host
-        return "127.0.0.1"
+        """Extracts verified client IP resistant to untrusted X-Forwarded-For spoofing."""
+        ip = get_verified_client_ip(request)
+        return "127.0.0.1" if ip == "unknown" else ip
 
     def _determine_bucket_and_limit(self, path: str) -> tuple[str, int, int]:
         """
@@ -94,7 +88,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
     def _is_auth_fail_closed() -> bool:
         return os.getenv(
             "RATE_LIMIT_AUTH_FAIL_CLOSED",
-            "true" if os.getenv("ENVIRONMENT", "development").lower() in ("production", "prod") else "false",
+            "true" if is_production_env() else "false",
         ).lower() in ("true", "1", "yes")
 
     @staticmethod

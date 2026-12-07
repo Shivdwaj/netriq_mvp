@@ -1,0 +1,199 @@
+"""
+backend/config/security.py
+
+Centralized security primitives shared across auth, transport, middleware, and ARC:
+1. Canonical environment detection ('production' / 'prod').
+2. Production secret strength & placeholder rejection.
+3. Bounded distributed/local JWT JTI revocation store.
+4. Trusted-proxy client IP extraction resistant to X-Forwarded-For spoofing.
+"""
+
+import ipaddress
+import os
+import secrets
+import time
+from collections import OrderedDict
+from typing import Any, Optional
+
+from backend.utils.logger import get_logger
+
+logger = get_logger(__name__)
+
+_KNOWN_INSECURE_SECRETS = {
+    "netriq_super_secret_jwt_key_32_bytes_min!!",
+    "netriq_production_demo_secret_key_32_chars_min!",
+    "netriq_audit_isolated_signing_secret_key_2026!",
+    "netriq_pipeline_isolated_master_secret_2026!",
+    "secret",
+    "secret_key",
+    "changeme",
+    "admin",
+    "placeholder",
+    "default",
+}
+
+_INSECURE_PREFIXES = ("change_this", "changeme", "placeholder", "example", "test_secret", "demo_")
+
+_MAX_REVOKED_CACHE = 50000
+_REVOKED_JTIS: "OrderedDict[str, float]" = OrderedDict()
+
+
+def get_environment() -> str:
+    """Returns normalized runtime environment string."""
+    return os.getenv("ENVIRONMENT", os.getenv("ENV", "development")).strip().lower()
+
+
+def is_production_env() -> bool:
+    """Unified production check accepting both 'production' and 'prod'."""
+    return get_environment() in ("production", "prod")
+
+
+def is_placeholder_secret(value: Optional[str], min_length: int = 32) -> bool:
+    """Returns True if secret is empty, shorter than min_length, or matches placeholder/demo values."""
+    if not value:
+        return True
+    cleaned = value.strip()
+    if len(cleaned) < min_length:
+        return True
+    lowered = cleaned.lower()
+    if lowered in _KNOWN_INSECURE_SECRETS:
+        return True
+    return any(lowered.startswith(prefix) or "change_this" in lowered for prefix in _INSECURE_PREFIXES)
+
+
+def validate_production_secret(
+    name: str,
+    raw_value: Optional[str],
+    *,
+    dev_fallback: Optional[str] = None,
+    min_length: int = 32,
+) -> str:
+    """
+    Validates a cryptographic signing secret cleanly across all security subsystems.
+    In production/prod, aborts startup if missing, short, or set to a placeholder/demo secret.
+    """
+    if is_production_env():
+        if is_placeholder_secret(raw_value, min_length=min_length):
+            raise RuntimeError(
+                f"FATAL SECURITY ERROR: {name} must be configured with a non-placeholder "
+                f"secret of at least {min_length} characters in production."
+            )
+        return str(raw_value).strip()
+
+    if raw_value and raw_value.strip():
+        cleaned = raw_value.strip()
+        if cleaned.lower() in _KNOWN_INSECURE_SECRETS or "change_this" in cleaned.lower():
+            logger.warning(
+                f"SECURITY WARNING: {name} is using a development/placeholder secret. "
+                "Do not deploy this key in production."
+            )
+        return cleaned
+
+    if dev_fallback:
+        logger.warning(f"SECURITY WARNING: {name} not set. Using local development fallback secret.")
+        return dev_fallback
+
+    logger.warning(f"SECURITY WARNING: {name} not set. Generated ephemeral random secret for this session.")
+    return secrets.token_hex(32)
+
+
+async def revoke_jti(jti: Optional[str], ttl_seconds: int = 86400) -> None:
+    """Records a revoked JWT JTI in bounded local cache and Redis (if active)."""
+    if not jti:
+        return
+    expires_at = time.time() + max(60, ttl_seconds)
+    _REVOKED_JTIS[jti] = expires_at
+    _REVOKED_JTIS.move_to_end(jti)
+    while len(_REVOKED_JTIS) > _MAX_REVOKED_CACHE:
+        _REVOKED_JTIS.popitem(last=False)
+
+    try:
+        from backend.database.redis_store import RedisManager
+
+        if RedisManager.is_connected() and RedisManager.client is not None:
+            await RedisManager.client.set(f"revoked:jti:{jti}", "1", ex=max(60, ttl_seconds))
+    except Exception:
+        pass
+
+
+async def is_jti_revoked(jti: Optional[str]) -> bool:
+    """Checks whether an access/refresh JWT JTI has been explicitly revoked."""
+    if not jti:
+        return False
+    now = time.time()
+    exp = _REVOKED_JTIS.get(jti)
+    if exp is not None:
+        if exp > now:
+            return True
+        _REVOKED_JTIS.pop(jti, None)
+
+    try:
+        from backend.database.redis_store import RedisManager
+
+        if RedisManager.is_connected() and RedisManager.client is not None:
+            if await RedisManager.client.get(f"revoked:jti:{jti}"):
+                _REVOKED_JTIS[jti] = now + 3600
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def _is_trusted_proxy(ip_str: str) -> bool:
+    raw = os.getenv("TRUSTED_PROXY_IPS", "127.0.0.1,::1").strip()
+    if not raw:
+        return False
+    try:
+        peer = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+    for entry in raw.split(","):
+        candidate = entry.strip()
+        if not candidate:
+            continue
+        try:
+            if "/" in candidate:
+                if peer in ipaddress.ip_network(candidate, strict=False):
+                    return True
+            elif peer == ipaddress.ip_address(candidate):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def get_verified_client_ip(conn: Any) -> str:
+    """
+    Returns client IP resilient against spoofed X-Forwarded-For headers.
+    Only trusts forwarding headers when the immediate TCP peer is a configured trusted proxy,
+    selecting the rightmost untrusted IP added by our proxy instead of client-supplied prefixes.
+    """
+    client = getattr(conn, "client", None)
+    peer_ip = getattr(client, "host", None) or "unknown"
+    if not _is_trusted_proxy(peer_ip):
+        return peer_ip
+
+    headers = getattr(conn, "headers", None) or {}
+    real_ip = headers.get("x-real-ip") or headers.get("X-Real-IP")
+    xff = headers.get("x-forwarded-for") or headers.get("X-Forwarded-For")
+
+    if xff:
+        hops = [h.strip() for h in xff.split(",") if h.strip()]
+        for hop in reversed(hops):
+            try:
+                ipaddress.ip_address(hop)
+            except ValueError:
+                continue
+            if not _is_trusted_proxy(hop):
+                return hop
+        if hops:
+            return hops[-1]
+
+    if real_ip:
+        try:
+            ipaddress.ip_address(real_ip.strip())
+            return real_ip.strip()
+        except ValueError:
+            pass
+
+    return peer_ip

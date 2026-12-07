@@ -50,6 +50,8 @@ class SensorRegistrationReq(BaseModel):
     software_type: SensorSoftwareType
     software_version: str # e.g. "suricata-7.0.2", "zeek-6.0.3", "v1.2.0"
     hostname: str
+    ip_address: Optional[str] = None
+    mac_address: Optional[str] = None
     listening_interface: Optional[str] = "eth0" # e.g. eth0, ens33, mirror0
     environment: str = "cloud_vm" # cloud_vm, container, on_prem_vm, bare_metal
 
@@ -88,6 +90,10 @@ class SensorHeartbeatReq(BaseModel):
     memory_usage_mb: float
     kernel_drops_count: int = 0
     packets_processed: int = 0
+    uptime_seconds: float
+    software_version: Optional[str] = None
+    ip_address: Optional[str] = None
+    mac_address: Optional[str] = None
     uptime_seconds: float
     software_version: Optional[str] = None
     timestamp: Optional[float] = None

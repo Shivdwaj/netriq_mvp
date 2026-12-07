@@ -76,6 +76,10 @@ class FileAlertSink(AlertSink):
                 f.write(line)
                 f.flush()
                 os.fsync(f.fileno())
+            try:
+                os.chmod(self.file_path, 0o600)
+            except OSError:
+                pass
             logger.critical(
                 f"[FileAlertSink] OUT-OF-BAND ALERT DISPATCHED: [{alert.severity.value}] "
                 f"[{alert.category.value}] {alert.message}"
@@ -153,6 +157,19 @@ class IndependentSecurityWatchdog:
         self.last_result: Optional[AuditVerificationResult] = None
         self.sweep_count = 0
         self.tamper_alert_count = 0
+        self.sensors_scanned_last_sweep = 0
+        self._task: Optional[asyncio.Task] = None
+
+    def get_status(self) -> Dict[str, Any]:
+        return {
+            "running": bool(self._running or (self._task is not None and not self._task.done())),
+            "sweep_count": self.sweep_count,
+            "last_check_timestamp": self.last_check_timestamp,
+            "sensors_scanned": self.sensors_scanned_last_sweep,
+            "tamper_alert_count": self.tamper_alert_count,
+            "verified_records": self.last_result.total_records if self.last_result else 0,
+            "last_valid": self.last_result.is_valid if self.last_result else None,
+        }
 
     def add_alert_sink(self, sink: AlertSink) -> None:
         """Registers an additional out-of-band alert sink."""
@@ -267,27 +284,71 @@ class IndependentSecurityWatchdog:
             except Exception as iex:
                 logger.error(f"[Watchdog] Error during intelligence integrity sweep: {iex}", exc_info=True)
 
-            # Step 4: Sensor Trust Integrity Sweep (Stage 2 Step 6)
+            # Step 4: Paginated Sensor Trust Integrity Sweep across all tenants & sensors
             try:
                 from backend.database.collections import sensors_repo
                 from backend.self_defense.sensor_trust import sensor_trust_engine
                 from backend.self_defense.response_controller import response_controller
 
-                all_sensors = await sensors_repo.list({}, limit=50)
-                for s in all_sensors:
-                    s_id = s.get("sensor_id")
-                    t_id = s.get("tenant_id", "default")
-                    if s_id:
+                page_size = int(os.getenv("NETRIQ_WATCHDOG_SENSOR_PAGE_SIZE", "100"))
+                offset = 0
+                scanned = 0
+                while True:
+                    sensor_batch = await sensors_repo.list({}, limit=page_size, skip=offset)
+                    if not sensor_batch:
+                        break
+                    for s in sensor_batch:
+                        s_id = s.get("sensor_id")
+                        t_id = s.get("tenant_id", "default")
+                        if not s_id:
+                            continue
+                        scanned += 1
                         score_obj = await sensor_trust_engine.get_or_create_trust_score(s_id, t_id)
                         if score_obj.trust_score < 0.50 and not await response_controller.is_sensor_contained(s_id, t_id):
+                            targets = await sensor_trust_engine._resolve_network_targets(s_id, t_id, s)
                             await response_controller.handle_trust_collapse(
                                 sensor_id=s_id,
                                 tenant_id=t_id,
                                 trust_score=score_obj.trust_score,
                                 reason="Watchdog sweep detected uncontained sensor with collapsed trust score (<0.50)",
+                                details=targets,
                             )
+                    if len(sensor_batch) < page_size:
+                        break
+                    offset += page_size
+                self.sensors_scanned_last_sweep = scanned
             except Exception as swe:
                 logger.debug(f"[Watchdog] Sensor trust sweep note: {swe}")
+
+            # Step 5: Publish shared watchdog heartbeat when PostgreSQL is active
+            try:
+                from backend.database.postgres.connection import PostgresManager
+                if PostgresManager.is_connected():
+                    from backend.database.collections import settings_repo
+                    hb_payload = {
+                        "last_seen": time.time(),
+                        "sweep_count": self.sweep_count,
+                        "sensors_scanned": self.sensors_scanned_last_sweep,
+                        "verified_records": result.total_records if result else 0,
+                        "is_valid": bool(result.is_valid) if result else False,
+                    }
+                    existing_hb = await settings_repo.list({"key": "arc_watchdog_heartbeat"}, limit=1)
+                    if existing_hb:
+                        await settings_repo.update(
+                            str(existing_hb[0].get("id") or "arc_watchdog_heartbeat"),
+                            {"value": hb_payload, "updated_at": time.time()},
+                        )
+                    else:
+                        await settings_repo.create(
+                            {
+                                "id": "arc_watchdog_heartbeat",
+                                "key": "arc_watchdog_heartbeat",
+                                "value": hb_payload,
+                                "updated_at": time.time(),
+                            }
+                        )
+            except Exception:
+                pass
 
             return result
 
@@ -345,10 +406,33 @@ class IndependentSecurityWatchdog:
 
         logger.info("[Watchdog] Independent Security Watchdog stopped.")
 
+    def start_background(self) -> None:
+        """Starts the non-blocking background watchdog task for FastAPI lifespan supervision."""
+        if self._task is not None and not self._task.done():
+            return
+        self._running = True
+        self._stop_event.clear()
+        self._task = asyncio.create_task(self.start(), name="netriq-security-watchdog")
+
     def stop(self) -> None:
         """Signals the watchdog loop to terminate gracefully."""
         self._running = False
         self._stop_event.set()
+
+    async def stop_async(self) -> None:
+        """Gracefully stops background watchdog task."""
+        self.stop()
+        if self._task is not None:
+            try:
+                await asyncio.wait_for(self._task, timeout=5.0)
+            except asyncio.TimeoutError:
+                self._task.cancel()
+            except Exception:
+                pass
+            self._task = None
+
+
+security_watchdog = IndependentSecurityWatchdog()
 
 
 # ==============================================================================
@@ -406,8 +490,14 @@ def main():
             signal.signal(sig, lambda s, f: _sig_handler())
 
     try:
+        from backend.database.postgres.connection import PostgresManager
+        loop.run_until_complete(PostgresManager.connect())
         loop.run_until_complete(watchdog.start())
     finally:
+        try:
+            loop.run_until_complete(PostgresManager.close())
+        except Exception:
+            pass
         loop.close()
 
 

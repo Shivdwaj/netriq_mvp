@@ -15,6 +15,7 @@ class Capabilities(str, Enum):
     MANAGE_SETTINGS = "MANAGE_SETTINGS"
     CREATE_ORGANIZATION = "CREATE_ORGANIZATION"
     MANAGE_ORGANIZATIONS = "MANAGE_ORGANIZATIONS"
+    MANAGE_SENSORS = "MANAGE_SENSORS"
     VIEW_SYSTEM_METRICS = "VIEW_SYSTEM_METRICS"
     INGEST_EVENTS = "INGEST_EVENTS"
     VIEW_DETECTION_RULES = "VIEW_DETECTION_RULES"
@@ -32,6 +33,7 @@ PERMISSION_MATRIX = {
         Capabilities.MANAGE_SETTINGS,
         Capabilities.CREATE_ORGANIZATION,
         Capabilities.MANAGE_ORGANIZATIONS,
+        Capabilities.MANAGE_SENSORS,
         Capabilities.VIEW_SYSTEM_METRICS,
         Capabilities.INGEST_EVENTS,
         Capabilities.VIEW_DETECTION_RULES,
@@ -42,6 +44,7 @@ PERMISSION_MATRIX = {
         Capabilities.VIEW_RAW_LOGS,
         Capabilities.REVERSE_RESPONSE_ACTION,
         Capabilities.TRIGGER_QUARANTINE,
+        Capabilities.MANAGE_SENSORS,
         Capabilities.VIEW_SYSTEM_METRICS,
         Capabilities.INGEST_EVENTS,
         Capabilities.VIEW_DETECTION_RULES

@@ -18,6 +18,7 @@ import time
 import hmac
 import hashlib
 from typing import Dict, Any, Optional, Union, Tuple
+from backend.config.security import is_production_env, validate_production_secret
 from backend.utils.logger import get_logger
 from backend.self_defense.schemas import (
     PipelineIntegrityVerdict,
@@ -27,25 +28,18 @@ from backend.self_defense.schemas import (
 
 logger = get_logger(__name__)
 
-# Configurable master secret and freshness limits
-_env_name = os.getenv("ENVIRONMENT", os.getenv("ENV", "development")).lower()
-_is_prod = _env_name in ("production", "prod")
-_raw_master_secret = os.getenv("NETRIQ_PIPELINE_MASTER_SECRET")
-
-if not _raw_master_secret:
-    if _is_prod:
-        raise RuntimeError(
-            "FATAL SECURITY ERROR: NETRIQ_PIPELINE_MASTER_SECRET must be explicitly configured in production. "
-            "Startup aborted to prevent pipeline forgery."
-        )
-    _default_master_secret = "netriq_pipeline_isolated_master_secret_2026!"
-    logger.warning("SECURITY WARNING: NETRIQ_PIPELINE_MASTER_SECRET not set. Using local development fallback secret.")
-else:
-    _default_master_secret = _raw_master_secret
+_default_master_secret = validate_production_secret(
+    "NETRIQ_PIPELINE_MASTER_SECRET",
+    os.getenv("NETRIQ_PIPELINE_MASTER_SECRET"),
+    dev_fallback="netriq_pipeline_isolated_master_secret_2026!",
+)
 
 DEFAULT_FRESHNESS_WINDOW_SECONDS = float(os.getenv("NETRIQ_PIPELINE_FRESHNESS_SECONDS", "15.0"))
 MAX_ALLOWED_SEQUENCE_GAP = int(os.getenv("NETRIQ_PIPELINE_MAX_GAP", "10"))
-DEFAULT_STRICT_MODE = os.getenv("NETRIQ_PIPELINE_STRICT_INTEGRITY", "false").lower() in ("true", "1")
+DEFAULT_STRICT_MODE = os.getenv(
+    "NETRIQ_PIPELINE_STRICT_INTEGRITY",
+    "true" if is_production_env() else "false",
+).lower() in ("true", "1", "yes")
 
 
 # ==============================================================================
@@ -145,6 +139,14 @@ class PipelineIntegrityGuard:
         self.max_allowed_gap = max_allowed_gap
         self.strict_mode = strict_mode
 
+    def is_strict_enabled(self) -> bool:
+        """Evaluates runtime strict mode (mandatory true in production unless explicitly overridden)."""
+        if is_production_env():
+            if os.getenv("NETRIQ_ALLOW_LEGACY_PIPELINE_IN_PROD", "false").lower() in ("true", "1", "yes"):
+                return False
+            return True
+        return os.getenv("NETRIQ_PIPELINE_STRICT_INTEGRITY", str(self.strict_mode).lower()).lower() in ("true", "1", "yes")
+
     def _get_repo(self):
         if self._repo is not None:
             return self._repo
@@ -229,6 +231,38 @@ class PipelineIntegrityGuard:
                 f"Timestamp {ts_val:.2f} is in the future beyond allowable skew ({self.freshness_window_seconds}s vs now {now:.2f})."
             )
         return ts_val
+
+    async def check_sequence_only(self, tenant_id: str, sensor_id: str, sequence: int) -> Tuple[bool, int]:
+        """
+        Validates monotonic sequence without committing an advance yet, so sequence
+        advancement can happen inside the same atomic persistence transaction as the batch.
+        """
+        if sequence < 1:
+            raise ReplaySequenceError(f"Sequence number must be a positive integer (received {sequence}).")
+
+        composite_key = f"{tenant_id}:{sensor_id}"
+        repo = self._get_repo()
+        current_last_seq = 0
+        if hasattr(repo, "get_last_sequence"):
+            current_last_seq = int(await repo.get_last_sequence(tenant_id, sensor_id))
+        else:
+            existing = await repo.list(filter_query={"tenant_id": tenant_id, "sensor_id": sensor_id}, limit=1)
+            if existing:
+                current_last_seq = int(existing[0].get("last_sequence", 0))
+
+        if sequence <= current_last_seq:
+            if sequence == current_last_seq:
+                raise ReplaySequenceError(
+                    f"Duplicate sequence number {sequence} rejected: batch has already been processed (anti-replay)."
+                )
+            raise ReplaySequenceError(
+                f"Out-of-order sequence {sequence} rejected: current committed sequence is {current_last_seq}."
+            )
+
+        gap = sequence - current_last_seq
+        gap_detected = sequence > 1 if current_last_seq == 0 else gap > self.max_allowed_gap
+        gap_size = (sequence - 1 if current_last_seq == 0 else gap - 1) if gap_detected else 0
+        return gap_detected, gap_size
 
     async def verify_and_advance_sequence_atomic(
         self, tenant_id: str, sensor_id: str, sequence: int, timestamp: float
@@ -362,6 +396,7 @@ class PipelineIntegrityGuard:
         authenticated_sensor_id: str,
         authenticated_tenant_id: str,
         strict: Optional[bool] = None,
+        defer_sequence_commit: bool = False,
     ) -> PipelineIntegrityVerdict:
         """
         Comprehensive request-level pipeline integrity verification.
@@ -369,9 +404,9 @@ class PipelineIntegrityGuard:
         1. Signature header presence and formatting.
         2. Timestamp freshness window (+/- 15s).
         3. Exact-body HMAC-SHA256 signature against derived sensor key.
-        4. Atomic database-backed monotonic sequence advancement.
+        4. Atomic database-backed monotonic sequence advancement (or pre-commit check).
         """
-        is_strict = self.strict_mode if strict is None else strict
+        is_strict = self.is_strict_enabled() if strict is None else strict
 
         def get_header(name: str) -> Optional[str]:
             target = name.lower()
@@ -431,13 +466,20 @@ class PipelineIntegrityGuard:
             )
             raise InvalidSignatureError()
 
-        # 3. Multi-Worker Atomic Monotonic Sequence & Replay Defense
-        gap_detected, gap_size = await self.verify_and_advance_sequence_atomic(
-            tenant_id=authenticated_tenant_id,
-            sensor_id=authenticated_sensor_id,
-            sequence=seq_val,
-            timestamp=ts_val,
-        )
+        # 3. Multi-Worker Monotonic Sequence & Replay Defense
+        if defer_sequence_commit:
+            gap_detected, gap_size = await self.check_sequence_only(
+                tenant_id=authenticated_tenant_id,
+                sensor_id=authenticated_sensor_id,
+                sequence=seq_val,
+            )
+        else:
+            gap_detected, gap_size = await self.verify_and_advance_sequence_atomic(
+                tenant_id=authenticated_tenant_id,
+                sensor_id=authenticated_sensor_id,
+                sequence=seq_val,
+                timestamp=ts_val,
+            )
 
         return PipelineIntegrityVerdict(
             is_valid=True,

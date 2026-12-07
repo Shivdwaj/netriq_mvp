@@ -209,6 +209,9 @@ class ARCOutboxWorker:
         target_mac = payload.get("target_mac") or payload.get("mac")
 
         actions_taken: Dict[str, Any] = {"event_type": event_type, "sensor_id": sensor_id}
+        response_action = event_type
+        response_success = True
+        response_reason = reason
 
         if event_type in ("STAGE_1_QUARANTINE", "STAGE_2_REVOKE"):
             try:
@@ -218,25 +221,45 @@ class ARCOutboxWorker:
             except Exception as ws_err:
                 logger.debug(f"[ARCOutboxWorker] WS eviction note for {sensor_id}: {ws_err}")
 
-            if target_ip and event_type == "STAGE_1_QUARANTINE":
-                blocked_ok = await engine.firewall.block_ip(
-                    str(target_ip), reason, idempotency_key=exec_key
-                )
-                if blocked_ok is not True:
-                    raise RuntimeError(
-                        f"Firewall adapter did not confirm block for IP {target_ip} (returned {blocked_ok!r})"
+            if event_type == "STAGE_1_QUARANTINE":
+                if target_ip:
+                    blocked_ok = await engine.firewall.block_ip(
+                        str(target_ip), reason, idempotency_key=exec_key
                     )
-                actions_taken["firewall_blocked"] = True
-            elif (target_ip or target_mac) and event_type == "STAGE_2_REVOKE":
-                quarantined_ok = await engine.quarantine.quarantine_device(
-                    str(target_ip or ""), str(target_mac or ""), reason, idempotency_key=exec_key
-                )
-                if quarantined_ok is not True:
-                    raise RuntimeError(
-                        f"Quarantine service did not confirm isolation for {target_ip or target_mac} "
-                        f"(returned {quarantined_ok!r})"
+                    if blocked_ok is not True:
+                        raise RuntimeError(
+                            f"Firewall adapter did not confirm block for IP {target_ip} (returned {blocked_ok!r})"
+                        )
+                    actions_taken["firewall_blocked"] = True
+                    actions_taken["network_enforced"] = True
+                    actions_taken["enforcement_scope"] = "full_network_and_session"
+                else:
+                    actions_taken["network_enforced"] = False
+                    actions_taken["enforcement_scope"] = "partial_software_only"
+                    actions_taken["missing_target"] = "target_ip"
+                    response_action = "STAGE_1_QUARANTINE_PARTIAL"
+                    response_success = False
+                    response_reason = f"{reason} [PARTIAL: missing target_ip; physical firewall block skipped]"
+            elif event_type == "STAGE_2_REVOKE":
+                if target_ip or target_mac:
+                    quarantined_ok = await engine.quarantine.quarantine_device(
+                        str(target_ip or ""), str(target_mac or ""), reason, idempotency_key=exec_key
                     )
-                actions_taken["device_quarantined"] = True
+                    if quarantined_ok is not True:
+                        raise RuntimeError(
+                            f"Quarantine service did not confirm isolation for {target_ip or target_mac} "
+                            f"(returned {quarantined_ok!r})"
+                        )
+                    actions_taken["device_quarantined"] = True
+                    actions_taken["network_enforced"] = True
+                    actions_taken["enforcement_scope"] = "full_network_and_session"
+                else:
+                    actions_taken["network_enforced"] = False
+                    actions_taken["enforcement_scope"] = "partial_software_only"
+                    actions_taken["missing_target"] = "target_ip/target_mac"
+                    response_action = "STAGE_2_REVOKE_PARTIAL"
+                    response_success = False
+                    response_reason = f"{reason} [PARTIAL: missing target_ip/target_mac; physical SDN isolation skipped]"
 
         elif event_type == "BLOCK_IP":
             if not target_ip:
@@ -249,6 +272,7 @@ class ARCOutboxWorker:
                     f"Firewall adapter did not confirm block for IP {target_ip} (returned {blocked_ok!r})"
                 )
             actions_taken["firewall_blocked"] = True
+            actions_taken["network_enforced"] = True
 
         elif event_type == "QUARANTINE_DEVICE":
             if not (target_ip or target_mac):
@@ -262,6 +286,20 @@ class ARCOutboxWorker:
                     f"(returned {quarantined_ok!r})"
                 )
             actions_taken["device_quarantined"] = True
+            actions_taken["network_enforced"] = True
+
+        elif event_type == "EVENT_BUS_PUBLISH":
+            from backend.pipeline import event_bus
+            from backend.pipeline.schemas import NormalizedSecurityEvent
+            raw_events = payload.get("events") or []
+            published = 0
+            for raw_ev in raw_events:
+                ok = await event_bus.publish(NormalizedSecurityEvent(**raw_ev))
+                if not ok:
+                    raise RuntimeError(f"EventBus rejected publication for event {raw_ev.get('event_id')}")
+                published += 1
+            actions_taken["published"] = published
+            return actions_taken
 
         else:
             raise ValueError(f"Unsupported outbox event_type={event_type!r} for event {event.get('id')}")
@@ -270,11 +308,11 @@ class ARCOutboxWorker:
             {
                 "id": uuid.uuid4().hex,
                 "tenant_id": tenant_id,
-                "action": event_type,
+                "action": response_action,
                 "target_ip": str(target_ip) if target_ip else None,
                 "target_mac": str(target_mac) if target_mac else None,
-                "reason": reason,
-                "success": True,
+                "reason": response_reason,
+                "success": response_success,
                 "details": {
                     "exec_idempotency_key": exec_key,
                     "outbox_id": event.get("id"),
@@ -286,15 +324,37 @@ class ARCOutboxWorker:
         return actions_taken
 
     async def _publish_heartbeat(self) -> None:
+        now = time.time()
         try:
             from backend.database.redis_store import RedisManager
             if RedisManager.is_connected() and RedisManager.client is not None:
                 ttl = max(15, int(self.poll_interval * 5))
                 await RedisManager.client.set(
                     "arc:outbox_worker:heartbeat",
-                    f"{self.worker_id}:{time.time()}",
+                    f"{self.worker_id}:{now}",
                     ex=ttl,
                 )
+        except Exception:
+            pass
+        try:
+            if PostgresManager.is_connected():
+                from backend.database.postgres.models import SettingModel
+                hb_val = {"worker_id": self.worker_id, "last_seen": now, "cycles": self._cycles}
+                async with PostgresManager.session() as sess:
+                    row = await sess.get(SettingModel, "arc_outbox_worker_heartbeat")
+                    if row is not None:
+                        row.value = hb_val
+                        row.updated_at = now
+                    else:
+                        sess.add(
+                            SettingModel(
+                                id="arc_outbox_worker_heartbeat",
+                                key="arc_outbox_worker_heartbeat",
+                                value=hb_val,
+                                updated_at=now,
+                            )
+                        )
+                    await sess.commit()
         except Exception:
             pass
 

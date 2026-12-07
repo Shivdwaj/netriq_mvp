@@ -350,13 +350,15 @@ async def test_explicit_admin_packet_monitoring_control():
     assert started is True
     assert monitoring_service.get_status()["is_running"] is True
 
-    # 4. Verify audit log entry was created for activation
+    # 4. Verify sealed CAL audit log entry was created for activation
     audit_logs = await audit_logs_repo.list(
-        filter_query={"action": "packet_monitoring_started", "user": "admin_test"},
-        limit=1
+        filter_query={"action": "packet_monitoring_started"},
+        limit=10
     )
-    assert len(audit_logs) > 0
-    assert audit_logs[0]["role"] == "admin"
+    matching_start = [a for a in audit_logs if (a.get("actor") or {}).get("user_id") == "admin_test"]
+    assert len(matching_start) > 0
+    assert matching_start[0]["actor"]["role"] == "admin"
+    assert matching_start[0].get("entry_hash")
 
     # 5. Non-admin (Analyst) stop rejected
     with pytest.raises(InsufficientPermissionError):
@@ -367,12 +369,12 @@ async def test_explicit_admin_packet_monitoring_control():
     assert stopped is True
     assert monitoring_service.get_status()["is_running"] is False
 
-    # Verify audit log entry for stopping
+    # Verify sealed CAL audit log entry for stopping
     stop_logs = await audit_logs_repo.list(
-        filter_query={"action": "packet_monitoring_stopped", "user": "admin_test"},
-        limit=1
+        filter_query={"action": "packet_monitoring_stopped"},
+        limit=10
     )
-    assert len(stop_logs) > 0
+    assert any((a.get("actor") or {}).get("user_id") == "admin_test" for a in stop_logs)
 
 
 
@@ -500,36 +502,47 @@ async def test_admin_setup_endpoint_and_lockout():
     from backend.database.collections import users_repo
     from unittest.mock import patch, AsyncMock
 
+    from backend.database.database import DatabaseManager
+    from backend.database.in_memory_db import InMemoryDatabase
+
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        # 1. Existing admin locks out /setup
-        with patch.object(users_repo, "list", new_callable=AsyncMock, return_value=[{"id": "existing_admin"}]):
-            res_locked = await client.post(
-                "/api/v1/auth/setup",
-                json={"email": "newadmin@netriq.local", "password": "SecurePassword123!"}
-            )
-            assert res_locked.status_code == 403
-            assert "setup mode is permanently disabled" in res_locked.json()["detail"].lower()
+    setup_headers = {"X-Setup-Token": "test-setup-provisioning-secret-32chars"}
+    with patch.dict(os.environ, {"NETRIQ_SETUP_TOKEN": "test-setup-provisioning-secret-32chars"}):
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            # 1. Existing admin locks out /setup
+            DatabaseManager.db = InMemoryDatabase()
+            with patch.object(users_repo, "list", new_callable=AsyncMock, return_value=[{"id": "existing_admin"}]):
+                res_locked = await client.post(
+                    "/api/v1/auth/setup",
+                    json={"email": "newadmin@netriq.local", "password": "SecurePassword123!"},
+                    headers=setup_headers,
+                )
+                assert res_locked.status_code == 403
+                assert "setup mode is permanently disabled" in res_locked.json()["detail"].lower()
 
-        # 2. No admin present: Weak password rejected
-        with patch.object(users_repo, "list", new_callable=AsyncMock, return_value=[]):
-            res_weak = await client.post(
-                "/api/v1/auth/setup",
-                json={"email": "admin@netriq.local", "password": "short"}
-            )
-            assert res_weak.status_code == 400
-            assert "at least 12 characters" in res_weak.json()["detail"].lower()
+            # 2. Fresh setup state with no admin: Weak password rejected
+            DatabaseManager.db = InMemoryDatabase()
+            with patch.object(users_repo, "list", new_callable=AsyncMock, return_value=[]):
+                res_weak = await client.post(
+                    "/api/v1/auth/setup",
+                    json={"email": "admin@netriq.local", "password": "short"},
+                    headers=setup_headers,
+                )
+                assert res_weak.status_code == 400
+                assert "at least 12 characters" in res_weak.json()["detail"].lower()
 
-        # 3. No admin present: Valid setup succeeds
-        with patch.object(users_repo, "list", new_callable=AsyncMock, return_value=[]), \
-             patch.object(users_repo, "create", new_callable=AsyncMock, return_value="admin_u1"):
-            res_ok = await client.post(
-                "/api/v1/auth/setup",
-                json={"email": "initadmin@netriq.local", "password": "SuperSecureAdminPassword2026!"}
-            )
-            assert res_ok.status_code == 200
-            assert res_ok.json()["success"] is True
-            assert res_ok.json()["role"] == "admin"
+            # 3. Fresh setup state with no admin: Valid setup succeeds
+            DatabaseManager.db = InMemoryDatabase()
+            with patch.object(users_repo, "list", new_callable=AsyncMock, return_value=[]), \
+                 patch.object(users_repo, "create", new_callable=AsyncMock, return_value="admin_u1"):
+                res_ok = await client.post(
+                    "/api/v1/auth/setup",
+                    json={"email": "initadmin@netriq.local", "password": "SuperSecureAdminPassword2026!"},
+                    headers=setup_headers,
+                )
+                assert res_ok.status_code == 200
+                assert res_ok.json()["success"] is True
+                assert res_ok.json()["role"] == "admin"
 
 
 @pytest.mark.asyncio

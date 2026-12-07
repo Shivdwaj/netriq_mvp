@@ -29,7 +29,7 @@ def analyst_token():
 # PART A: Local sensor -> Central platform
 # ==============================================================================
 
-def test_sensor_registration(client):
+def test_sensor_registration(client, admin_token):
     """
     POST /api/v1/sensors/register
     Registers a software daemon (Zeek/Suricata) and returns API key/token.
@@ -44,7 +44,7 @@ def test_sensor_registration(client):
         "environment": "cloud_vm"
     }
 
-    resp = client.post("/api/v1/sensors/register", json=payload)
+    resp = client.post("/api/v1/sensors/register", json=payload, headers={"Authorization": f"Bearer {admin_token}"})
     assert resp.status_code == 200, resp.text
     data = resp.json()
     assert "sensor_id" in data
@@ -55,7 +55,7 @@ def test_sensor_registration(client):
     assert "sensor_token" in data
 
 
-def test_event_batch_ingestion_and_idempotency(client):
+def test_event_batch_ingestion_and_idempotency(client, admin_token):
     """
     POST /api/v1/events/batch
     Verifies:
@@ -71,7 +71,7 @@ def test_event_batch_ingestion_and_idempotency(client):
         "software_type": "suricata",
         "software_version": "7.0.2",
         "hostname": "collector-vm-1"
-    })
+    }, headers={"Authorization": f"Bearer {admin_token}"})
     assert reg_resp.status_code == 200
     sensor_data = reg_resp.json()
     sensor_id = sensor_data["sensor_id"]
@@ -131,7 +131,7 @@ def test_event_batch_ingestion_and_idempotency(client):
     assert evt_id in data2["duplicate_event_ids"]
 
 
-def test_sensor_heartbeat_health_monitoring(client):
+def test_sensor_heartbeat_health_monitoring(client, admin_token):
     """
     POST /api/v1/sensors/heartbeat
     Tests reporting sensor health (CPU, RAM, kernel drops, uptime).
@@ -144,7 +144,7 @@ def test_sensor_heartbeat_health_monitoring(client):
         "software_type": "zeek",
         "software_version": "6.0.3",
         "hostname": "probe-01"
-    })
+    }, headers={"Authorization": f"Bearer {admin_token}"})
     sensor_id = reg_resp.json()["sensor_id"]
     sensor_token = reg_resp.json()["api_key"]
 
@@ -178,7 +178,7 @@ def test_sensor_heartbeat_health_monitoring(client):
     assert resp_deg.json()["sensor_status"] == "degraded"
 
 
-def test_sensor_config_retrieval(client):
+def test_sensor_config_retrieval(client, admin_token):
     """
     GET /api/v1/sensors/config
     Sensor retrieves assigned configuration (interface, buffer size, log level).
@@ -190,7 +190,7 @@ def test_sensor_config_retrieval(client):
         "software_version": "7.0.2",
         "hostname": "sensor-cfg-host",
         "listening_interface": "ens33"
-    })
+    }, headers={"Authorization": f"Bearer {admin_token}"})
     sensor_id = reg_resp.json()["sensor_id"]
     sensor_token = reg_resp.json()["api_key"]
 
@@ -345,7 +345,7 @@ def test_websocket_stream_live_updates(client, analyst_token):
         assert pong["type"] == "pong"
 
 
-def test_owasp_unrestricted_resource_consumption_batch_limit(client):
+def test_owasp_unrestricted_resource_consumption_batch_limit(client, admin_token):
     """
     OWASP API4: Unrestricted Resource Consumption
     Batches exceeding 1,000 events must be rejected with HTTP 422/400.
@@ -356,7 +356,7 @@ def test_owasp_unrestricted_resource_consumption_batch_limit(client):
         "software_type": "zeek",
         "software_version": "6.0.3",
         "hostname": "flood-host"
-    })
+    }, headers={"Authorization": f"Bearer {admin_token}"})
     sensor_token = reg_resp.json()["api_key"]
 
     oversized_events = [

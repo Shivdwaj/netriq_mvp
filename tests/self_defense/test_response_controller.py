@@ -843,10 +843,19 @@ async def test_api_boundary_sensor_recovery_authorization_and_two_man_rule(mock_
         assert self_approve_resp.status_code == 403
         assert "Two-man rule violation" in self_approve_resp.json()["detail"]
 
-        # 4. Valid Admin recovery with distinct requester -> 200 OK
+        # 4. Valid two-step Admin recovery: distinct requester creates durable request, Admin approves
+        token_requester = create_access_token(user_id="field_tech_dave", role=Role.ANALYST.value, tenant_id="default")
+        req_resp = await client.post(
+            "/api/v1/management/sensors/sensor-api-bound/recovery-requests",
+            json={"reason": "Verified host re-imaged"},
+            headers={"Authorization": f"Bearer {token_requester}"}
+        )
+        assert req_resp.status_code == 200
+        req_id = req_resp.json()["recovery_request_id"]
+
         valid_resp = await client.post(
             "/api/v1/management/sensors/sensor-api-bound/recover",
-            json={"new_api_key": "brand_new_secure_key_888", "requester_id": "field_tech_dave"},
+            json={"recovery_request_id": req_id, "new_api_key": "brand_new_secure_key_888"},
             headers={"Authorization": f"Bearer {token_admin}"}
         )
         assert valid_resp.status_code == 200

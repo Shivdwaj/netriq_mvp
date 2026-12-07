@@ -129,18 +129,10 @@ def _get_request_tenant(req: Request) -> str:
     if isinstance(auth_sensor, dict) and auth_sensor.get("tenant_id"):
         return auth_sensor["tenant_id"]
 
-    # 3. Fallback in test/dev environment if explicitly testing
-    if os.getenv("TESTING", "").lower() == "true":
-        return req.headers.get("X-Tenant-ID", "default")
-
-    # Unauthenticated caller attempting to supply arbitrary tenant
-    header_tenant = req.headers.get("X-Tenant-ID")
-    if header_tenant:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Authentication required to access organization resources."
-        )
-    return "default"
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Authentication required to access organization resources."
+    )
 
 def _get_request_user(req: Request) -> str:
     """Extracts username or identity from request auth state."""
@@ -162,25 +154,24 @@ async def register_sensor(
 ):
     """
     Registers a software sensor daemon (Suricata, Zeek, or NetrIQ Collector).
-    Returns sensor credentials (api_key and sensor_token) for subsequent ingestion authentication.
-    Requires:
-    - Authenticated user session (Role.ADMIN or tenant-authorized analyst), OR
-    - Valid X-Registration-Token matching configured SENSOR_REGISTRATION_TOKEN, OR
-    - Explicit test environment (TESTING=true).
+    Requires either a valid X-Registration-Token OR an authenticated caller with
+    Capabilities.MANAGE_SENSORS (and matching tenant for non-admins).
     """
+    import secrets as _secrets
+
     auth_user = getattr(req.state, "user", None)
     role = get_request_role(req)
-    is_testing = os.getenv("TESTING", "").lower() == "true"
-    configured_reg_token = os.getenv("SENSOR_REGISTRATION_TOKEN")
+    configured_reg_token = (os.getenv("SENSOR_REGISTRATION_TOKEN") or "").strip()
 
-    has_valid_reg_token = bool(configured_reg_token and x_registration_token == configured_reg_token)
+    has_valid_reg_token = bool(
+        configured_reg_token
+        and x_registration_token
+        and _secrets.compare_digest(x_registration_token.strip(), configured_reg_token)
+    )
 
-    if not is_testing and not has_valid_reg_token:
-        if not auth_user:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Authentication required to register software sensors."
-            )
+    if not has_valid_reg_token:
+        auth_user = require_permission(Capabilities.MANAGE_SENSORS)(req)
+        role = get_request_role(req)
         if role != Role.ADMIN:
             user_tenant = auth_user.get("tenant_id")
             if user_tenant and user_tenant != body.tenant_id:
@@ -232,16 +223,27 @@ async def report_sensor_heartbeat(
                 detail=f"Sensor identity mismatch: Authenticated sensor key does not match submitted sensor_id '{body.sensor_id}'."
             )
 
-    # 2. Or authenticate via Bearer token (present on req.state.user)
+    # 2. Or authenticate via Bearer sensor token (role must be sensor/sensor_ingest)
     elif auth_user:
         role = auth_user.get("role")
+        if role not in ("sensor", "sensor_ingest"):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Sensor heartbeat endpoint requires sensor credentials (use /management/sensors/{id}/heartbeat for admin overrides).",
+            )
         auth_sensor_id = auth_user.get("sensor_id") or auth_user.get("sub")
-        # If the authenticated identity is a sensor, ensure it matches body.sensor_id
-        if role in ("sensor", "sensor_ingest") and auth_sensor_id and auth_sensor_id != body.sensor_id:
+        if not auth_sensor_id or auth_sensor_id != body.sensor_id:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=f"Sensor identity mismatch: Authenticated sensor '{auth_sensor_id}' cannot report heartbeat for '{body.sensor_id}'."
             )
+        sensors = await sensors_repo.list(filter_query={"sensor_id": auth_sensor_id}, limit=1)
+        if not sensors or not sensors[0].get("is_active", True) or sensors[0].get("status") in ("revoked", "deactivated", "disabled", "quarantined"):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Sensor authentication failed: Sensor key is unknown, inactive, or revoked."
+            )
+        auth_sensor = sensors[0]
 
     # 3. Neither X-Sensor-Key nor Bearer authentication present
     else:
@@ -273,28 +275,36 @@ async def report_sensor_heartbeat(
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to record sensor heartbeat")
 
 
-@router.get("/config")
+@router.get("/config", dependencies=[Depends(require_permission(Capabilities.VIEW_DETECTION_RULES))])
 async def get_sensor_configuration(
     req: Request,
     sensor_id: Optional[str] = None
 ):
     """
     Retrieves sensor configuration (listening interface, buffer sizes, logging levels).
-    Can be retrieved by the authenticated sensor itself or by an administrator.
+    Sensors may only retrieve their own configuration; non-admins are scoped to their tenant.
     """
     try:
         auth_user = getattr(req.state, "user", None)
         if not auth_user:
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication required")
 
+        role = get_request_role(req)
+        auth_sensor_id = auth_user.get("sensor_id") or auth_user.get("sub")
+        if role == Role.SENSOR and sensor_id and sensor_id != auth_sensor_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Sensors may only retrieve their own configuration."
+            )
+
         # Resolve sensor_id
-        target_sensor_id = sensor_id or auth_user.get("sensor_id") or auth_user.get("sub")
+        target_sensor_id = sensor_id or auth_sensor_id
         if not target_sensor_id:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="sensor_id must be provided")
 
         tenant_id = _get_request_tenant(req)
         filter_q = {"sensor_id": target_sensor_id}
-        if auth_user.get("role") != Role.ADMIN and tenant_id != "global":
+        if role != Role.ADMIN and tenant_id != "global":
             filter_q["tenant_id"] = tenant_id
 
         sensors = await sensors_repo.list(filter_query=filter_q, limit=1)
@@ -324,7 +334,7 @@ async def get_sensor_configuration(
 
 # --- Sensor List (B. Dashboard -> Backend) ---
 
-@router.get("", response_model=List[SensorItem])
+@router.get("", response_model=List[SensorItem], dependencies=[Depends(require_permission(Capabilities.VIEW_SYSTEM_METRICS))])
 async def list_sensors(req: Request):
     """
     View registered software sensors and their health status.
@@ -334,6 +344,8 @@ async def list_sensors(req: Request):
         tenant_id = _get_request_tenant(req)
         sensors = await central_management_service.list_software_sensors(tenant_id)
         return [SensorItem(**s) for s in sensors]
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"[SensorIngest API] Failed to list sensors: {e}", exc_info=True)
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to list sensors")

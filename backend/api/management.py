@@ -1,6 +1,10 @@
+import hashlib
 import os
+import time
+import uuid
 from fastapi import APIRouter, Depends, HTTPException, Request, Header, status
 from typing import List, Dict, Any, Optional
+from pydantic import BaseModel
 
 from backend.schemas.management import (
     OrganisationCreateReq,
@@ -14,6 +18,12 @@ from backend.schemas.management import (
 )
 from backend.auth.roles import Capabilities, get_request_role, Role
 from backend.auth.permissions import require_permission
+from backend.database.collections import sensors_repo, settings_repo
+from backend.self_defense.management_monitor import (
+    FailClosedAuditError,
+    ManagementSecurityError,
+    management_monitor,
+)
 from backend.services.central_management_service import central_management_service
 from backend.utils.logger import get_logger
 
@@ -23,30 +33,28 @@ router = APIRouter(prefix="/management", tags=["management"])
 
 def _get_request_tenant(req: Request) -> str:
     """
-    Extracts tenant_id securely.
-    - Role.ADMIN can specify/override tenant_id via 'X-Tenant-ID' header or query param.
-    - Regular users are strictly bound to their authenticated token tenant claim.
-    - Software sensors are bound to their authenticated sensor profile.
-    - Arbitrary X-Tenant-ID headers from unauthenticated/non-admin callers are rejected.
+    Extracts tenant_id strictly from verified credentials.
+    - Role.ADMIN can query any tenant or override via 'X-Tenant-ID' / query param.
+    - Regular users and software sensors are bound to their authenticated tenant_id.
+    - Unauthenticated callers are always rejected with 401.
     """
     auth_user = getattr(req.state, "user", None)
     role = get_request_role(req)
 
     # 1. Administrator can query any tenant or override via header
-    if role == Role.ADMIN:
+    if isinstance(auth_user, dict) and role == Role.ADMIN:
         requested = req.headers.get("X-Tenant-ID") or req.query_params.get("tenant_id")
         if requested:
             return requested
-        if isinstance(auth_user, dict) and auth_user.get("tenant_id"):
+        if auth_user.get("tenant_id"):
             return auth_user.get("tenant_id")
         return "default"
 
-    # 2. Authenticated non-admin user must strictly use their assigned tenant
+    # 2. Authenticated non-admin user/sensor bound strictly to assigned tenant
     if isinstance(auth_user, dict) and auth_user.get("sub"):
-        user_tenant = auth_user.get("tenant_id")
+        user_tenant = (auth_user.get("tenant_id") or "").strip()
+        header_tenant = req.headers.get("X-Tenant-ID")
         if user_tenant:
-            # If user provided a conflicting X-Tenant-ID header, deny cross-tenant spoofing
-            header_tenant = req.headers.get("X-Tenant-ID")
             if header_tenant and header_tenant != user_tenant:
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
@@ -55,23 +63,10 @@ def _get_request_tenant(req: Request) -> str:
             return user_tenant
         return "default"
 
-    # 3. Authenticated sensor identity on request state
-    auth_sensor = getattr(req.state, "sensor", None)
-    if isinstance(auth_sensor, dict) and auth_sensor.get("tenant_id"):
-        return auth_sensor["tenant_id"]
-
-    # 4. Fallback in test/dev environment if explicitly testing
-    if os.getenv("TESTING", "").lower() == "true":
-        return req.headers.get("X-Tenant-ID", "default")
-
-    # Unauthenticated caller attempting to supply arbitrary tenant
-    header_tenant = req.headers.get("X-Tenant-ID")
-    if header_tenant:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Authentication required to access organization resources."
-        )
-    return "default"
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Authentication required to access organization resources."
+    )
 
 
 # --- Organisation Management Endpoints ---
@@ -91,9 +86,9 @@ async def register_organisation(body: OrganisationCreateReq):
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to create organisation")
 
 
-@router.get("/organisations", response_model=List[OrganisationItem], dependencies=[Depends(require_permission(Capabilities.VIEW_SYSTEM_METRICS))])
+@router.get("/organisations", response_model=List[OrganisationItem], dependencies=[Depends(require_permission(Capabilities.MANAGE_ORGANIZATIONS))])
 async def list_organisations():
-    """Lists all customer organisations (Multi-tenant Admin)."""
+    """Lists all customer organisations (Administrator only)."""
     try:
         orgs = await central_management_service.list_organisations()
         return [OrganisationItem(**o) for o in orgs]
@@ -102,9 +97,9 @@ async def list_organisations():
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to list organisations")
 
 
-@router.get("/organisations/{tenant_id}", response_model=OrganisationItem)
+@router.get("/organisations/{tenant_id}", response_model=OrganisationItem, dependencies=[Depends(require_permission(Capabilities.VIEW_SYSTEM_METRICS))])
 async def get_organisation(tenant_id: str, req: Request):
-    """Enforces tenant isolation: users can only access their own organisation."""
+    """Enforces authentication and strict tenant isolation."""
     user_tenant = _get_request_tenant(req)
     role = get_request_role(req)
     if role != Role.ADMIN and user_tenant != tenant_id:
@@ -117,30 +112,21 @@ async def get_organisation(tenant_id: str, req: Request):
 
 
 # --- Software Sensor Management Endpoints ---
-@router.post("/sensors/register", response_model=SensorRegistrationResponse)
+@router.post("/sensors/register", response_model=SensorRegistrationResponse, dependencies=[Depends(require_permission(Capabilities.MANAGE_SENSORS))])
 async def register_software_sensor(body: SensorRegistrationReq, req: Request):
     """
     Capabilities 2 & 3: Sensor Registration & Authentication.
-    Registers a software daemon (Suricata, Zeek, or NetrIQ Collector) running on a VM or container.
-    Requires Role.ADMIN, MANAGE_ORGANIZATIONS capability, or authenticated member of the specified tenant.
+    Requires MANAGE_SENSORS capability and strict tenant match for non-administrators.
     """
-    auth_user = getattr(req.state, "user", None)
+    auth_user = getattr(req.state, "user", {}) or {}
     role = get_request_role(req)
-    is_testing = os.getenv("TESTING", "").lower() == "true"
-
-    if not is_testing:
-        if not auth_user:
+    if role != Role.ADMIN:
+        user_tenant = auth_user.get("tenant_id")
+        if user_tenant and user_tenant != body.tenant_id:
             raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Authentication required to register software sensors."
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Cannot register software sensor for a foreign organisation."
             )
-        if role != Role.ADMIN:
-            user_tenant = auth_user.get("tenant_id")
-            if user_tenant and user_tenant != body.tenant_id:
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail="Cannot register software sensor for a foreign organisation."
-                )
 
     try:
         resp = await central_management_service.register_software_sensor(body)
@@ -148,6 +134,46 @@ async def register_software_sensor(body: SensorRegistrationReq, req: Request):
     except Exception as e:
         logger.error(f"Failed to register software sensor: {e}", exc_info=True)
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to register software sensor")
+
+
+@router.post("/sensors/{sensor_id}/heartbeat", dependencies=[Depends(require_permission(Capabilities.MANAGE_SENSORS))])
+async def admin_record_sensor_heartbeat(sensor_id: str, body: SensorHeartbeatReq, req: Request):
+    """
+    Privileged administrative/analyst heartbeat update with tenant verification and fail-closed audit logging.
+    """
+    if body.sensor_id != sensor_id:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Path sensor_id does not match body sensor_id.")
+
+    auth_user = getattr(req.state, "user", {}) or {}
+    role = get_request_role(req)
+    if role == Role.SENSOR:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Use /api/v1/sensors/heartbeat for sensor telemetry.")
+
+    caller_tenant = _get_request_tenant(req)
+    sensors = await sensors_repo.list(filter_query={"sensor_id": sensor_id}, limit=1)
+    if not sensors:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Sensor '{sensor_id}' not found.")
+    sensor_tenant = sensors[0].get("tenant_id", "default")
+    if role != Role.ADMIN and sensor_tenant != caller_tenant:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cross-tenant sensor heartbeat prohibited.")
+
+    try:
+        await management_monitor.enforce_mutation_audit(
+            action="ADMIN_SENSOR_HEARTBEAT_OVERRIDE",
+            actor=auth_user,
+            resource_type="sensor",
+            resource_id=sensor_id,
+            details={"sensor_id": sensor_id, "uptime_seconds": body.uptime_seconds},
+            tenant_id=sensor_tenant,
+        )
+        return await central_management_service.record_sensor_heartbeat(body)
+    except (FailClosedAuditError, ManagementSecurityError) as sec_err:
+        raise HTTPException(status_code=sec_err.status_code, detail=str(sec_err))
+    except ValueError as val_err:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(val_err))
+    except Exception as e:
+        logger.error(f"Failed administrative heartbeat for {sensor_id}: {e}", exc_info=True)
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to record sensor heartbeat")
 
 
 @router.post("/sensors/heartbeat")
@@ -214,23 +240,23 @@ async def get_sensor_rules(
 ):
     """
     Capability 5: Detection Rule Distribution.
-    Software sensor pulls active Suricata and NetrIQ ruleset manifests for its tenant organisation.
-    Authenticates either via X-Sensor-Key or an authenticated user session.
+    Requires either matching X-Sensor-Key OR authenticated session with VIEW_DETECTION_RULES.
     """
     tenant_id = None
     if x_sensor_key:
         auth_sensor = await central_management_service.authenticate_sensor(sensor_id, x_sensor_key)
-        if not auth_sensor:
+        if not auth_sensor or auth_sensor.get("sensor_id") != sensor_id:
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid sensor API key")
         tenant_id = auth_sensor.get("tenant_id")
     else:
-        role = get_request_role(req)
-        auth_user = getattr(req.state, "user", None)
-        if not auth_user and os.getenv("TESTING", "").lower() != "true":
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Authentication required to retrieve rule manifest."
-            )
+        auth_user = require_permission(Capabilities.VIEW_DETECTION_RULES)(req)
+        if get_request_role(req) == Role.SENSOR:
+            auth_sensor_id = auth_user.get("sensor_id") or auth_user.get("sub")
+            if auth_sensor_id != sensor_id:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Sensors may only fetch rules for their own sensor_id."
+                )
         tenant_id = _get_request_tenant(req)
 
     try:
@@ -281,10 +307,16 @@ async def get_fleet_version_matrix(req: Request):
 
 
 # --- ARC Autonomous Containment & Recovery API ---
-from pydantic import BaseModel
-import hashlib
+
+
+class SensorRecoveryRequestCreate(BaseModel):
+    reason: str = ""
+    validation_notes: str = ""
+    reset_trust_score: float = 1.0
+
 
 class SensorRecoveryApiReq(BaseModel):
+    recovery_request_id: Optional[str] = None
     new_api_key: Optional[str] = None
     new_api_key_hash: Optional[str] = None
     requester_id: Optional[str] = None
@@ -292,17 +324,54 @@ class SensorRecoveryApiReq(BaseModel):
     reset_trust_score: float = 1.0
 
 
+@router.post("/sensors/{sensor_id}/recovery-requests", response_model=Dict[str, Any], dependencies=[Depends(require_permission(Capabilities.TRIGGER_QUARANTINE))])
+async def create_sensor_recovery_request(sensor_id: str, body: SensorRecoveryRequestCreate, req: Request):
+    """
+    Step 1 of Two-Person Recovery Rule:
+    Authenticated operator creates a durable recovery approval request bound to their identity.
+    """
+    auth_user = getattr(req.state, "user", {}) or {}
+    requester_id = auth_user.get("sub") or auth_user.get("email")
+    if not requester_id:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication required.")
+
+    tenant_id = _get_request_tenant(req)
+    request_id = uuid.uuid4().hex
+    setting_key = f"arc_recovery_req:{tenant_id}:{request_id}"
+    req_record = {
+        "request_id": request_id,
+        "sensor_id": sensor_id,
+        "tenant_id": tenant_id,
+        "requester_id": requester_id,
+        "reason": body.reason,
+        "validation_notes": body.validation_notes,
+        "reset_trust_score": body.reset_trust_score,
+        "status": "pending",
+        "created_at": time.time(),
+    }
+    await settings_repo.create(
+        {
+            "id": setting_key,
+            "key": setting_key,
+            "value": req_record,
+            "updated_at": time.time(),
+        }
+    )
+    return {
+        "success": True,
+        "recovery_request_id": request_id,
+        "sensor_id": sensor_id,
+        "tenant_id": tenant_id,
+        "requester_id": requester_id,
+        "status": "pending",
+    }
+
+
 @router.post("/sensors/{sensor_id}/recover", response_model=Dict[str, Any], dependencies=[Depends(require_permission(Capabilities.MANAGE_ORGANIZATIONS))])
 async def recover_sensor_endpoint(sensor_id: str, body: SensorRecoveryApiReq, req: Request):
     """
-    ARC Sensor Recovery API Endpoint.
-    Restores an autonomously quarantined/revoked sensor.
-    Enforces:
-    - Caller must be an authenticated administrator (Role.ADMIN).
-    - Approver identity bound directly to authenticated request token (cannot be spoofed).
-    - Two-man rule: Requester and approver must be distinct identities.
-    - Mandatory API key rotation.
-    - Fail-closed audit logging.
+    Step 2 of Two-Person Recovery Rule:
+    Requires a pre-existing durable recovery request created by a DIFFERENT authenticated requester.
     """
     auth_user = getattr(req.state, "user", {}) or {}
     role = get_request_role(req)
@@ -319,14 +388,41 @@ async def recover_sensor_endpoint(sensor_id: str, body: SensorRecoveryApiReq, re
             detail="Authentication required for sensor recovery."
         )
 
-    # Two-Man Rule enforcement: requester cannot approve their own sensor recovery
-    if body.requester_id and body.requester_id == approver_id:
+    tenant_id = _get_request_tenant(req)
+
+    # Reject omitted recovery_request_id or unverified inline requester_id spoofing
+    if not body.recovery_request_id:
+        if body.requester_id and body.requester_id == approver_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Two-man rule violation: Requester cannot approve their own sensor recovery."
+            )
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Two-man rule requires an existing durable recovery_request_id from /recovery-requests."
+        )
+
+    setting_key = f"arc_recovery_req:{tenant_id}:{body.recovery_request_id}"
+    found = await settings_repo.list({"key": setting_key}, limit=1)
+    if not found:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Recovery request '{body.recovery_request_id}' not found for tenant '{tenant_id}'."
+        )
+
+    req_doc = found[0]
+    req_data = dict(req_doc.get("value") if isinstance(req_doc.get("value"), dict) else req_doc)
+    if req_data.get("sensor_id") != sensor_id or req_data.get("tenant_id") != tenant_id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Recovery request does not match target sensor/tenant.")
+    if req_data.get("status") != "pending":
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"Recovery request already '{req_data.get('status')}'.")
+
+    persisted_requester = req_data.get("requester_id")
+    if not persisted_requester or persisted_requester == approver_id:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Two-man rule violation: Requester cannot approve their own sensor recovery."
         )
-
-    tenant_id = _get_request_tenant(req)
 
     # Derive new_api_key_hash if raw key was supplied
     new_hash = body.new_api_key_hash
@@ -341,16 +437,26 @@ async def recover_sensor_endpoint(sensor_id: str, body: SensorRecoveryApiReq, re
         sensor_id=sensor_id,
         tenant_id=tenant_id,
         approver_id=approver_id,
-        requester_id=body.requester_id,
+        requester_id=persisted_requester,
         new_api_key_hash=new_hash,
-        validation_notes=body.validation_notes,
+        validation_notes=body.validation_notes or req_data.get("validation_notes", ""),
         reset_trust_score=body.reset_trust_score,
     )
 
     try:
         result = await response_controller.authorize_sensor_recovery(recovery_req, require_key_rotation=True)
+        req_data["status"] = "approved"
+        req_data["approver_id"] = approver_id
+        req_data["approved_at"] = time.time()
+        await settings_repo.update(
+            str(req_doc.get("id") or setting_key),
+            {"value": req_data, "updated_at": time.time()},
+        )
         return {
             "success": result.success,
+            "recovery_request_id": body.recovery_request_id,
+            "requester_id": persisted_requester,
+            "approver_id": approver_id,
             "sensor_id": result.sensor_id,
             "tenant_id": result.tenant_id,
             "message": result.message,

@@ -873,11 +873,19 @@ async def test_scenario_7_complete_incident_lifecycle(mock_db, isolated_ledger, 
             assert resp_self.status_code == 403
             assert "two-man rule violation" in resp_self.json()["detail"].lower()
 
-            # Attempt 2: Valid Dual-Approval (requester = admin-uid-1, approver = admin-uid-2)
+            # Attempt 2: Valid two-step Dual-Approval (admin-uid-1 submits durable request -> admin-uid-2 approves)
+            req_resp = await ac.post(
+                f"/api/v1/management/sensors/{sensor_id}/recovery-requests",
+                json={"reason": "Authorized incident resolution after sensor re-imaging"},
+                headers={"Authorization": f"Bearer {admin_1_token}"},
+            )
+            assert req_resp.status_code == 200
+            recovery_req_id = req_resp.json()["recovery_request_id"]
+
             resp_valid = await ac.post(
                 f"/api/v1/management/sensors/{sensor_id}/recover",
                 json={
-                    "requester_id": "admin-uid-1",
+                    "recovery_request_id": recovery_req_id,
                     "new_api_key_hash": new_key_hash,
                     "validation_notes": "Authorized incident resolution after sensor re-imaging",
                 },

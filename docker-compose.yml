@@ -7,12 +7,12 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-netriq}
-      POSTGRES_USER: ${POSTGRES_USER:-netriq_app}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change_this_postgres_password}
+      POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER must be configured}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be configured}
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-netriq_app} -d ${POSTGRES_DB:-netriq}"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:?POSTGRES_USER required} -d ${POSTGRES_DB:-netriq}"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -26,8 +26,8 @@ services:
     # Isolated inside netriq-network (no public host port exposure)
     environment:
       CLICKHOUSE_DB: ${CLICKHOUSE_DATABASE:-netriq_analytics}
-      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-netriq_analytics}
-      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-change_this_clickhouse_password}
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:?CLICKHOUSE_USER must be configured}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:?CLICKHOUSE_PASSWORD must be configured}
       CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
     volumes:
       - clickhouse_data:/var/lib/clickhouse
@@ -46,8 +46,8 @@ services:
     command: server /data --console-address ":9001"
     # Isolated inside netriq-network (no public host port exposure)
     environment:
-      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-netriq_minio_admin}
-      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-change_this_minio_root_password}
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?MINIO_ROOT_USER must be configured}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?MINIO_ROOT_PASSWORD must be configured}
     volumes:
       - minio_data:/data
     networks:
@@ -57,12 +57,12 @@ services:
     image: redis:7.4-alpine
     container_name: netriq-redis
     restart: unless-stopped
-    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASSWORD:-change_this_redis_password}"]
+    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASSWORD:?REDIS_PASSWORD must be configured}"]
     # Isolated inside netriq-network (no public host port exposure)
     volumes:
       - redis_data:/data
     healthcheck:
-      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD:-change_this_redis_password}", "ping"]
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD:?REDIS_PASSWORD required}", "ping"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -84,23 +84,25 @@ services:
       - CLICKHOUSE_ENABLED=${CLICKHOUSE_ENABLED:-true}
       - CLICKHOUSE_HOST=${CLICKHOUSE_HOST:-clickhouse}
       - CLICKHOUSE_PORT=${CLICKHOUSE_PORT:-8123}
-      - CLICKHOUSE_USER=${CLICKHOUSE_USER:-netriq_analytics}
-      - CLICKHOUSE_PASSWORD=${CLICKHOUSE_PASSWORD:-change_this_clickhouse_password}
+      - CLICKHOUSE_USER=${CLICKHOUSE_USER:?CLICKHOUSE_USER must be configured}
+      - CLICKHOUSE_PASSWORD=${CLICKHOUSE_PASSWORD:?CLICKHOUSE_PASSWORD must be configured}
       - CLICKHOUSE_DATABASE=${CLICKHOUSE_DATABASE:-netriq_analytics}
       - MINIO_ENABLED=${MINIO_ENABLED:-true}
       - MINIO_ENDPOINT=${MINIO_ENDPOINT:-http://minio:9000}
-      - MINIO_ACCESS_KEY=${MINIO_ACCESS_KEY:-netriq_minio_admin}
-      - MINIO_SECRET_KEY=${MINIO_SECRET_KEY:-change_this_minio_root_password}
+      - MINIO_ACCESS_KEY=${MINIO_ACCESS_KEY:?MINIO_ACCESS_KEY must be configured}
+      - MINIO_SECRET_KEY=${MINIO_SECRET_KEY:?MINIO_SECRET_KEY must be configured}
       - MINIO_BUCKET=${MINIO_BUCKET:-netriq-evidence}
       - REDIS_ENABLED=${REDIS_ENABLED:-true}
-      - REDIS_URL=${REDIS_URL:-redis://:${REDIS_PASSWORD:-change_this_redis_password}@redis:6379/0}
+      - REDIS_URL=${REDIS_URL:-redis://:${REDIS_PASSWORD:?REDIS_PASSWORD required}@redis:6379/0}
       - JWT_SECRET_KEY=${JWT_SECRET_KEY:?JWT_SECRET_KEY must be provided via environment or .env}
       - JWT_ALGORITHM=${JWT_ALGORITHM:-HS256}
       - JWT_ACCESS_EXPIRY_MINUTES=${JWT_ACCESS_EXPIRY_MINUTES:-1440}
       - JWT_REFRESH_EXPIRY_DAYS=${JWT_REFRESH_EXPIRY_DAYS:-7}
+      - NETRIQ_SETUP_TOKEN=${NETRIQ_SETUP_TOKEN:?NETRIQ_SETUP_TOKEN must be provided for initial setup}
       - NETRIQ_AUDIT_SIGNING_KEY=${NETRIQ_AUDIT_SIGNING_KEY:?NETRIQ_AUDIT_SIGNING_KEY must be provided}
       - NETRIQ_PIPELINE_MASTER_SECRET=${NETRIQ_PIPELINE_MASTER_SECRET:?NETRIQ_PIPELINE_MASTER_SECRET must be provided}
-      - ENVIRONMENT=${ENVIRONMENT:-production}
+      - NETRIQ_PIPELINE_STRICT_INTEGRITY=${NETRIQ_PIPELINE_STRICT_INTEGRITY:-true}
+      - TRUSTED_PROXY_IPS=${TRUSTED_PROXY_IPS:-127.0.0.1,::1,172.16.0.0/12,10.0.0.0/8}
       - FIREWALL_ADAPTER_TYPE=${FIREWALL_ADAPTER_TYPE:?FIREWALL_ADAPTER_TYPE must be configured (e.g. generic_rest for production)}
       - FIREWALL_API_URL=${FIREWALL_API_URL:?FIREWALL_API_URL must be configured}
       - FIREWALL_API_KEY=${FIREWALL_API_KEY:?FIREWALL_API_KEY must be provided}
@@ -109,10 +111,14 @@ services:
       - QUARANTINE_API_KEY=${QUARANTINE_API_KEY:?QUARANTINE_API_KEY must be provided}
       - ARC_OUTBOX_WORKER_ENABLED=${ARC_OUTBOX_WORKER_ENABLED:-false}
       - ARC_OUTBOX_EXTERNAL_WORKER=${ARC_OUTBOX_EXTERNAL_WORKER:-true}
+      - ARC_WATCHDOG_ENABLED=${ARC_WATCHDOG_ENABLED:-false}
+      - ARC_WATCHDOG_EXTERNAL=${ARC_WATCHDOG_EXTERNAL:-true}
       - RATE_LIMIT_DEFAULT=${RATE_LIMIT_DEFAULT:-120}
       - ANOMALY_DETECTOR_ENABLED=${ANOMALY_DETECTOR_ENABLED:-True}
       - ZERO_DAY_WEIGHT=${ZERO_DAY_WEIGHT:-0.8}
       - HIGH_ANOMALY_THRESHOLD=${HIGH_ANOMALY_THRESHOLD:-70.0}
+    volumes:
+      - netriq_security_storage:/app/storage
     depends_on:
       clickhouse:
         condition: service_healthy
@@ -143,10 +149,31 @@ services:
       - NETRIQ_AUDIT_SIGNING_KEY=${NETRIQ_AUDIT_SIGNING_KEY:?NETRIQ_AUDIT_SIGNING_KEY must be provided}
       - NETRIQ_PIPELINE_MASTER_SECRET=${NETRIQ_PIPELINE_MASTER_SECRET:?NETRIQ_PIPELINE_MASTER_SECRET must be provided}
       - REDIS_ENABLED=${REDIS_ENABLED:-true}
-      - REDIS_URL=${REDIS_URL:-redis://:${REDIS_PASSWORD:-change_this_redis_password}@redis:6379/0}
+      - REDIS_URL=${REDIS_URL:-redis://:${REDIS_PASSWORD:?REDIS_PASSWORD required}@redis:6379/0}
+    volumes:
+      - netriq_security_storage:/app/storage
     depends_on:
       redis:
         condition: service_healthy
+    networks:
+      - netriq-network
+
+  watchdog:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    container_name: netriq-watchdog
+    restart: unless-stopped
+    command: ["python", "-m", "backend.self_defense.watchdog"]
+    environment:
+      - ENVIRONMENT=${ENVIRONMENT:-production}
+      - DATABASE_URL=${DATABASE_URL:?DATABASE_URL (Neon or Postgres) must be configured}
+      - DATABASE_DIRECT_URL=${DATABASE_DIRECT_URL:-}
+      - NETRIQ_AUDIT_SIGNING_KEY=${NETRIQ_AUDIT_SIGNING_KEY:?NETRIQ_AUDIT_SIGNING_KEY must be provided}
+      - NETRIQ_PIPELINE_MASTER_SECRET=${NETRIQ_PIPELINE_MASTER_SECRET:?NETRIQ_PIPELINE_MASTER_SECRET must be provided}
+      - NETRIQ_WATCHDOG_INTERVAL_SECONDS=${NETRIQ_WATCHDOG_INTERVAL_SECONDS:-30.0}
+    volumes:
+      - netriq_security_storage:/app/storage
     networks:
       - netriq-network
 
@@ -160,7 +187,7 @@ services:
       - "80:80"
       - "443:443"
     volumes:
-      - ./docker/ssl:/etc/nginx/ssl:ro
+      - ${TLS_SSL_DIR:?TLS_SSL_DIR must point to externally provisioned TLS certificate directory}:/etc/nginx/ssl:ro
     depends_on:
       - backend
     networks:
@@ -175,3 +202,4 @@ volumes:
   clickhouse_data:
   minio_data:
   redis_data:
+  netriq_security_storage:

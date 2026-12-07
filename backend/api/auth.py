@@ -1,11 +1,17 @@
+import asyncio
+import hashlib
+import os
+import secrets
+import time
 from typing import Optional
 from pydantic import BaseModel
-from fastapi import APIRouter, Depends, HTTPException, status, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, status, Request
 from fastapi.responses import JSONResponse
 from backend.schemas.auth import LoginRequest, RefreshRequest, RegisterRequest, TokenResponse
 from backend.schemas.response import MessageResponse
 from backend.auth.auth_service import AuthService
-from backend.database.collections import users_repo
+from backend.config.security import is_production_env
+from backend.database.collections import settings_repo, users_repo
 from backend.auth.roles import Capabilities, Role
 from backend.auth.permissions import require_permission
 from backend.auth.exceptions import (
@@ -27,47 +33,119 @@ logger = get_logger(__name__)
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 auth_service = AuthService()
+_SETUP_LOCK = asyncio.Lock()
+
 
 class InitialSetupRequest(BaseModel):
     email: str
     password: str
     username: Optional[str] = None
+    tenant_id: Optional[str] = None
+    setup_token: Optional[str] = None
+
 
 @router.post("/setup")
-async def initial_setup(request: InitialSetupRequest):
+async def initial_setup(
+    request: InitialSetupRequest,
+    x_setup_token: Optional[str] = Header(None, alias="X-Setup-Token"),
+):
     """
     First-time administrator setup endpoint.
-    Only accessible if no administrator account exists in the database.
-    Once initialized, this endpoint is permanently locked (HTTP 403 Forbidden).
+    Requires a pre-provisioned high-entropy NETRIQ_SETUP_TOKEN (via X-Setup-Token header
+    or body.setup_token), executes atomically, and locks permanently after completion.
     """
-    admins = await users_repo.list({"role": Role.ADMIN.value}, limit=1)
-    if admins:
+    expected_token = (os.getenv("NETRIQ_SETUP_TOKEN") or "").strip()
+    supplied_token = (x_setup_token or request.setup_token or "").strip()
+    if not expected_token or (is_production_env() and len(expected_token) < 16):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="System setup has already been completed. Setup mode is permanently disabled."
+            detail="System setup mode is disabled (NETRIQ_SETUP_TOKEN not provisioned).",
+        )
+    if not supplied_token or not secrets.compare_digest(supplied_token, expected_token):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid or missing system setup provisioning token.",
         )
 
-    try:
-        user_id = await auth_service.register_user(
-            admin_user_id="initial_setup",
-            email=request.email,
-            raw_password=request.password,
-            role=Role.ADMIN,
-            username=request.username
-        )
-        logger.info(f"[AuthService] Initial administrator account '{request.email}' created successfully.")
-        return {
-            "success": True,
-            "message": "Initial administrator account created successfully. System setup completed.",
-            "user_id": user_id,
-            "email": request.email,
-            "role": "admin"
-        }
-    except (InvalidCredentialsError, WeakPasswordError) as e:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
-    except Exception as e:
-        logger.error(f"[AuthService] Initial setup failed: {e}")
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to initialize administrator.")
+    async with _SETUP_LOCK:
+        existing_flag = await settings_repo.list({"key": "system_setup"}, limit=1)
+        if existing_flag:
+            val_obj = existing_flag[0].get("value") if isinstance(existing_flag[0].get("value"), dict) else existing_flag[0]
+            if val_obj.get("setup_completed"):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="System setup has already been completed. Setup mode is permanently disabled.",
+                )
+
+        admins = await users_repo.list({"role": Role.ADMIN.value}, limit=1)
+        if admins:
+            try:
+                await settings_repo.create(
+                    {
+                        "id": "system_setup",
+                        "key": "system_setup",
+                        "value": {"setup_completed": True, "completed_at": time.time()},
+                        "updated_at": time.time(),
+                    }
+                )
+            except Exception:
+                pass
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="System setup has already been completed. Setup mode is permanently disabled.",
+            )
+
+        tenant_id = (request.tenant_id or "").strip() or "default"
+        try:
+            # Atomic setup sentinel reservation via unique settings key in PG before user insert
+            try:
+                await settings_repo.create(
+                    {
+                        "id": "system_setup",
+                        "key": "system_setup",
+                        "value": {
+                            "setup_completed": True,
+                            "completed_at": time.time(),
+                            "admin_email": request.email,
+                        },
+                        "updated_at": time.time(),
+                    }
+                )
+            except Exception as sentinel_err:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="System setup has already been completed. Setup mode is permanently disabled.",
+                ) from sentinel_err
+
+            user_id = await auth_service.register_user(
+                admin_user_id="initial_setup",
+                email=request.email,
+                raw_password=request.password,
+                role=Role.ADMIN,
+                username=request.username,
+                tenant_id=tenant_id,
+            )
+            logger.info(f"[AuthService] Initial administrator account '{request.email}' created successfully.")
+            return {
+                "success": True,
+                "message": "Initial administrator account created successfully. System setup completed.",
+                "user_id": user_id,
+                "email": request.email,
+                "role": "admin",
+                "tenant_id": tenant_id,
+            }
+        except HTTPException:
+            raise
+        except (InvalidCredentialsError, WeakPasswordError) as e:
+            # Release sentinel ONLY if validation failed before creating admin
+            try:
+                await settings_repo.delete("system_setup")
+            except Exception:
+                pass
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+        except Exception as e:
+            logger.error(f"[AuthService] Initial setup failed: {e}")
+            raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to initialize administrator.")
 
 @router.post("/login", response_model=TokenResponse)
 async def login(request: LoginRequest, req: Request):
@@ -111,14 +189,16 @@ async def logout(request: Request, refresh_req: RefreshRequest):
     if not user_id:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Not authenticated.")
     
-    success = await auth_service.logout(user_id)
+    success = await auth_service.logout(user_id, access_jti=user.get("jti"))
     return MessageResponse(message="Logged out successfully.", success=success)
 
 @router.post("/register", response_model=MessageResponse, dependencies=[Depends(require_permission(Capabilities.MANAGE_USERS))])
 async def register(request: RegisterRequest, req: Request):
     admin_user = getattr(req.state, "user", {}) or {}
     admin_id = admin_user.get("sub") or admin_user.get("email") or "admin"
-    tenant_id = admin_user.get("tenant_id", "default")
+    tenant_id = admin_user.get("tenant_id") or (None if is_production_env() else "default")
+    if not tenant_id:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Administrator missing tenant_id claim.")
 
     # Management Security Monitor Rate Limit & Anomaly Check
     try:
@@ -144,7 +224,8 @@ async def register(request: RegisterRequest, req: Request):
             admin_user_id=admin_id,
             email=request.email,
             raw_password=request.password,
-            role=request.role
+            role=request.role,
+            tenant_id=tenant_id,
         )
         return MessageResponse(message=f"User {request.email} registered successfully.", success=True)
     except (InvalidCredentialsError, WeakPasswordError) as e:
@@ -177,6 +258,7 @@ async def get_me(request: Request):
             "email": user_doc.get("email"),
             "username": user_doc.get("email", "").split("@")[0],
             "role": role_str,
+            "tenant_id": user_doc.get("tenant_id", "default"),
             "capabilities": capabilities,
             "is_active": user_doc.get("is_active", True)
         }

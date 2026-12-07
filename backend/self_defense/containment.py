@@ -187,18 +187,32 @@ class SensorContainmentManager:
             return False, f"rollback_exception:{err}"
 
     def _write_compensation_fallback(self, entry: Dict[str, Any]) -> bool:
-        """Writes an emergency durable NDJSON fallback record when the sealed audit ledger is unreachable."""
+        """
+        Writes a cryptographically signed, fsync-durable NDJSON emergency fallback record
+        when the primary sealed audit ledger cannot be appended.
+        """
         try:
+            import hashlib as _hashlib
             import json
             from pathlib import Path
+
+            signed_entry = dict(entry)
+            canonical = json.dumps(signed_entry, sort_keys=True, separators=(",", ":"), default=str)
+            entry_digest = _hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+            signed_entry["hmac_signature"] = self._audit.compute_signature(entry_digest)
 
             fallback_path = Path(
                 os.getenv("ARC_COMPENSATION_FALLBACK_LOG", "storage/arc_compensation_fallback.jsonl")
             )
             fallback_path.parent.mkdir(parents=True, exist_ok=True)
             with open(fallback_path, "a", encoding="utf-8") as fh:
-                fh.write(json.dumps(entry, default=str) + "\n")
+                fh.write(json.dumps(signed_entry, default=str) + "\n")
                 fh.flush()
+                os.fsync(fh.fileno())
+            try:
+                os.chmod(fallback_path, 0o600)
+            except OSError:
+                pass
             return True
         except Exception as fb_err:
             logger.critical(f"[SensorContainment] Emergency compensation fallback log failed: {fb_err}")
@@ -213,7 +227,7 @@ class SensorContainmentManager:
         details: Dict[str, Any],
         status: str = "COMPENSATED",
     ) -> Tuple[bool, Optional[str]]:
-        """Emits a sealed audit entry reporting verified rollback or writes a durable fallback on failure."""
+        """Emits a sealed audit entry reporting verified rollback or writes a durable signed fallback on failure."""
         try:
             await self._audit.append_entry(
                 action=action,
@@ -229,7 +243,7 @@ class SensorContainmentManager:
             logger.critical(
                 f"[SensorContainment] ALERT COMPENSATION_AUDIT_FAILED for {sensor_id} ({stage}): {err}"
             )
-            self._write_compensation_fallback(
+            fallback_ok = self._write_compensation_fallback(
                 {
                     "condition": "COMPENSATION_AUDIT_FAILED",
                     "action": action,
@@ -242,6 +256,13 @@ class SensorContainmentManager:
                     "timestamp": get_utc_now_timestamp(),
                 }
             )
+            if not fallback_ok:
+                import sys
+                sys.stderr.write(
+                    f"FATAL COMPENSATION_AUDIT_FAILED (fallback_write_failed): sensor={sensor_id} tenant={tenant_id} err={err}\n"
+                )
+                sys.stderr.flush()
+                return False, f"{err}; emergency_fallback_write_failed"
             return False, str(err)
 
     async def _abort_with_compensated_rollback(

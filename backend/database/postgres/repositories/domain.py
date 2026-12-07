@@ -635,6 +635,23 @@ class PostgresOutboxRepository(PostgresBaseRepository):
                 return 0.0
             return max(0.0, time.time() - float(oldest))
 
+    async def get_oldest_stale_processing_age_seconds(self) -> float:
+        """Returns age in seconds since claimed_at of the oldest in-flight 'processing' outbox row."""
+        async with PostgresManager.session() as sess:
+            res = await sess.execute(
+                select(OutboxEventModel.claimed_at)
+                .where(
+                    OutboxEventModel.status == "processing",
+                    OutboxEventModel.claimed_at.is_not(None),
+                )
+                .order_by(OutboxEventModel.claimed_at.asc())
+                .limit(1)
+            )
+            oldest = res.scalar_one_or_none()
+            if oldest is None:
+                return 0.0
+            return max(0.0, time.time() - float(oldest))
+
 
 class PostgresRateLimitRepository(PostgresBaseRepository):
     """Atomic shared fixed-window rate-limit counter store across backend instances."""

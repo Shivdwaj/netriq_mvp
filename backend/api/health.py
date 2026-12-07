@@ -83,16 +83,21 @@ async def health_check():
 
     from backend.services.neon_service import neon_service
     from backend.self_defense.outbox_worker import arc_outbox_worker
-    from backend.database.collections import outbox_repo
+    from backend.self_defense.pipeline_guard import pipeline_guard
+    from backend.self_defense.watchdog import security_watchdog
+    from backend.database.collections import outbox_repo, settings_repo
 
     neon_cfg = neon_service.get_public_config()
     spool_status = ClickHouseManager.get_spool_status()
     outbox_status = arc_outbox_worker.get_status()
+    watchdog_status = security_watchdog.get_status()
     enforcement_cfg = outbox_status.get("enforcement") or {}
     enforcement_valid = bool(enforcement_cfg.get("valid", True))
     enforcement_simulated = bool(enforcement_cfg.get("simulated", False))
     enforcement_is_prod = bool(enforcement_cfg.get("is_production", False))
+    pig_strict = pipeline_guard.is_strict_enabled()
     external_worker_mode = os.getenv("ARC_OUTBOX_EXTERNAL_WORKER", "false").strip().lower() in ("true", "1", "yes")
+    external_watchdog_mode = os.getenv("ARC_WATCHDOG_EXTERNAL", "false").strip().lower() in ("true", "1", "yes")
 
     consumer_available = True
     outbox_component = "running" if outbox_status["running"] else ("external" if external_worker_mode else "stopped")
@@ -103,23 +108,58 @@ async def health_check():
             outbox_component = "running"
         elif external_worker_mode:
             external_ok = True
+            stale_lag_sec = float(os.getenv("ARC_OUTBOX_STALE_LAG_SEC", "30.0"))
+            hb_ttl_sec = float(os.getenv("ARC_OUTBOX_HEARTBEAT_TTL_SEC", "30.0"))
+            now_ts = time.time()
+
             try:
-                stale_lag_sec = float(os.getenv("ARC_OUTBOX_STALE_LAG_SEC", "30.0"))
-                if await outbox_repo._active_pg_delegate().get_oldest_pending_age_seconds() > stale_lag_sec:
+                pg_outbox = outbox_repo._active_pg_delegate()
+                if await pg_outbox.get_oldest_pending_age_seconds() > stale_lag_sec:
+                    external_ok = False
+                if await pg_outbox.get_oldest_stale_processing_age_seconds() > stale_lag_sec:
                     external_ok = False
             except Exception:
-                pass
-            if external_ok and redis_ok and RedisManager.client is not None:
+                external_ok = False
+
+            if external_ok:
+                hb_alive = False
                 try:
-                    if not await RedisManager.client.get("arc:outbox_worker:heartbeat"):
-                        external_ok = False
+                    hb_rows = await settings_repo.list({"key": "arc_outbox_worker_heartbeat"}, limit=1)
+                    if hb_rows:
+                        val = hb_rows[0].get("value") if isinstance(hb_rows[0].get("value"), dict) else hb_rows[0]
+                        if (now_ts - float(val.get("last_seen", 0.0))) <= hb_ttl_sec:
+                            hb_alive = True
                 except Exception:
+                    hb_alive = False
+                if not hb_alive and redis_ok and RedisManager.client is not None:
+                    try:
+                        if await RedisManager.client.get("arc:outbox_worker:heartbeat"):
+                            hb_alive = True
+                    except Exception:
+                        hb_alive = False
+                if not hb_alive:
                     external_ok = False
+
             consumer_available = external_ok
             outbox_component = "external (active)" if external_ok else "degraded (external_worker_unavailable)"
         else:
             consumer_available = False
             outbox_component = "stopped (consumer_unavailable)"
+
+    watchdog_component = "running" if watchdog_status["running"] else ("external" if external_watchdog_mode else "stopped")
+    if pg_ok and external_watchdog_mode and not watchdog_status["running"]:
+        try:
+            wd_rows = await settings_repo.list({"key": "arc_watchdog_heartbeat"}, limit=1)
+            if wd_rows:
+                wd_val = wd_rows[0].get("value") if isinstance(wd_rows[0].get("value"), dict) else wd_rows[0]
+                if (time.time() - float(wd_val.get("last_seen", 0.0))) <= float(os.getenv("NETRIQ_WATCHDOG_HEARTBEAT_TTL_SEC", "120.0")):
+                    watchdog_component = "external (active)"
+                else:
+                    watchdog_component = "degraded (external_watchdog_stale)"
+            else:
+                watchdog_component = "degraded (external_watchdog_missing)"
+        except Exception:
+            watchdog_component = "degraded (external_watchdog_error)"
 
     if not enforcement_valid:
         overall = "degraded"
@@ -141,6 +181,9 @@ async def health_check():
             overall = "degraded"
         enforcement_suffix = " (simulated)" if enforcement_simulated else ""
 
+    if enforcement_is_prod and not pig_strict:
+        overall = "degraded"
+
     return {
         "status": overall,
         "components": {
@@ -152,6 +195,11 @@ async def health_check():
             "analytics_spool_pending": spool_status["pending_batches"],
             "analytics_spool_saturated": spool_status["saturated"],
             "outbox_worker": outbox_component,
+            "watchdog": watchdog_component,
+            "watchdog_sweeps": watchdog_status["sweep_count"],
+            "watchdog_sensors_scanned": watchdog_status["sensors_scanned"],
+            "audit_verified_records": watchdog_status["verified_records"],
+            "pipeline_integrity": "strict" if pig_strict else "legacy_compatibility",
             "enforcement_mode": (
                 f"{enforcement_cfg.get('firewall_adapter_type', 'unknown')}/"
                 f"{enforcement_cfg.get('quarantine_mode', 'unknown')}"

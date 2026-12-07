@@ -13,12 +13,13 @@ from backend.auth.exceptions import (
 )
 from backend.auth.password import verify_password, hash_password, validate_password_policy
 from backend.auth.jwt_handler import (
-    create_access_token, 
-    create_refresh_token, 
-    verify_token
+    create_access_token,
+    create_refresh_token,
+    verify_token,
 )
 from backend.auth.roles import Role
-from backend.database.collections import users_repo
+from backend.config.security import is_production_env, revoke_jti
+from backend.database.collections import settings_repo, users_repo
 
 logger = get_logger(__name__)
 
@@ -53,13 +54,25 @@ class AuthService:
                 test_pwd = os.getenv("NETRIQ_TEST_ADMIN_PASSWORD", "AdminPassword123!")
                 analyst_pwd = os.getenv("NETRIQ_TEST_ANALYST_PASSWORD", "AnalystPassword123!")
                 logger.info("[AuthService] Seeding test and demo accounts (admin and analyst)...")
-                await self.register_user("system", "admin@netriq.local", test_pwd, Role.ADMIN, username="admin")
+                await self.register_user("system", "admin@netriq.local", test_pwd, Role.ADMIN, username="admin", tenant_id="default")
                 existing_analyst = await users_repo.list({"email": "analyst@netriq.local"}, limit=1)
                 if not existing_analyst:
-                    await self.register_user("system", "analyst@netriq.local", analyst_pwd, Role.ANALYST, username="analyst")
+                    await self.register_user("system", "analyst@netriq.local", analyst_pwd, Role.ANALYST, username="analyst", tenant_id="default")
             elif init_admin_pwd:
+                init_tenant = os.getenv("NETRIQ_INIT_ADMIN_TENANT", "default")
                 logger.info(f"[AuthService] Initializing administrator account '{init_admin_email}' from environment.")
-                await self.register_user("system_init", init_admin_email, init_admin_pwd, Role.ADMIN, username="admin")
+                await self.register_user("system_init", init_admin_email, init_admin_pwd, Role.ADMIN, username="admin", tenant_id=init_tenant)
+                try:
+                    await settings_repo.create(
+                        {
+                            "id": "system_setup",
+                            "key": "system_setup",
+                            "value": {"setup_completed": True, "completed_by": "system_init", "completed_at": time.time()},
+                            "updated_at": time.time(),
+                        }
+                    )
+                except Exception:
+                    pass
             else:
                 logger.info("[AuthService] No administrator exists and NETRIQ_INIT_ADMIN_PASSWORD not set. First-time setup required via POST /api/v1/auth/setup.")
         except Exception as e:
@@ -86,7 +99,12 @@ class AuthService:
             
         user = users[0]
         user_id = user["id"]
-        
+
+        # 1b. Reject disabled/deactivated accounts
+        if user.get("is_active") is False or str(user.get("status", "active")).lower() in ("disabled", "inactive", "suspended", "revoked"):
+            logger.warning(f"Login attempt on disabled account: {email}")
+            raise InvalidCredentialsError("Account is inactive or disabled.")
+
         # 2. Check Lockout Status
         now = time.time()
         locked_until = user.get("locked_until", 0)
@@ -115,9 +133,15 @@ class AuthService:
         if user.get("failed_login_attempts", 0) > 0 or user.get("locked_until", 0) > 0:
             await users_repo.update(user_id, {"failed_login_attempts": 0, "locked_until": 0})
             
-        # 5. Issue Tokens
+        # 5. Issue Tokens (with persisted tenant_id and token_version)
         role = user.get("role", Role.VIEWER.value)
-        access_token = create_access_token(user_id, role)
+        tenant_id = (user.get("tenant_id") or "").strip()
+        if not tenant_id:
+            if is_production_env():
+                raise InvalidCredentialsError("Account missing tenant assignment.")
+            tenant_id = "default"
+        token_version = int(user.get("token_version", 0))
+        access_token = create_access_token(user_id, role, tenant_id=tenant_id, token_version=token_version)
         refresh_token = create_refresh_token(user_id)
         
         # Store hashed refresh token for revocation — never store plaintext
@@ -128,13 +152,28 @@ class AuthService:
             "access_token": access_token,
             "refresh_token": refresh_token,
             "token_type": "bearer",
-            "role": role
+            "role": role,
+            "tenant_id": tenant_id,
         }
 
-    async def register_user(self, admin_user_id: str, email: str, raw_password: str, role: Role, username: Optional[str] = None) -> str:
-        """Admin only endpoint to create users."""
+    async def register_user(
+        self,
+        admin_user_id: str,
+        email: str,
+        raw_password: str,
+        role: Role,
+        username: Optional[str] = None,
+        tenant_id: Optional[str] = None,
+    ) -> str:
+        """Admin only endpoint to create users with persisted tenant_id and active session version."""
         # Policy validation
         validate_password_policy(raw_password)
+
+        resolved_tenant = (tenant_id or "").strip()
+        if not resolved_tenant:
+            if is_production_env():
+                raise InvalidCredentialsError("Cannot register production user without an explicit tenant_id.")
+            resolved_tenant = "default"
         
         # Check if email exists
         existing = await users_repo.list({"email": email}, limit=1)
@@ -148,7 +187,10 @@ class AuthService:
             "username": uname_val,
             "hashed_password": hash_password(raw_password),
             "role": role.value,
+            "tenant_id": resolved_tenant,
+            "status": "active",
             "is_active": True,
+            "token_version": 0,
             "failed_login_attempts": 0,
             "locked_until": 0,
             "created_by": admin_user_id,
@@ -156,7 +198,7 @@ class AuthService:
         }
         
         user_id = await users_repo.create(new_user)
-        logger.info(f"New user registered: {email} with role {role.value} by Admin {admin_user_id}")
+        logger.info(f"New user registered: {email} (tenant={resolved_tenant}) with role {role.value} by Admin {admin_user_id}")
         return user_id
 
     async def refresh_token(self, old_refresh_token: str) -> Dict[str, str]:
@@ -173,24 +215,33 @@ class AuthService:
             raise InvalidTokenError("Refresh token missing subject (user_id).")
             
         # 2. Fetch user and validate token rotation state
-        # In a real app, you might use a dedicated sessions table. Here we use the user doc.
         user = await users_repo.get(user_id)
-        if not user or not user.get("is_active", False):
+        if (
+            not user
+            or user.get("is_active") is False
+            or str(user.get("status", "active")).lower() in ("disabled", "inactive", "suspended", "revoked")
+        ):
             raise InvalidTokenError("User is inactive or deleted.")
             
         stored_hash = user.get("active_refresh_token_hash")
         
         if stored_hash != self._hash_token(old_refresh_token):
-            # Token Rotation Security Alert: 
-            # A validly signed old refresh token was used, meaning it might have been stolen and reused.
-            # We must revoke ALL access by clearing the stored token.
+            # Token Rotation Security Alert:
+            # A validly signed old refresh token was used; revoke all active access tokens as well.
             logger.critical(f"Token rotation anomaly detected for user {user_id}. Revoking sessions.")
-            await users_repo.update(user_id, {"active_refresh_token_hash": None})
+            next_tv = int(user.get("token_version", 0)) + 1
+            await users_repo.update(user_id, {"active_refresh_token_hash": None, "token_version": next_tv})
             raise InvalidTokenError("Compromised refresh token detected. Please login again.")
             
-        # 3. Issue new tokens (Rotation)
+        # 3. Issue new tokens (Rotation) preserving tenant_id and token_version
         role = user.get("role", Role.VIEWER.value)
-        new_access_token = create_access_token(user_id, role)
+        tenant_id = (user.get("tenant_id") or "").strip()
+        if not tenant_id:
+            if is_production_env():
+                raise InvalidTokenError("User account missing tenant assignment.")
+            tenant_id = "default"
+        token_version = int(user.get("token_version", 0))
+        new_access_token = create_access_token(user_id, role, tenant_id=tenant_id, token_version=token_version)
         new_refresh_token = create_refresh_token(user_id)
         
         # Update stored refresh token hash (rotation)
@@ -200,15 +251,39 @@ class AuthService:
         return {
             "access_token": new_access_token,
             "refresh_token": new_refresh_token,
-            "token_type": "bearer"
+            "token_type": "bearer",
+            "tenant_id": tenant_id,
         }
 
-    async def logout(self, user_id: str) -> bool:
-        """Invalidates the active refresh token."""
+    async def logout(self, user_id: str, access_jti: Optional[str] = None) -> bool:
+        """Invalidates both active refresh token and all issued access tokens immediately."""
         try:
-            await users_repo.update(user_id, {"active_refresh_token_hash": None})
+            user = await users_repo.get(user_id)
+            next_tv = (int(user.get("token_version", 0)) + 1) if user else 1
+            await users_repo.update(user_id, {"active_refresh_token_hash": None, "token_version": next_tv})
+            if access_jti:
+                await revoke_jti(access_jti)
             logger.info(f"User logged out successfully: {user_id}")
             return True
         except Exception as e:
             logger.error(f"Error during logout for user {user_id}: {e}")
             return False
+
+    async def revoke_user_sessions(self, user_id: str, *, disable: Optional[bool] = None, new_role: Optional[Role] = None) -> None:
+        """Immediately revokes all existing access and refresh tokens when deactivating or modifying roles."""
+        user = await users_repo.get(user_id)
+        if not user:
+            return
+        updates: Dict[str, Any] = {
+            "active_refresh_token_hash": None,
+            "token_version": int(user.get("token_version", 0)) + 1,
+        }
+        if disable is True:
+            updates["is_active"] = False
+            updates["status"] = "disabled"
+        elif disable is False:
+            updates["is_active"] = True
+            updates["status"] = "active"
+        if new_role is not None:
+            updates["role"] = new_role.value
+        await users_repo.update(user_id, updates)

@@ -72,6 +72,43 @@ class SensorTrustEngine:
         from backend.self_defense.audit_ledger import audit_ledger
         return audit_ledger
 
+    async def _resolve_network_targets(
+        self,
+        sensor_id: str,
+        tenant_id: str,
+        hint_data: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Resolves verified IP/MAC targets for physical firewall/SDN enforcement on trust collapse."""
+        import ipaddress as _ipaddr
+
+        targets: Dict[str, Any] = {}
+        hint = hint_data or {}
+        if hint.get("ip_address"):
+            targets["target_ip"] = str(hint["ip_address"])
+        if hint.get("mac_address"):
+            targets["target_mac"] = str(hint["mac_address"])
+
+        try:
+            repo = self._get_repo()
+            docs = await repo.list(filter_query={"sensor_id": sensor_id, "tenant_id": tenant_id}, limit=1)
+            if not docs and tenant_id == "global":
+                docs = await repo.list(filter_query={"sensor_id": sensor_id}, limit=1)
+            if docs:
+                doc = docs[0]
+                if "target_ip" not in targets and doc.get("ip_address"):
+                    targets["target_ip"] = str(doc["ip_address"])
+                elif "target_ip" not in targets and doc.get("hostname"):
+                    try:
+                        _ipaddr.ip_address(str(doc["hostname"]).strip())
+                        targets["target_ip"] = str(doc["hostname"]).strip()
+                    except ValueError:
+                        pass
+                if "target_mac" not in targets and doc.get("mac_address"):
+                    targets["target_mac"] = str(doc["mac_address"])
+        except Exception as err:
+            logger.debug(f"[SensorTrustEngine] Network target resolution note for {sensor_id}: {err}")
+        return targets
+
     def _compute_tier(self, score: float) -> TrustTier:
         if score >= 0.80:
             return TrustTier.TRUSTED
@@ -286,11 +323,13 @@ class SensorTrustEngine:
             if state.trust_score < 0.50:
                 try:
                     from backend.self_defense.response_controller import response_controller
+                    targets = await self._resolve_network_targets(sensor_id, tenant_id, heartbeat_data)
                     await response_controller.handle_trust_collapse(
                         sensor_id=sensor_id,
                         tenant_id=tenant_id,
                         trust_score=state.trust_score,
                         reason=f"Heartbeat anomalies caused trust score collapse ({state.trust_score:.2f} < 0.50)",
+                        details=targets,
                     )
                 except Exception as arc_err:
                     logger.warning(f"[SensorTrustEngine] Could not notify ARC on trust collapse: {arc_err}")
@@ -350,11 +389,13 @@ class SensorTrustEngine:
             if state.trust_score < 0.50:
                 try:
                     from backend.self_defense.response_controller import response_controller
+                    targets = await self._resolve_network_targets(sensor_id, tenant_id)
                     await response_controller.handle_trust_collapse(
                         sensor_id=sensor_id,
                         tenant_id=tenant_id,
                         trust_score=state.trust_score,
                         reason=f"Telemetry anomalies caused trust score collapse ({state.trust_score:.2f} < 0.50)",
+                        details=targets,
                     )
                 except Exception as arc_err:
                     logger.warning(f"[SensorTrustEngine] Could not notify ARC on trust collapse: {arc_err}")

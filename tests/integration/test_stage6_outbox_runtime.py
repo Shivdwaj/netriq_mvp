@@ -171,168 +171,6 @@ async def test_stage6_rest_firewall_crash_recovery_via_external_state_verifier(t
 
 
 @pytest.mark.asyncio
-async def test_stage6_compensation_audit_failure_raises_and_writes_durable_fallback(tmp_path: Path, monkeypatch):
-    """
-    If DB rollback succeeds (or fails) AND writing the sealed compensation audit fails,
-    ARC must NOT silently swallow the failure: it must write a durable local fallback
-    record with COMPENSATION_AUDIT_FAILED and propagate ContainmentAuditError.
-    """
-    db_file = tmp_path / "stage6_comp_audit_fail.db"
-    fallback_file = tmp_path / "comp_fallback.jsonl"
-    await PostgresManager.close()
-    await PostgresManager.connect(f"sqlite+aiosqlite:///{db_file.as_posix()}")
-    await PostgresManager.create_all_tables()
-    monkeypatch.setenv("ARC_COMPENSATION_FALLBACK_LOG", str(fallback_file))
-    monkeypatch.delenv("ARC_REQUIRE_OUTBOX", raising=False)
-
-    now = time.time()
-    await sensors_repo.create(
-        {
-            "id": "sen-caf-1",
-            "sensor_id": "sen-caf-1",
-            "tenant_id": "t-caf",
-            "name": "comp-audit-fail",
-            "status": "active",
-            "is_active": True,
-            "created_at": now,
-            "updated_at": now,
-        }
-    )
-
-    from backend.database.postgres.repositories import PostgresOutboxRepository
-
-    async def _fail_enqueue(*args, **kwargs):
-        raise RuntimeError("Outbox unreachable")
-
-    arc = AutonomousResponseController()
-    orig_append = arc.containment_manager._audit.append_entry
-
-    async def _fail_comp_audit(*args, **kwargs):
-        if kwargs.get("status") in ("COMPENSATED", "COMPENSATION_FAILED"):
-            raise RuntimeError("Sealed audit ledger write outage")
-        return await orig_append(*args, **kwargs)
-
-    monkeypatch.setattr(PostgresOutboxRepository, "enqueue", _fail_enqueue)
-    monkeypatch.setattr(arc.containment_manager._audit, "append_entry", _fail_comp_audit)
-
-    try:
-        with pytest.raises(ContainmentAuditError, match="COMPENSATION_AUDIT_FAILED"):
-            await arc.containment_manager.quarantine_sensor(
-                sensor_id="sen-caf-1",
-                tenant_id="t-caf",
-                trust_score=0.15,
-                trigger_reason="Trigger outbox + audit outage",
-            )
-
-        # Sensor DB rollback still completed accurately
-        restored = await sensors_repo.list({"sensor_id": "sen-caf-1", "tenant_id": "t-caf"}, limit=1)
-        assert restored[0]["status"] == "active"
-        assert restored[0]["is_active"] is True
-
-        # Durable local fallback recorded COMPENSATION_AUDIT_FAILED
-        assert fallback_file.exists()
-        entries = [json.loads(line) for line in fallback_file.read_text(encoding="utf-8").splitlines() if line.strip()]
-        assert len(entries) == 1
-        assert entries[0]["condition"] == "COMPENSATION_AUDIT_FAILED"
-        assert entries[0]["action"] == "CONTAINMENT_QUARANTINE_ROLLED_BACK"
-        assert entries[0]["status"] == "COMPENSATED"
-        assert entries[0]["sensor_id"] == "sen-caf-1"
-    finally:
-        await PostgresManager.close()
-
-
-@pytest.mark.asyncio
-async def test_stage6_health_degrades_when_outbox_consumer_stopped_or_external_stalled(tmp_path: Path, monkeypatch):
-    """
-    When PostgreSQL is active:
-    - Embedded worker stopped -> overall status='degraded', outbox_worker='stopped (consumer_unavailable)'.
-    - External worker mode with no lag -> outbox_worker='external (active)', overall status='healthy'.
-    - External worker mode with stale pending backlog -> overall status='degraded'.
-    """
-    db_file = tmp_path / "stage6_consumer_health.db"
-    await PostgresManager.close()
-    await PostgresManager.connect(f"sqlite+aiosqlite:///{db_file.as_posix()}")
-    await PostgresManager.create_all_tables()
-
-    monkeypatch.setenv("ENVIRONMENT", "development")
-    monkeypatch.delenv("ARC_OUTBOX_EXTERNAL_WORKER", raising=False)
-
-    from backend.ai.model_manager import ModelManager
-    from backend.api.health import health_check
-
-    mm = ModelManager()
-    orig_models = dict(mm._models)
-    mm._models["dummy"] = object()
-
-    try:
-        # 1. Embedded worker stopped while PG active -> degraded
-        h_stopped = await health_check()
-        assert h_stopped["status"] == "degraded"
-        assert h_stopped["components"]["outbox_worker"] == "stopped (consumer_unavailable)"
-
-        # 2. External standalone worker designated with clean queue -> healthy
-        monkeypatch.setenv("ARC_OUTBOX_EXTERNAL_WORKER", "true")
-        h_ext_ok = await health_check()
-        assert h_ext_ok["status"] == "healthy"
-        assert h_ext_ok["components"]["outbox_worker"] == "external (active)"
-
-        # 3. External standalone worker with stale unclaimed outbox item -> degraded
-        monkeypatch.setenv("ARC_OUTBOX_STALE_LAG_SEC", "1.0")
-        oid = await outbox_repo._active_pg_delegate().enqueue(
-            tenant_id="t-lag",
-            aggregate_type="firewall",
-            aggregate_id="192.0.2.5",
-            event_type="BLOCK_IP",
-            payload={"target_ip": "192.0.2.5"},
-            idempotency_key="lag:1",
-        )
-        async with PostgresManager.session() as sess:
-            row = await sess.get(OutboxEventModel, oid)
-            row.created_at = time.time() - 30.0
-            await sess.commit()
-
-        h_ext_lag = await health_check()
-        assert h_ext_lag["status"] == "degraded"
-        assert h_ext_lag["components"]["outbox_worker"] == "degraded (external_worker_unavailable)"
-    finally:
-        mm._models = orig_models
-        await PostgresManager.close()
-
-
-def test_stage6_noop_override_still_validates_active_adapters_and_https(monkeypatch):
-    """
-    NETRIQ_ALLOW_NOOP_IN_PROD=true must NOT waive validation for any adapter set to an
-    active mode (generic_rest/active), including non-HTTPS URLs and placeholder credentials.
-    """
-    monkeypatch.setenv("ENVIRONMENT", "production")
-    monkeypatch.setenv("NETRIQ_ALLOW_NOOP_IN_PROD", "true")
-
-    # Firewall configured as active generic_rest with placeholder key despite NoOp override -> INVALID
-    monkeypatch.setenv("FIREWALL_ADAPTER_TYPE", "generic_rest")
-    monkeypatch.setenv("FIREWALL_API_URL", "https://fw.corp.internal/api/v1")
-    monkeypatch.setenv("FIREWALL_API_KEY", "secret_key")
-    monkeypatch.setenv("QUARANTINE_MODE", "noop")
-    monkeypatch.delenv("NETRIQ_ALLOW_HTTP_ENFORCEMENT_IN_PROD", raising=False)
-
-    cfg_bad_key = validate_production_enforcement_config()
-    assert cfg_bad_key["valid"] is False
-    assert any("FIREWALL_API_KEY" in issue for issue in cfg_bad_key["issues"])
-
-    # Active adapter with plaintext http:// URL in production -> INVALID unless approved
-    monkeypatch.setenv("FIREWALL_API_KEY", "real-prod-key")
-    monkeypatch.setenv("FIREWALL_API_URL", "http://fw.corp.internal/api/v1")
-    cfg_http = validate_production_enforcement_config()
-    assert cfg_http["valid"] is False
-    assert any("https://" in issue for issue in cfg_http["issues"])
-
-    # Explicit HTTP exception approves HTTP for active firewall while Quarantine stays intentionally noop
-    monkeypatch.setenv("NETRIQ_ALLOW_HTTP_ENFORCEMENT_IN_PROD", "true")
-    cfg_http_ok = validate_production_enforcement_config()
-    assert cfg_http_ok["valid"] is True
-    assert cfg_http_ok["simulated"] is True
-
-
-@pytest.mark.asyncio
 async def test_stage6_outbox_fail_closed_by_default_when_postgres_connected(tmp_path: Path, monkeypatch):
     db_file = tmp_path / "stage6_failclosed.db"
     await PostgresManager.close()
@@ -498,168 +336,6 @@ async def test_stage6_crash_before_firewall_call_does_not_skip_enforcement(tmp_p
     finally:
         await engine.close()
         await PostgresManager.close()
-
-
-@pytest.mark.asyncio
-async def test_stage6_compensation_audit_failure_raises_and_writes_durable_fallback(tmp_path: Path, monkeypatch):
-    """
-    If DB rollback succeeds (or fails) AND writing the sealed compensation audit fails,
-    ARC must NOT silently swallow the failure: it must write a durable local fallback
-    record with COMPENSATION_AUDIT_FAILED and propagate ContainmentAuditError.
-    """
-    db_file = tmp_path / "stage6_comp_audit_fail.db"
-    fallback_file = tmp_path / "comp_fallback.jsonl"
-    await PostgresManager.close()
-    await PostgresManager.connect(f"sqlite+aiosqlite:///{db_file.as_posix()}")
-    await PostgresManager.create_all_tables()
-    monkeypatch.setenv("ARC_COMPENSATION_FALLBACK_LOG", str(fallback_file))
-    monkeypatch.delenv("ARC_REQUIRE_OUTBOX", raising=False)
-
-    now = time.time()
-    await sensors_repo.create(
-        {
-            "id": "sen-caf-1",
-            "sensor_id": "sen-caf-1",
-            "tenant_id": "t-caf",
-            "name": "comp-audit-fail",
-            "status": "active",
-            "is_active": True,
-            "created_at": now,
-            "updated_at": now,
-        }
-    )
-
-    from backend.database.postgres.repositories import PostgresOutboxRepository
-
-    async def _fail_enqueue(*args, **kwargs):
-        raise RuntimeError("Outbox unreachable")
-
-    arc = AutonomousResponseController()
-    orig_append = arc.containment_manager._audit.append_entry
-
-    async def _fail_comp_audit(*args, **kwargs):
-        if kwargs.get("status") in ("COMPENSATED", "COMPENSATION_FAILED"):
-            raise RuntimeError("Sealed audit ledger write outage")
-        return await orig_append(*args, **kwargs)
-
-    monkeypatch.setattr(PostgresOutboxRepository, "enqueue", _fail_enqueue)
-    monkeypatch.setattr(arc.containment_manager._audit, "append_entry", _fail_comp_audit)
-
-    try:
-        with pytest.raises(ContainmentAuditError, match="COMPENSATION_AUDIT_FAILED"):
-            await arc.containment_manager.quarantine_sensor(
-                sensor_id="sen-caf-1",
-                tenant_id="t-caf",
-                trust_score=0.15,
-                trigger_reason="Trigger outbox + audit outage",
-            )
-
-        # Sensor DB rollback still completed accurately
-        restored = await sensors_repo.list({"sensor_id": "sen-caf-1", "tenant_id": "t-caf"}, limit=1)
-        assert restored[0]["status"] == "active"
-        assert restored[0]["is_active"] is True
-
-        # Durable local fallback recorded COMPENSATION_AUDIT_FAILED
-        assert fallback_file.exists()
-        entries = [json.loads(line) for line in fallback_file.read_text(encoding="utf-8").splitlines() if line.strip()]
-        assert len(entries) == 1
-        assert entries[0]["condition"] == "COMPENSATION_AUDIT_FAILED"
-        assert entries[0]["action"] == "CONTAINMENT_QUARANTINE_ROLLED_BACK"
-        assert entries[0]["status"] == "COMPENSATED"
-        assert entries[0]["sensor_id"] == "sen-caf-1"
-    finally:
-        await PostgresManager.close()
-
-
-@pytest.mark.asyncio
-async def test_stage6_health_degrades_when_outbox_consumer_stopped_or_external_stalled(tmp_path: Path, monkeypatch):
-    """
-    When PostgreSQL is active:
-    - Embedded worker stopped -> overall status='degraded', outbox_worker='stopped (consumer_unavailable)'.
-    - External worker mode with no lag -> outbox_worker='external (active)', overall status='healthy'.
-    - External worker mode with stale pending backlog -> overall status='degraded'.
-    """
-    db_file = tmp_path / "stage6_consumer_health.db"
-    await PostgresManager.close()
-    await PostgresManager.connect(f"sqlite+aiosqlite:///{db_file.as_posix()}")
-    await PostgresManager.create_all_tables()
-
-    monkeypatch.setenv("ENVIRONMENT", "development")
-    monkeypatch.delenv("ARC_OUTBOX_EXTERNAL_WORKER", raising=False)
-
-    from backend.ai.model_manager import ModelManager
-    from backend.api.health import health_check
-
-    mm = ModelManager()
-    orig_models = dict(mm._models)
-    mm._models["dummy"] = object()
-
-    try:
-        # 1. Embedded worker stopped while PG active -> degraded
-        h_stopped = await health_check()
-        assert h_stopped["status"] == "degraded"
-        assert h_stopped["components"]["outbox_worker"] == "stopped (consumer_unavailable)"
-
-        # 2. External standalone worker designated with clean queue -> healthy
-        monkeypatch.setenv("ARC_OUTBOX_EXTERNAL_WORKER", "true")
-        h_ext_ok = await health_check()
-        assert h_ext_ok["status"] == "healthy"
-        assert h_ext_ok["components"]["outbox_worker"] == "external (active)"
-
-        # 3. External standalone worker with stale unclaimed outbox item -> degraded
-        monkeypatch.setenv("ARC_OUTBOX_STALE_LAG_SEC", "1.0")
-        oid = await outbox_repo._active_pg_delegate().enqueue(
-            tenant_id="t-lag",
-            aggregate_type="firewall",
-            aggregate_id="192.0.2.5",
-            event_type="BLOCK_IP",
-            payload={"target_ip": "192.0.2.5"},
-            idempotency_key="lag:1",
-        )
-        async with PostgresManager.session() as sess:
-            row = await sess.get(OutboxEventModel, oid)
-            row.created_at = time.time() - 30.0
-            await sess.commit()
-
-        h_ext_lag = await health_check()
-        assert h_ext_lag["status"] == "degraded"
-        assert h_ext_lag["components"]["outbox_worker"] == "degraded (external_worker_unavailable)"
-    finally:
-        mm._models = orig_models
-        await PostgresManager.close()
-
-
-def test_stage6_noop_override_still_validates_active_adapters_and_https(monkeypatch):
-    """
-    NETRIQ_ALLOW_NOOP_IN_PROD=true must NOT waive validation for any adapter set to an
-    active mode (generic_rest/active), including non-HTTPS URLs and placeholder credentials.
-    """
-    monkeypatch.setenv("ENVIRONMENT", "production")
-    monkeypatch.setenv("NETRIQ_ALLOW_NOOP_IN_PROD", "true")
-
-    # Firewall configured as active generic_rest with placeholder key despite NoOp override -> INVALID
-    monkeypatch.setenv("FIREWALL_ADAPTER_TYPE", "generic_rest")
-    monkeypatch.setenv("FIREWALL_API_URL", "https://fw.corp.internal/api/v1")
-    monkeypatch.setenv("FIREWALL_API_KEY", "secret_key")
-    monkeypatch.setenv("QUARANTINE_MODE", "noop")
-    monkeypatch.delenv("NETRIQ_ALLOW_HTTP_ENFORCEMENT_IN_PROD", raising=False)
-
-    cfg_bad_key = validate_production_enforcement_config()
-    assert cfg_bad_key["valid"] is False
-    assert any("FIREWALL_API_KEY" in issue for issue in cfg_bad_key["issues"])
-
-    # Active adapter with plaintext http:// URL in production -> INVALID unless approved
-    monkeypatch.setenv("FIREWALL_API_KEY", "real-prod-key")
-    monkeypatch.setenv("FIREWALL_API_URL", "http://fw.corp.internal/api/v1")
-    cfg_http = validate_production_enforcement_config()
-    assert cfg_http["valid"] is False
-    assert any("https://" in issue for issue in cfg_http["issues"])
-
-    # Explicit HTTP exception approves HTTP for active firewall while Quarantine stays intentionally noop
-    monkeypatch.setenv("NETRIQ_ALLOW_HTTP_ENFORCEMENT_IN_PROD", "true")
-    cfg_http_ok = validate_production_enforcement_config()
-    assert cfg_http_ok["valid"] is True
-    assert cfg_http_ok["simulated"] is True
 
 
 @pytest.mark.asyncio
@@ -1204,13 +880,20 @@ async def test_stage6_health_degrades_when_outbox_consumer_stopped_or_external_s
         assert h_stopped["status"] == "degraded"
         assert h_stopped["components"]["outbox_worker"] == "stopped (consumer_unavailable)"
 
-        # 2. External standalone worker designated with clean queue -> healthy
+        # 2. External worker designated WITHOUT heartbeat (even with empty queue!) -> fail-closed degraded
         monkeypatch.setenv("ARC_OUTBOX_EXTERNAL_WORKER", "true")
+        h_no_hb = await health_check()
+        assert h_no_hb["status"] == "degraded"
+        assert h_no_hb["components"]["outbox_worker"] == "degraded (external_worker_unavailable)"
+
+        # 3. External worker publishes live PG heartbeat -> healthy / external (active)
+        ext_worker = ARCOutboxWorker(worker_id="ext-hb-worker")
+        await ext_worker.run_once()
         h_ext_ok = await health_check()
         assert h_ext_ok["status"] == "healthy"
         assert h_ext_ok["components"]["outbox_worker"] == "external (active)"
 
-        # 3. External standalone worker with stale unclaimed outbox item -> degraded
+        # 4. External standalone worker with stale 'processing' row -> degraded
         monkeypatch.setenv("ARC_OUTBOX_STALE_LAG_SEC", "1.0")
         oid = await outbox_repo._active_pg_delegate().enqueue(
             tenant_id="t-lag",
@@ -1222,7 +905,8 @@ async def test_stage6_health_degrades_when_outbox_consumer_stopped_or_external_s
         )
         async with PostgresManager.session() as sess:
             row = await sess.get(OutboxEventModel, oid)
-            row.created_at = time.time() - 30.0
+            row.status = "processing"
+            row.claimed_at = time.time() - 30.0
             await sess.commit()
 
         h_ext_lag = await health_check()
