@@ -87,11 +87,23 @@ async def health_check():
     outbox_status = arc_outbox_worker.get_status()
     enforcement_cfg = outbox_status.get("enforcement") or {}
     enforcement_valid = bool(enforcement_cfg.get("valid", True))
+    enforcement_simulated = bool(enforcement_cfg.get("simulated", False))
+    enforcement_is_prod = bool(enforcement_cfg.get("is_production", False))
     if not enforcement_valid:
         overall = "degraded"
         outbox_component = "degraded (noop_blocked_in_production)"
+        enforcement_suffix = " (blocked_in_production)"
+    elif enforcement_is_prod and enforcement_simulated:
+        overall = "degraded"
+        outbox_component = (
+            "simulated (running_with_noop_override)"
+            if outbox_status["running"]
+            else "simulated (stopped)"
+        )
+        enforcement_suffix = " (simulated_in_production)"
     else:
         outbox_component = "running" if outbox_status["running"] else "stopped"
+        enforcement_suffix = " (simulated)" if enforcement_simulated else ""
 
     return {
         "status": overall,
@@ -107,7 +119,7 @@ async def health_check():
             "enforcement_mode": (
                 f"{enforcement_cfg.get('firewall_adapter_type', 'unknown')}/"
                 f"{enforcement_cfg.get('quarantine_mode', 'unknown')}"
-                + ("" if enforcement_valid else " (blocked_in_production)")
+                f"{enforcement_suffix}"
             ),
             "minio": "online" if minio_ok else "offline",
             "redis": "online" if redis_ok else "inactive",

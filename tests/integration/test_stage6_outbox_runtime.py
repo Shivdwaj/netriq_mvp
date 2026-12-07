@@ -12,6 +12,9 @@ Stage 6 End-to-End Validation:
 
 import asyncio
 import json
+import os
+import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -486,3 +489,292 @@ async def test_stage6_production_refuses_noop_and_reports_degraded_health(monkey
     valid_cfg = validate_production_enforcement_config()
     assert valid_cfg["valid"] is True
     assert valid_cfg["issues"] == []
+
+
+@pytest.mark.asyncio
+async def test_stage6_production_noop_override_reports_simulated_degraded_health(monkeypatch):
+    """Even with NETRIQ_ALLOW_NOOP_IN_PROD=true, /api/v1/health must flag simulated production mode as degraded."""
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.setenv("NETRIQ_ALLOW_NOOP_IN_PROD", "true")
+    monkeypatch.setenv("FIREWALL_ADAPTER_TYPE", "noop")
+    monkeypatch.setenv("QUARANTINE_MODE", "noop")
+
+    cfg = validate_production_enforcement_config()
+    assert cfg["valid"] is True
+    assert cfg["simulated"] is True
+
+    from backend.api.health import health_check
+    health = await health_check()
+    assert health["status"] == "degraded"
+    assert health["components"]["outbox_worker"].startswith("simulated")
+    assert health["components"]["enforcement_mode"] == "noop/noop (simulated_in_production)"
+
+
+def test_stage6_standalone_worker_loads_firewall_and_quarantine_from_dotenv_in_clean_env(tmp_path: Path):
+    """
+    Launches the standalone worker path in a clean subprocess with NO pre-set FIREWALL_*/QUARANTINE_*
+    env vars, supplying config solely via backend/.env loaded after module import.
+    Verifies both validation and GenericRESTFirewallAdapter / QuarantineService use backend/.env values.
+    """
+    repo_root = Path(__file__).resolve().parents[2]
+    work_dir = tmp_path / "standalone_env"
+    backend_env_dir = work_dir / "backend"
+    backend_env_dir.mkdir(parents=True)
+    db_file = work_dir / "standalone.db"
+    (backend_env_dir / ".env").write_text(
+        "\n".join(
+            [
+                "ENVIRONMENT=production",
+                f"DATABASE_URL=sqlite+aiosqlite:///{db_file.as_posix()}",
+                "FIREWALL_ADAPTER_TYPE=generic_rest",
+                "FIREWALL_API_URL=https://fw.envfile.internal/api/v1",
+                "FIREWALL_API_KEY=envfile-fw-secret",
+                "QUARANTINE_MODE=active",
+                "QUARANTINE_API_URL=https://sdn.envfile.internal/api/isolate",
+                "QUARANTINE_API_KEY=envfile-sdn-secret",
+                "ARC_OUTBOX_POLL_INTERVAL_SEC=0.05",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    repo_backend_env = str((repo_root / "backend" / ".env").resolve())
+    script = (
+        "import asyncio, json, os\n"
+        "import dotenv\n"
+        "_orig_load_dotenv = dotenv.load_dotenv\n"
+        f"_skip_env = {repo_backend_env!r}\n"
+        "def _isolated_load_dotenv(dotenv_path=None, *args, **kwargs):\n"
+        "    if dotenv_path is not None and os.path.abspath(str(dotenv_path)) == _skip_env:\n"
+        "        return False\n"
+        "    return _orig_load_dotenv(dotenv_path, *args, **kwargs)\n"
+        "dotenv.load_dotenv = _isolated_load_dotenv\n"
+        "import backend.self_defense.outbox_worker as ow\n"
+        "from backend.config import database as cfg_db\n"
+        "cfg_db._ENV_FILES = ()\n"
+        "cfg_db.get_database_settings.cache_clear()\n"
+        "async def quick_stop(self):\n"
+        "    await asyncio.sleep(0.05)\n"
+        "    return True\n"
+        "asyncio.Event.wait = quick_stop\n"
+        "captured = {}\n"
+        "orig_start = ow.ARCOutboxWorker.start\n"
+        "def spy_start(self, response_engine=None):\n"
+        "    eng = response_engine or self._get_engine()\n"
+        "    captured['fw_type'] = type(eng.firewall).__name__\n"
+        "    captured['fw_url'] = eng.firewall.base_url\n"
+        "    captured['fw_auth'] = eng.firewall.headers.get('Authorization')\n"
+        "    captured['qs_url'] = eng.quarantine.base_url\n"
+        "    captured['qs_auth'] = eng.quarantine.headers.get('Authorization')\n"
+        "    captured['valid'] = ow.validate_production_enforcement_config()['valid']\n"
+        "    return orig_start(self, response_engine=response_engine)\n"
+        "ow.ARCOutboxWorker.start = spy_start\n"
+        "asyncio.run(ow._run_standalone())\n"
+        "print(json.dumps(captured))\n"
+    )
+
+    clean_env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(("FIREWALL_", "QUARANTINE_", "DATABASE_", "ARC_", "NETRIQ_"))
+        and k != "ENVIRONMENT"
+    }
+    clean_env["PYTHONPATH"] = str(repo_root)
+
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=str(work_dir),
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"
+    payload = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert payload["valid"] is True
+    assert payload["fw_type"] == "GenericRESTFirewallAdapter"
+    assert payload["fw_url"] == "https://fw.envfile.internal/api/v1"
+    assert payload["fw_auth"] == "Bearer envfile-fw-secret"
+    assert payload["qs_url"] == "https://sdn.envfile.internal/api/isolate"
+    assert payload["qs_auth"] == "Bearer envfile-sdn-secret"
+
+
+@pytest.mark.asyncio
+async def test_stage6_rollback_failure_records_compensation_failed_instead_of_compensated(tmp_path: Path, monkeypatch):
+    """
+    If DB rollback fails or updates zero rows, ARC must NEVER write COMPENSATED;
+    it must audit COMPENSATION_FAILED for both Stage 1 and Stage 2.
+    """
+    db_file = tmp_path / "stage6_comp_failed.db"
+    await PostgresManager.close()
+    await PostgresManager.connect(f"sqlite+aiosqlite:///{db_file.as_posix()}")
+    await PostgresManager.create_all_tables()
+    monkeypatch.delenv("ARC_REQUIRE_OUTBOX", raising=False)
+
+    now = time.time()
+    await sensors_repo.create(
+        {
+            "id": "sen-cf-1",
+            "sensor_id": "sen-cf-1",
+            "tenant_id": "t-cf1",
+            "name": "comp-fail-1",
+            "status": "active",
+            "is_active": True,
+            "created_at": now,
+            "updated_at": now,
+        }
+    )
+    await sensors_repo.create(
+        {
+            "id": "sen-cf-2",
+            "sensor_id": "sen-cf-2",
+            "tenant_id": "t-cf2",
+            "name": "comp-fail-2",
+            "status": "active",
+            "is_active": True,
+            "created_at": now,
+            "updated_at": now,
+        }
+    )
+
+    from backend.database.collections import SensorsRepository
+    from backend.database.postgres.repositories import PostgresOutboxRepository
+
+    arc = AutonomousResponseController()
+    try:
+        # Stage 2 baseline succeeds before injecting enqueue & rollback failure
+        await arc.containment_manager.quarantine_sensor(
+            sensor_id="sen-cf-2",
+            tenant_id="t-cf2",
+            trust_score=0.20,
+            trigger_reason="Stage 1 baseline",
+        )
+
+        async def _fail_enqueue(*args, **kwargs):
+            raise RuntimeError("Injected outbox enqueue outage")
+
+        orig_update_fields = SensorsRepository.update_sensor_fields
+
+        async def _fail_rollback_only(self, sensor_id, updates, tenant_id=None):
+            is_s1_rollback = updates.get("status") == "active" and updates.get("is_active") is True
+            is_s2_rollback = (
+                updates.get("status") == "quarantined"
+                and "revoked_at" in updates
+                and updates.get("revoked_at") is None
+            )
+            if is_s1_rollback or is_s2_rollback:
+                return False  # Simulate sensor not found / rollback failure only on compensation
+            return await orig_update_fields(self, sensor_id, updates, tenant_id=tenant_id)
+
+        monkeypatch.setattr(PostgresOutboxRepository, "enqueue", _fail_enqueue)
+        monkeypatch.setattr(SensorsRepository, "update_sensor_fields", _fail_rollback_only)
+
+        # Stage 1 rollback returns False -> COMPENSATION_FAILED, zero COMPENSATED records
+        with pytest.raises(ContainmentStorageError, match="COMPENSATION_FAILED"):
+            await arc.containment_manager.quarantine_sensor(
+                sensor_id="sen-cf-1",
+                tenant_id="t-cf1",
+                trust_score=0.15,
+                trigger_reason="Stage 1 failure",
+            )
+        s1_audits = await audit_logs_repo.list({"tenant_id": "t-cf1"}, limit=50)
+        assert not any(a.get("status") == "COMPENSATED" for a in s1_audits)
+        assert any(
+            a.get("action") == "CONTAINMENT_QUARANTINE_ROLLBACK_FAILED" and a.get("status") == "COMPENSATION_FAILED"
+            for a in s1_audits
+        )
+
+        # Stage 2 rollback returns False -> COMPENSATION_FAILED, zero COMPENSATED records
+        with pytest.raises(ContainmentStorageError, match="COMPENSATION_FAILED"):
+            await arc.containment_manager.confirm_and_escalate_revocation(
+                sensor_id="sen-cf-2",
+                tenant_id="t-cf2",
+                confirmation_reason="Stage 2 failure",
+                bypass_trust_recheck=True,
+            )
+        s2_audits = await audit_logs_repo.list({"tenant_id": "t-cf2"}, limit=50)
+        assert not any(a.get("status") == "COMPENSATED" for a in s2_audits)
+        assert any(
+            a.get("action") == "CONTAINMENT_REVOKE_ROLLBACK_FAILED" and a.get("status") == "COMPENSATION_FAILED"
+            for a in s2_audits
+        )
+    finally:
+        await PostgresManager.close()
+
+
+@pytest.mark.asyncio
+async def test_stage6_worker_rejects_unknown_event_types_and_false_adapter_results(tmp_path: Path):
+    """
+    Worker must fail closed (raise and never record responses.success=True) on:
+    1. Unknown / unsupported outbox event types
+    2. Firewall adapter returning False
+    3. Quarantine service returning False
+    """
+    db_file = tmp_path / "stage6_exec_strict.db"
+    await PostgresManager.close()
+    await PostgresManager.connect(f"sqlite+aiosqlite:///{db_file.as_posix()}")
+    await PostgresManager.create_all_tables()
+
+    class _FalseFirewall:
+        async def block_ip(self, ip_address: str, reason: str, idempotency_key=None) -> bool:
+            return False
+
+        async def is_ip_blocked(self, ip_address: str):
+            return False
+
+        async def close(self):
+            return None
+
+    class _FalseQuarantine:
+        async def quarantine_device(self, ip_address: str, mac_address: str, reason: str, idempotency_key=None) -> bool:
+            return False
+
+        async def is_device_quarantined(self, ip_address: str, mac_address=None):
+            return False
+
+        async def close(self):
+            return None
+
+    engine = ResponseEngine()
+    engine.firewall = _FalseFirewall()
+    engine.quarantine = _FalseQuarantine()
+
+    pg_outbox = outbox_repo._active_pg_delegate()
+    worker = ARCOutboxWorker(worker_id="strict-exec-worker", poll_interval_seconds=0.1)
+    worker._response_engine = engine
+
+    try:
+        oid_unknown = await pg_outbox.enqueue(
+            tenant_id="t-strict",
+            aggregate_type="custom",
+            aggregate_id="agg-1",
+            event_type="UNSUPPORTED_EVENT",
+            payload={"info": "bad"},
+            idempotency_key="strict:unknown:1",
+        )
+        oid_fw = await pg_outbox.enqueue(
+            tenant_id="t-strict",
+            aggregate_type="firewall",
+            aggregate_id="10.1.2.3",
+            event_type="BLOCK_IP",
+            payload={"target_ip": "10.1.2.3", "reason": "Firewall returns False"},
+            idempotency_key="strict:fw:1",
+        )
+        oid_sdn = await pg_outbox.enqueue(
+            tenant_id="t-strict",
+            aggregate_type="sdn",
+            aggregate_id="aa:bb:cc:dd:ee:ff",
+            event_type="QUARANTINE_DEVICE",
+            payload={"target_ip": "10.1.2.4", "target_mac": "aa:bb:cc:dd:ee:ff", "reason": "SDN returns False"},
+            idempotency_key="strict:sdn:1",
+        )
+
+        res = await worker.run_once()
+        assert set(res["failed"]) == {oid_unknown, oid_fw, oid_sdn}
+        assert res["dispatched"] == []
+
+        responses = await responses_repo.list({"tenant_id": "t-strict"}, limit=20)
+        assert responses == []
+    finally:
+        await engine.close()
+        await PostgresManager.close()

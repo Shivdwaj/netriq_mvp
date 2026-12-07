@@ -71,10 +71,11 @@ class GenericRESTFirewallAdapter(FirewallAdapter):
     Adapter for a generic REST-based firewall (e.g., pfSense API, Cloudflare WAF).
     Implements retry and timeout logic so the live pipeline isn't blocked.
     """
-    def __init__(self):
-        self.base_url = FIREWALL_API_URL
+    def __init__(self, base_url: Optional[str] = None, api_key: Optional[str] = None):
+        self.base_url = base_url or os.getenv("FIREWALL_API_URL", FIREWALL_API_URL)
+        resolved_key = api_key or os.getenv("FIREWALL_API_KEY", FIREWALL_API_KEY)
         self.headers = {
-            "Authorization": f"Bearer {FIREWALL_API_KEY}",
+            "Authorization": f"Bearer {resolved_key}",
             "Content-Type": "application/json"
         }
         # Short timeout to avoid blocking the pipeline

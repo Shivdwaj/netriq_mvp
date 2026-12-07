@@ -59,10 +59,12 @@ def validate_production_enforcement_config() -> Dict[str, Any]:
         elif q_key.lower() in _PLACEHOLDER_SECRETS or not q_url or any(h in q_url for h in _PLACEHOLDER_HOSTS):
             issues.append("QUARANTINE_API_URL/QUARANTINE_API_KEY uses empty or placeholder production value")
 
+    is_simulated = fw_type == "noop" or q_mode == "noop"
     return {
         "environment": env,
         "is_production": is_prod,
         "allow_noop_override": allow_noop,
+        "simulated": is_simulated,
         "firewall_adapter_type": fw_type,
         "quarantine_mode": q_mode,
         "valid": len(issues) == 0,
@@ -180,30 +182,52 @@ class ARCOutboxWorker:
                 logger.debug(f"[ARCOutboxWorker] WS eviction note for {sensor_id}: {ws_err}")
 
             if target_ip and event_type == "STAGE_1_QUARANTINE":
-                actions_taken["firewall_blocked"] = await engine.firewall.block_ip(
+                blocked_ok = await engine.firewall.block_ip(
                     str(target_ip), reason, idempotency_key=exec_key
                 )
+                if blocked_ok is not True:
+                    raise RuntimeError(
+                        f"Firewall adapter did not confirm block for IP {target_ip} (returned {blocked_ok!r})"
+                    )
+                actions_taken["firewall_blocked"] = True
             elif (target_ip or target_mac) and event_type == "STAGE_2_REVOKE":
-                actions_taken["device_quarantined"] = await engine.quarantine.quarantine_device(
+                quarantined_ok = await engine.quarantine.quarantine_device(
                     str(target_ip or ""), str(target_mac or ""), reason, idempotency_key=exec_key
                 )
+                if quarantined_ok is not True:
+                    raise RuntimeError(
+                        f"Quarantine service did not confirm isolation for {target_ip or target_mac} "
+                        f"(returned {quarantined_ok!r})"
+                    )
+                actions_taken["device_quarantined"] = True
 
         elif event_type == "BLOCK_IP":
             if not target_ip:
                 raise ValueError("BLOCK_IP outbox command missing target_ip/ip")
-            actions_taken["firewall_blocked"] = await engine.firewall.block_ip(
+            blocked_ok = await engine.firewall.block_ip(
                 str(target_ip), reason, idempotency_key=exec_key
             )
+            if blocked_ok is not True:
+                raise RuntimeError(
+                    f"Firewall adapter did not confirm block for IP {target_ip} (returned {blocked_ok!r})"
+                )
+            actions_taken["firewall_blocked"] = True
 
         elif event_type == "QUARANTINE_DEVICE":
             if not (target_ip or target_mac):
                 raise ValueError("QUARANTINE_DEVICE outbox command missing target_ip/target_mac")
-            actions_taken["device_quarantined"] = await engine.quarantine.quarantine_device(
+            quarantined_ok = await engine.quarantine.quarantine_device(
                 str(target_ip or ""), str(target_mac or ""), reason, idempotency_key=exec_key
             )
+            if quarantined_ok is not True:
+                raise RuntimeError(
+                    f"Quarantine service did not confirm isolation for {target_ip or target_mac} "
+                    f"(returned {quarantined_ok!r})"
+                )
+            actions_taken["device_quarantined"] = True
 
         else:
-            logger.info(f"[ARCOutboxWorker] Recorded unhandled outbox event_type={event_type} ({event['id']})")
+            raise ValueError(f"Unsupported outbox event_type={event_type!r} for event {event.get('id')}")
 
         await responses_repo.create(
             {
@@ -297,6 +321,8 @@ async def _run_standalone() -> None:
     from dotenv import load_dotenv
     load_dotenv("backend/.env", override=False)
     load_dotenv(".env.local", override=False)
+    from backend.config.database import get_database_settings
+    get_database_settings.cache_clear()
 
     await PostgresManager.connect()
     if not PostgresManager.is_connected():
@@ -310,6 +336,8 @@ async def _run_standalone() -> None:
         )
 
     worker = ARCOutboxWorker()
+    # Initialize ResponseEngine strictly after load_dotenv and config validation
+    worker._get_engine()
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
