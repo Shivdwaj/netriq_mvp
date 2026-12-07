@@ -1,0 +1,50 @@
+name: NetrIQ CI
+
+on:
+  push:
+    branches: [main, master, feature/postgresql-migration]
+  pull_request:
+    branches: [main, master, feature/postgresql-migration]
+
+jobs:
+  backend-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install duckdb pytest pytest-asyncio httpx aiosqlite
+
+      - name: Verify ORM package imports on clean checkout
+        run: |
+          python -c "import backend.database.postgres.models as m; print(len(m.__all__), 'models loaded')"
+
+      - name: Run full pytest suite
+        env:
+          TESTING: "true"
+          ENVIRONMENT: "test"
+        run: pytest tests/ --tb=short -q
+
+  frontend-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install and build frontend
+        run: |
+          npm --prefix frontend ci
+          npm run build

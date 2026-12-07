@@ -22,14 +22,21 @@ from backend.utils.logger import get_logger
 logger = get_logger(__name__)
 
 OutboxExecutor = Callable[[Dict[str, Any]], Awaitable[Dict[str, Any]]]
+OutboxStateVerifier = Callable[[Dict[str, Any], str], Awaitable[Optional[Dict[str, Any]]]]
 
 
 class OutboxDispatcher:
     """Claims, deduplicates, executes, and completes durable PostgreSQL outbox commands."""
 
-    def __init__(self, worker_id: Optional[str] = None, max_attempts: int = 5):
+    def __init__(
+        self,
+        worker_id: Optional[str] = None,
+        max_attempts: int = 5,
+        state_verifier: Optional[OutboxStateVerifier] = None,
+    ):
         self.worker_id = worker_id or f"worker-{uuid.uuid4().hex[:8]}"
         self.max_attempts = max_attempts
+        self.state_verifier = state_verifier
         self.outbox_repo = PostgresOutboxRepository()
 
     @staticmethod
@@ -87,12 +94,14 @@ class OutboxDispatcher:
         executor: OutboxExecutor,
         limit: int = 20,
         reclaim_stale_seconds: Optional[float] = 60.0,
+        state_verifier: Optional[OutboxStateVerifier] = None,
     ) -> Dict[str, Any]:
         """Reclaims stale in-flight work, claims a batch atomically, and executes idempotently."""
         reclaimed = 0
         if reclaim_stale_seconds is not None and reclaim_stale_seconds > 0:
             reclaimed = await self.outbox_repo.reclaim_stale_processing(stale_seconds=reclaim_stale_seconds)
 
+        verifier = state_verifier or self.state_verifier
         claimed = await self.outbox_repo.claim_pending_batch(self.worker_id, limit=limit)
         dispatched_ids: List[str] = []
         skipped_duplicate_ids: List[str] = []
@@ -110,8 +119,23 @@ class OutboxDispatcher:
                 skipped_duplicate_ids.append(oid)
                 continue
 
+            # Independent target-state verification closes the uncertain crash window
+            # between an external enforcement side effect and PostgreSQL commit.
+            if verifier is not None:
+                verified_state = await verifier(event, exec_key)
+                if verified_state is not None:
+                    await self._record_executed_and_complete(
+                        oid,
+                        tenant_id,
+                        exec_key,
+                        {"deduplicated": True, "verified_external_state": verified_state},
+                    )
+                    skipped_duplicate_ids.append(oid)
+                    continue
+
             try:
-                result = await executor(event)
+                enriched_event = {**event, "exec_idempotency_key": exec_key}
+                result = await executor(enriched_event)
                 await self._record_executed_and_complete(oid, tenant_id, exec_key, result or {"ok": True})
                 dispatched_ids.append(oid)
             except Exception as exc:

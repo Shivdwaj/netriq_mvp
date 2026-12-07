@@ -83,28 +83,21 @@ class CrossStoreReconciler:
         }
 
     async def verify_audit_chain(self) -> Dict[str, Any]:
-        logs = await audit_logs_repo.list({}, limit=5000, sort_by=[("sequence_number", 1)])
-        sequenced = [row for row in logs if row.get("sequence_number") is not None]
-        sequenced.sort(key=lambda r: int(r["sequence_number"]))
+        """
+        Delegates to CryptographicallySealedAuditLedger.verify_integrity() so every
+        record's SHA-256 entry_hash, HMAC-SHA256 signature, sequence continuity,
+        and external anchors are verified—not just link structure.
+        """
+        from backend.self_defense.audit_ledger import audit_ledger
 
-        gaps: List[int] = []
-        broken_links: List[int] = []
-        prev_seq = 0
-        prev_hash: Optional[str] = None
-        for entry in sequenced:
-            seq = int(entry["sequence_number"])
-            if seq != prev_seq + 1:
-                gaps.append(seq)
-            if prev_hash is not None and entry.get("prev_hash") != prev_hash:
-                broken_links.append(seq)
-            prev_seq = seq
-            prev_hash = entry.get("entry_hash")
-
+        res = await audit_ledger.verify_integrity()
         return {
-            "checked_entries": len(sequenced),
-            "gaps": gaps,
-            "broken_links": broken_links,
-            "chain_intact": not (gaps or broken_links),
+            "checked_entries": res.total_records,
+            "verified_anchors": res.verified_anchors,
+            "chain_intact": res.is_valid and not res.tamper_detected,
+            "tamper_detected": res.tamper_detected,
+            "tamper_type": res.tamper_type.value if res.tamper_type else None,
+            "error_message": res.error_message,
         }
 
     async def reconcile_all(self, tenant_id: Optional[str] = None) -> Dict[str, Any]:

@@ -229,9 +229,20 @@ async def test_critical4_multi_instance_shared_rate_limit_and_fail_closed_auth(t
             r4 = await cb.post("/api/v1/auth/login")
             assert r4.status_code == 429
 
+        # When PostgreSQL shared fallback raises a timeout/DB exception on auth -> STILL 503 fail closed (never fail open!)
+        monkeypatch.setenv("RATE_LIMIT_AUTH_FAIL_CLOSED", "true")
+        from backend.database.postgres.repositories import PostgresRateLimitRepository
+
+        async def _raise_pg_timeout(self, bucket_key, window_seconds):
+            raise TimeoutError("Simulated PostgreSQL timeout")
+
+        monkeypatch.setattr(PostgresRateLimitRepository, "incr_window", _raise_pg_timeout)
+        async with AsyncClient(transport=ASGITransport(app=app_a), base_url="http://inst-a") as ca:
+            r_timeout = await ca.post("/api/v1/auth/login")
+            assert r_timeout.status_code == 503
+
         # When BOTH Redis and Postgres are offline + RATE_LIMIT_AUTH_FAIL_CLOSED=true -> 503 fail closed
         await PostgresManager.close()
-        monkeypatch.setenv("RATE_LIMIT_AUTH_FAIL_CLOSED", "true")
         async with AsyncClient(transport=ASGITransport(app=app_a), base_url="http://inst-a") as ca:
             r5 = await ca.post("/api/v1/auth/login")
             assert r5.status_code == 503
@@ -283,7 +294,9 @@ async def test_critical5_arc_outbox_concurrency_and_crash_recovery(tmp_path: Pat
         assert len(executed_actions) == 1
         assert len(r1["dispatched"]) + len(r2["dispatched"]) == 1
 
-        # 3. Crash recovery test: crash AFTER side effect persisted in idempotency ledger BEFORE outbox marked dispatched
+        # 3. Real uncertain crash window test:
+        # Process crashes AFTER external firewall action succeeds and BEFORE PostgreSQL commits completion.
+        # NO manual IdempotencyRecordModel seeding—recovery uses independent target-state verification!
         oid2 = await outbox_repo.enqueue(
             tenant_id="t1",
             aggregate_type="arc_containment",
@@ -292,21 +305,44 @@ async def test_critical5_arc_outbox_concurrency_and_crash_recovery(tmp_path: Pat
             payload={"sensor_id": "sen-100"},
             idempotency_key="arc:stage2:t1:sen-100:1",
         )
-        # Simulate worker claiming then recording external execution key, then crashing while status='processing'
-        claimed = await outbox_repo.claim_pending_batch("crashed-worker", limit=5)
-        assert len(claimed) == 1
-        from backend.database.postgres.models import IdempotencyRecordModel, OutboxEventModel
+
+        firewall_state = {"applied": set(), "exec_calls": 0}
+
+        async def idempotent_firewall_executor(evt):
+            firewall_state["exec_calls"] += 1
+            firewall_state["applied"].add(evt["aggregate_id"])
+            return {"blocked": True, "idempotency_key": evt.get("exec_idempotency_key")}
+
+        async def verify_firewall_state(evt, exec_key):
+            if evt["aggregate_id"] in firewall_state["applied"]:
+                return {"already_blocked": True, "sensor_id": evt["aggregate_id"]}
+            return None
+
+        crashed_dispatcher = OutboxDispatcher(worker_id="crashed-worker")
+
+        async def _crash_before_commit(*args, **kwargs):
+            raise RuntimeError("Simulated worker crash after external firewall block, before Postgres commit!")
+
+        crashed_dispatcher._record_executed_and_complete = _crash_before_commit
+        res_crash = await crashed_dispatcher.dispatch_once(idempotent_firewall_executor, reclaim_stale_seconds=None)
+        assert res_crash["failed"] == [oid2]
+        assert firewall_state["exec_calls"] == 1
+        assert "sen-100" in firewall_state["applied"]
+
+        # Simulate stale processing lock left behind after crash
+        from backend.database.postgres.models import OutboxEventModel
         async with PostgresManager.session() as sess:
-            sess.add(IdempotencyRecordModel(key="outbox_exec:arc:stage2:t1:sen-100:1", tenant_id="t1", timestamp=time.time(), created_at=time.time()))
             obj = await sess.get(OutboxEventModel, oid2)
-            obj.claimed_at = time.time() - 120.0  # stale
+            obj.status = "processing"
+            obj.claimed_at = time.time() - 120.0
             await sess.commit()
 
-        executed_actions.clear()
-        recovery = await OutboxDispatcher("worker-recovery").dispatch_once(firewall_executor, reclaim_stale_seconds=30.0)
+        # Recovery worker runs reclaim + independent external state verification -> NEVER executes firewall action twice!
+        recovery_dispatcher = OutboxDispatcher(worker_id="worker-recovery", state_verifier=verify_firewall_state)
+        recovery = await recovery_dispatcher.dispatch_once(idempotent_firewall_executor, reclaim_stale_seconds=30.0)
         assert recovery["reclaimed"] == 1
         assert recovery["deduplicated"] == [oid2]
-        assert executed_actions == []  # Firewall action MUST NOT run twice!
+        assert firewall_state["exec_calls"] == 1  # External firewall execution count remained strictly 1!
     finally:
         await PostgresManager.close()
 
@@ -365,6 +401,29 @@ async def test_critical6_evidence_integrity_permissions_and_reconciler(tmp_path:
         report = await reconciler.reconcile_evidence("t-evi")
         assert report["healthy"] is False
         assert "t-evi/orphan/ghost.pcap" in report["orphaned_objects"]
+
+        # Tamper-evident cryptographic audit verification in reconciler (recomputes SHA-256 + HMAC, not just links)
+        from backend.self_defense.audit_ledger import CryptographicallySealedAuditLedger
+        from backend.database.postgres.models import AuditLogModel
+
+        ledger = CryptographicallySealedAuditLedger(signing_key="stage5-reconciler-test-key-32-chars!!")
+        rec = await ledger.append_entry(
+            action="EVIDENCE_SEAL",
+            resource_type="evidence",
+            resource_id=evi.evidence_id,
+            tenant_id="t-evi",
+        )
+        # Mutate action field in DB without altering sequence_number or prev_hash
+        async with PostgresManager.session() as sess:
+            row = await sess.get(AuditLogModel, rec.entry_id)
+            row.action = "TAMPERED_ACTION"
+            await sess.commit()
+
+        from backend.self_defense import audit_ledger as audit_ledger_mod
+        monkeypatch.setattr(audit_ledger_mod.audit_ledger, "signing_key", ledger.signing_key)
+        audit_check = await reconciler.verify_audit_chain()
+        assert audit_check["chain_intact"] is False
+        assert audit_check["tamper_detected"] is True
     finally:
         await MinioManager.close()
         await PostgresManager.close()

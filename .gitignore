@@ -39,7 +39,8 @@ training/system/
 *.7z
 
 # Trained AI Models & Binary Serialized Artifacts
-models/
+/models/
+!backend/database/postgres/models/
 *.pkl
 *.joblib
 

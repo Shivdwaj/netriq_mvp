@@ -90,6 +90,26 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             for _ in range(num_to_pop):
                 self._cache.popitem(last=False)
 
+    @staticmethod
+    def _is_auth_fail_closed() -> bool:
+        return os.getenv(
+            "RATE_LIMIT_AUTH_FAIL_CLOSED",
+            "true" if os.getenv("ENVIRONMENT", "development").lower() in ("production", "prod") else "false",
+        ).lower() in ("true", "1", "yes")
+
+    @staticmethod
+    def _rate_limit_unavailable_response(path: str) -> JSONResponse:
+        logger.critical(
+            f"[RateLimit] FAIL-CLOSED: Shared rate-limit stores unavailable for auth route {path}."
+        )
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={
+                "error": "AuthRateLimitUnavailable",
+                "message": "Authentication rate-limit verification unavailable; failing closed.",
+            },
+        )
+
     async def dispatch(self, request: Request, call_next):
         client_ip = self._get_client_ip(request)
         path = request.url.path
@@ -103,26 +123,29 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         now = time.time()
 
         try:
-            from backend.database.redis_store import RedisManager
-            if RedisManager.is_connected():
-                redis_res = await RedisManager.incr_window(f"rl:{cache_key}", window)
-                if redis_res is not None:
-                    count, retry_after = redis_res
-                    if count > limit:
-                        logger.warning(
-                            f"[RateLimit] Redis rate limit exceeded for {client_ip} on [{bucket}] {path} "
-                            f"({count}/{limit}). Retry-After: {retry_after}s"
-                        )
-                        return JSONResponse(
-                            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                            content={
-                                "error": "TooManyRequests",
-                                "message": f"Rate limit exceeded for {bucket} tier. Try again in {retry_after} seconds.",
-                                "retry_after": retry_after
-                            },
-                            headers={"Retry-After": str(retry_after)}
-                        )
-                    return await call_next(request)
+            try:
+                from backend.database.redis_store import RedisManager
+                if RedisManager.is_connected():
+                    redis_res = await RedisManager.incr_window(f"rl:{cache_key}", window)
+                    if redis_res is not None:
+                        count, retry_after = redis_res
+                        if count > limit:
+                            logger.warning(
+                                f"[RateLimit] Redis rate limit exceeded for {client_ip} on [{bucket}] {path} "
+                                f"({count}/{limit}). Retry-After: {retry_after}s"
+                            )
+                            return JSONResponse(
+                                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                                content={
+                                    "error": "TooManyRequests",
+                                    "message": f"Rate limit exceeded for {bucket} tier. Try again in {retry_after} seconds.",
+                                    "retry_after": retry_after
+                                },
+                                headers={"Retry-After": str(retry_after)}
+                            )
+                        return await call_next(request)
+            except Exception as redis_err:
+                logger.warning(f"[RateLimit] Redis evaluation failed ({redis_err}); checking PostgreSQL shared fallback.")
 
             # Shared atomic fallback across backend instances via PostgreSQL
             from backend.database.postgres.connection import PostgresManager
@@ -147,22 +170,8 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
                 return await call_next(request)
 
             # Neither Redis nor PostgreSQL shared store is available.
-            # Security-critical auth endpoints fail closed when configured.
-            auth_fail_closed = os.getenv(
-                "RATE_LIMIT_AUTH_FAIL_CLOSED",
-                "true" if os.getenv("ENVIRONMENT", "development").lower() in ("production", "prod") else "false",
-            ).lower() in ("true", "1", "yes")
-            if bucket == "auth" and auth_fail_closed:
-                logger.critical(
-                    f"[RateLimit] FAIL-CLOSED: Shared rate-limit stores (Redis & PostgreSQL) unavailable for auth route {path}."
-                )
-                return JSONResponse(
-                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                    content={
-                        "error": "AuthRateLimitUnavailable",
-                        "message": "Authentication rate-limit verification unavailable; failing closed.",
-                    },
-                )
+            if bucket == "auth" and self._is_auth_fail_closed():
+                return self._rate_limit_unavailable_response(path)
 
             async with self._lock:
                 if len(self._cache) >= MAX_CACHE_ENTRIES:
@@ -197,7 +206,9 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
 
         except Exception as e:
             logger.error(f"[RateLimit] Error during rate limit evaluation: {e}")
-            # Fail safely: do not crash server, allow request with warning
+            if bucket == "auth" and self._is_auth_fail_closed():
+                return self._rate_limit_unavailable_response(path)
+            # Fail safely for non-auth tiers: do not crash server, allow request with warning
             return await call_next(request)
 
         return await call_next(request)

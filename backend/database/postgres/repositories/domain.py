@@ -12,7 +12,8 @@ import time
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
-from sqlalchemy import or_, select, text, update
+from sqlalchemy import case, or_, select, text, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 
 from backend.database.exceptions import DocumentNotFoundError
@@ -534,14 +535,11 @@ class PostgresOutboxRepository(PostgresBaseRepository):
             if not PostgresManager.is_sqlite():
                 rows = (
                     await sess.execute(
-                        text(
-                            "SELECT id FROM reliability.outbox_events "
-                            "WHERE status = 'pending' "
-                            "ORDER BY created_at ASC "
-                            "LIMIT :limit "
-                            "FOR UPDATE SKIP LOCKED"
-                        ),
-                        {"limit": int(limit)},
+                        select(OutboxEventModel.id)
+                        .where(OutboxEventModel.status == "pending")
+                        .order_by(OutboxEventModel.created_at.asc())
+                        .limit(int(limit))
+                        .with_for_update(skip_locked=True)
                     )
                 ).fetchall()
                 ids = [r[0] for r in rows]
@@ -635,26 +633,21 @@ class PostgresRateLimitRepository(PostgresBaseRepository):
         new_reset = now + float(window_seconds)
         async with PostgresManager.session() as sess:
             if not PostgresManager.is_sqlite():
-                row = (
-                    await sess.execute(
-                        text(
-                            "INSERT INTO reliability.rate_limit_counters (id, bucket_key, count, reset_at) "
-                            "VALUES (:id, :bucket_key, 1, :new_reset) "
-                            "ON CONFLICT (bucket_key) DO UPDATE SET "
-                            "count = CASE WHEN reliability.rate_limit_counters.reset_at <= :now "
-                            "THEN 1 ELSE reliability.rate_limit_counters.count + 1 END, "
-                            "reset_at = CASE WHEN reliability.rate_limit_counters.reset_at <= :now "
-                            "THEN :new_reset ELSE reliability.rate_limit_counters.reset_at END "
-                            "RETURNING count, reset_at"
-                        ),
-                        {
-                            "id": uuid.uuid4().hex,
-                            "bucket_key": bucket_key,
-                            "now": now,
-                            "new_reset": new_reset,
-                        },
-                    )
-                ).fetchone()
+                tbl = RateLimitCounterModel.__table__
+                ins = pg_insert(tbl).values(
+                    id=uuid.uuid4().hex,
+                    bucket_key=bucket_key,
+                    count=1,
+                    reset_at=new_reset,
+                )
+                upsert = ins.on_conflict_do_update(
+                    index_elements=[tbl.c.bucket_key],
+                    set_={
+                        "count": case((tbl.c.reset_at <= now, 1), else_=tbl.c.count + 1),
+                        "reset_at": case((tbl.c.reset_at <= now, new_reset), else_=tbl.c.reset_at),
+                    },
+                ).returning(tbl.c.count, tbl.c.reset_at)
+                row = (await sess.execute(upsert)).fetchone()
                 await sess.commit()
                 cnt = int(row[0])
                 retry_after = max(1, int(float(row[1]) - now))
