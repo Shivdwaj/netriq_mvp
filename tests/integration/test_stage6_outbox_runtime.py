@@ -18,7 +18,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from backend.database.collections import outbox_repo, responses_repo, sensors_repo
+from backend.database.collections import audit_logs_repo, outbox_repo, responses_repo, sensors_repo
 from backend.database.postgres.connection import PostgresManager
 from backend.database.postgres.models import OutboxEventModel
 from backend.main import lifespan
@@ -26,7 +26,7 @@ from backend.response.firewall import GenericRESTFirewallAdapter, NoOpFirewallAd
 from backend.response.quarantine import QuarantineService
 from backend.response.response_engine import ResponseEngine
 from backend.self_defense.containment import ContainmentStorageError
-from backend.self_defense.outbox_worker import ARCOutboxWorker
+from backend.self_defense.outbox_worker import ARCOutboxWorker, validate_production_enforcement_config
 from backend.self_defense.response_controller import AutonomousResponseController
 
 
@@ -205,10 +205,15 @@ async def test_stage6_outbox_fail_closed_by_default_when_postgres_connected(tmp_
                 trust_score=0.2,
                 trigger_reason="Test fail-closed outbox default",
             )
-        # Sensor status must be rolled back to active on fail-closed abort
+        # Sensor status must be rolled back to active on fail-closed abort + compensating audit written
         sensor_row = await sensors_repo.list({"sensor_id": "sen-fc-1", "tenant_id": "t-fc"}, limit=1)
         assert sensor_row[0]["status"] == "active"
         assert sensor_row[0]["is_active"] is True
+        audits = await audit_logs_repo.list({"tenant_id": "t-fc"}, limit=50)
+        assert any(
+            a.get("action") == "CONTAINMENT_QUARANTINE_ROLLED_BACK" and a.get("status") == "COMPENSATED"
+            for a in audits
+        )
     finally:
         await PostgresManager.close()
 
@@ -244,3 +249,240 @@ async def test_stage6_fastapi_lifespan_starts_and_stops_outbox_worker(tmp_path: 
         event_bus._is_closing = False
         await PostgresManager.close()
         get_database_settings.cache_clear()
+
+
+@pytest.mark.asyncio
+async def test_stage6_crash_before_firewall_call_does_not_skip_enforcement(tmp_path: Path):
+    """
+    Adversarial recovery test:
+    If sensor DB status is already 'quarantined' BEFORE external execution, and the worker
+    claims the outbox command but crashes BEFORE calling POST /block, recovery MUST still
+    execute POST /block rather than trusting the pre-outbox sensor DB status.
+    """
+    db_file = tmp_path / "stage6_crash_before.db"
+    await PostgresManager.close()
+    await PostgresManager.connect(f"sqlite+aiosqlite:///{db_file.as_posix()}")
+    await PostgresManager.create_all_tables()
+
+    now = time.time()
+    await sensors_repo.create(
+        {
+            "id": "sen-crash-before",
+            "sensor_id": "sen-crash-before",
+            "tenant_id": "t-cb",
+            "name": "sensor-cb",
+            "status": "quarantined",
+            "is_active": False,
+            "created_at": now,
+            "updated_at": now,
+        }
+    )
+
+    firewall_state = {"blocked": set(), "post_block_calls": 0}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.endswith("/block"):
+            firewall_state["post_block_calls"] += 1
+            body = json.loads(request.content.decode())
+            firewall_state["blocked"].add(body["ip"])
+            return httpx.Response(200, json={"status": "blocked"})
+        if request.method == "GET" and request.url.path.endswith("/status"):
+            return httpx.Response(200, json={"status": "online", "blocked_ips": sorted(firewall_state["blocked"])})
+        return httpx.Response(404)
+
+    fw = GenericRESTFirewallAdapter()
+    await fw.client.aclose()
+    fw.client = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+
+    engine = ResponseEngine()
+    engine.firewall = fw
+
+    pg_outbox = outbox_repo._active_pg_delegate()
+    oid = await pg_outbox.enqueue(
+        tenant_id="t-cb",
+        aggregate_type="arc_containment",
+        aggregate_id="sen-crash-before",
+        event_type="STAGE_1_QUARANTINE",
+        payload={"sensor_id": "sen-crash-before", "target_ip": "10.99.99.9", "reason": "Crash before call"},
+        idempotency_key="arc:stage1:t-cb:sen-crash-before:1",
+    )
+
+    # Simulate worker claiming event (attempts=1, status='processing') and crashing BEFORE calling POST /block
+    claimed = await pg_outbox.claim_pending_batch("dead-worker-pre", limit=1)
+    assert len(claimed) == 1
+    assert claimed[0]["id"] == oid
+    assert firewall_state["post_block_calls"] == 0
+
+    async with PostgresManager.session() as sess:
+        obj = await sess.get(OutboxEventModel, oid)
+        obj.status = "processing"
+        obj.claimed_at = time.time() - 120.0
+        await sess.commit()
+
+    worker = ARCOutboxWorker(worker_id="recovery-worker-pre", poll_interval_seconds=0.1)
+    worker.stale_claim_seconds = 60.0
+    worker._response_engine = engine
+
+    try:
+        res = await worker.run_once()
+        assert res["reclaimed"] == 1
+        assert res["dispatched"] == [oid]
+        assert res["deduplicated"] == []
+        assert firewall_state["post_block_calls"] == 1
+        assert "10.99.99.9" in firewall_state["blocked"]
+    finally:
+        await engine.close()
+        await PostgresManager.close()
+
+
+@pytest.mark.asyncio
+async def test_stage6_stage2_outbox_failure_rolls_back_to_quarantined_with_audit(tmp_path: Path, monkeypatch):
+    """Verify Stage 2 outbox enqueue failure restores sensor to Stage 1 'quarantined' and logs compensating audit."""
+    db_file = tmp_path / "stage6_stage2_rollback.db"
+    await PostgresManager.close()
+    await PostgresManager.connect(f"sqlite+aiosqlite:///{db_file.as_posix()}")
+    await PostgresManager.create_all_tables()
+    monkeypatch.delenv("ARC_REQUIRE_OUTBOX", raising=False)
+
+    now = time.time()
+    await sensors_repo.create(
+        {
+            "id": "sen-s2-rb",
+            "sensor_id": "sen-s2-rb",
+            "tenant_id": "t-rb2",
+            "name": "stage2-rollback-sensor",
+            "status": "active",
+            "is_active": True,
+            "created_at": now,
+            "updated_at": now,
+        }
+    )
+
+    arc = AutonomousResponseController()
+    try:
+        await arc.containment_manager.quarantine_sensor(
+            sensor_id="sen-s2-rb",
+            tenant_id="t-rb2",
+            trust_score=0.25,
+            trigger_reason="Initial Stage 1 collapse",
+        )
+        after_s1 = await sensors_repo.list({"sensor_id": "sen-s2-rb", "tenant_id": "t-rb2"}, limit=1)
+        assert after_s1[0]["status"] == "quarantined"
+
+        from backend.database.postgres.repositories import PostgresOutboxRepository
+
+        async def _fail_enqueue(*args, **kwargs):
+            raise RuntimeError("Stage 2 outbox disk full")
+
+        monkeypatch.setattr(PostgresOutboxRepository, "enqueue", _fail_enqueue)
+
+        with pytest.raises(ContainmentStorageError):
+            await arc.containment_manager.confirm_and_escalate_revocation(
+                sensor_id="sen-s2-rb",
+                tenant_id="t-rb2",
+                confirmation_reason="Confirmed compromise",
+                bypass_trust_recheck=True,
+            )
+
+        restored = await sensors_repo.list({"sensor_id": "sen-s2-rb", "tenant_id": "t-rb2"}, limit=1)
+        assert restored[0]["status"] == "quarantined"
+        assert restored[0]["is_active"] is False
+        assert restored[0]["revoked_at"] is None
+        assert restored[0]["revocation_reason"] is None
+
+        audits = await audit_logs_repo.list({"tenant_id": "t-rb2"}, limit=50)
+        assert any(
+            a.get("action") == "CONTAINMENT_REVOKE_ROLLED_BACK" and a.get("status") == "COMPENSATED"
+            for a in audits
+        )
+    finally:
+        await PostgresManager.close()
+
+
+@pytest.mark.asyncio
+async def test_stage6_strict_status_parsing_for_sdn_and_firewall(monkeypatch):
+    """
+    Verify 'false' / ambiguous / malformed JSON / 500 responses never get coerced into
+    truthy True enforcement confirmation via Python bool('false').
+    """
+    monkeypatch.setenv("QUARANTINE_MODE", "active")
+    monkeypatch.setenv("QUARANTINE_API_URL", "https://sdn.internal/api")
+    monkeypatch.setenv("QUARANTINE_API_KEY", "prod-token")
+    monkeypatch.setenv("FIREWALL_ADAPTER_TYPE", "generic_rest")
+
+    sdn_responses = iter(
+        [
+            httpx.Response(200, json={"isolated": "false"}),
+            httpx.Response(200, json={"isolated": "maybe"}),
+            httpx.Response(200, json={"isolated": 123}),
+            httpx.Response(200, text="<html>502 Bad Gateway</html>"),
+            httpx.Response(500, json={"error": "upstream down"}),
+            httpx.Response(200, json={"isolated": "true"}),
+        ]
+    )
+    q_svc = QuarantineService()
+    await q_svc.client.aclose()
+    q_svc.client = httpx.AsyncClient(transport=httpx.MockTransport(lambda _req: next(sdn_responses)))
+
+    assert await q_svc.is_device_quarantined("10.0.0.5", "aa:bb") is False
+    assert await q_svc.is_device_quarantined("10.0.0.5", "aa:bb") is None
+    assert await q_svc.is_device_quarantined("10.0.0.5", "aa:bb") is None
+    assert await q_svc.is_device_quarantined("10.0.0.5", "aa:bb") is None
+    assert await q_svc.is_device_quarantined("10.0.0.5", "aa:bb") is None
+    assert await q_svc.is_device_quarantined("10.0.0.5", "aa:bb") is True
+    await q_svc.close()
+
+    fw_responses = iter(
+        [
+            httpx.Response(200, json={"blocked": "false"}),
+            httpx.Response(200, json={"blocked": "invalid"}),
+            httpx.Response(200, text="not-json"),
+            httpx.Response(500, json={"error": "fail"}),
+            httpx.Response(200, json={"blocked_ips": ["10.0.0.5"]}),
+        ]
+    )
+    fw = GenericRESTFirewallAdapter()
+    await fw.client.aclose()
+    fw.client = httpx.AsyncClient(transport=httpx.MockTransport(lambda _req: next(fw_responses)))
+
+    assert await fw.is_ip_blocked("10.0.0.5") is False
+    assert await fw.is_ip_blocked("10.0.0.5") is None
+    assert await fw.is_ip_blocked("10.0.0.5") is None
+    assert await fw.is_ip_blocked("10.0.0.5") is None
+    assert await fw.is_ip_blocked("10.0.0.5") is True
+    await fw.close()
+
+
+@pytest.mark.asyncio
+async def test_stage6_production_refuses_noop_and_reports_degraded_health(monkeypatch):
+    """Verify ENVIRONMENT=production rejects NoOp/placeholder defaults and degrades health status."""
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.setenv("FIREWALL_ADAPTER_TYPE", "noop")
+    monkeypatch.setenv("QUARANTINE_MODE", "noop")
+    monkeypatch.delenv("NETRIQ_ALLOW_NOOP_IN_PROD", raising=False)
+
+    cfg = validate_production_enforcement_config()
+    assert cfg["valid"] is False
+    assert any("FIREWALL_ADAPTER_TYPE" in item for item in cfg["issues"])
+    assert any("QUARANTINE_MODE" in item for item in cfg["issues"])
+
+    worker = ARCOutboxWorker(worker_id="prod-guard-worker")
+    with pytest.raises(RuntimeError, match="Refusing to start ARCOutboxWorker"):
+        worker.start()
+
+    from backend.api.health import health_check
+    health = await health_check()
+    assert health["status"] == "degraded"
+    assert health["components"]["outbox_worker"] == "degraded (noop_blocked_in_production)"
+
+    # Explicit valid production endpoints and keys satisfy the guard
+    monkeypatch.setenv("FIREWALL_ADAPTER_TYPE", "generic_rest")
+    monkeypatch.setenv("FIREWALL_API_URL", "https://fw.corp.internal/api/v1")
+    monkeypatch.setenv("FIREWALL_API_KEY", "prod-fw-secret-token")
+    monkeypatch.setenv("QUARANTINE_MODE", "active")
+    monkeypatch.setenv("QUARANTINE_API_URL", "https://sdn.corp.internal/api/isolate")
+    monkeypatch.setenv("QUARANTINE_API_KEY", "prod-sdn-secret-token")
+
+    valid_cfg = validate_production_enforcement_config()
+    assert valid_cfg["valid"] is True
+    assert valid_cfg["issues"] == []

@@ -15,6 +15,33 @@ FIREWALL_API_URL = os.getenv("FIREWALL_API_URL", "https://firewall.local/api/v1"
 FIREWALL_API_KEY = os.getenv("FIREWALL_API_KEY", "secret")
 FIREWALL_FAIL_MODE = os.getenv("FIREWALL_FAIL_MODE", "fail_open").lower()  # Options: fail_open, fail_closed
 
+
+def get_firewall_adapter_type() -> str:
+    """Reads the active firewall adapter type dynamically from environment or module default."""
+    return os.getenv("FIREWALL_ADAPTER_TYPE", FIREWALL_ADAPTER_TYPE).strip().lower()
+
+
+def parse_strict_bool(value: Any) -> Optional[bool]:
+    """
+    Strictly parses boolean status values without conflating non-empty strings
+    like 'false' or '0' with True. Returns None for malformed or ambiguous inputs.
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and not isinstance(value, bool):
+        if value == 1:
+            return True
+        if value == 0:
+            return False
+        return None
+    if isinstance(value, str):
+        norm = value.strip().lower()
+        if norm in ("true", "1", "yes"):
+            return True
+        if norm in ("false", "0", "no"):
+            return False
+    return None
+
 class FirewallAdapter(ABC):
     @abstractmethod
     async def block_ip(self, ip_address: str, reason: str, idempotency_key: Optional[str] = None) -> bool:
@@ -105,11 +132,13 @@ class GenericRESTFirewallAdapter(FirewallAdapter):
     async def is_ip_blocked(self, ip_address: str) -> Optional[bool]:
         try:
             status_data = await self.get_status()
-            if status_data.get("status") == "unreachable":
+            if not isinstance(status_data, dict) or status_data.get("status") == "unreachable":
                 return None
+            if "blocked" in status_data:
+                return parse_strict_bool(status_data["blocked"])
             blocked = status_data.get("blocked_ips")
             if isinstance(blocked, list):
-                return ip_address in blocked
+                return ip_address in [item for item in blocked if isinstance(item, str)]
             return None
         except Exception:
             return None
@@ -150,6 +179,6 @@ class NoOpFirewallAdapter(FirewallAdapter):
 
 def get_firewall_adapter() -> FirewallAdapter:
     """Factory function to instantiate the correct adapter based on config."""
-    if FIREWALL_ADAPTER_TYPE == "generic_rest":
+    if get_firewall_adapter_type() == "generic_rest":
         return GenericRESTFirewallAdapter()
     return NoOpFirewallAdapter()

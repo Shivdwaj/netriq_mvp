@@ -137,6 +137,52 @@ class SensorContainmentManager:
             return self._containment_store.get(key)
         return None
 
+    async def _rollback_sensor_repo(
+        self,
+        repo: Any,
+        sensor_id: str,
+        tenant_id: str,
+        updates: Dict[str, Any],
+    ) -> None:
+        """Restores prior persisted sensor state uniformly when a fail-closed step rolls back."""
+        try:
+            if hasattr(repo, "update_sensor_fields"):
+                await repo.update_sensor_fields(sensor_id, updates, tenant_id=tenant_id)
+            elif hasattr(repo, "collection") and hasattr(repo.collection, "update_one"):
+                await repo.collection.update_one(
+                    {"sensor_id": sensor_id, "tenant_id": tenant_id},
+                    {"$set": updates},
+                )
+            elif hasattr(repo, "update"):
+                await repo.update(
+                    {"sensor_id": sensor_id, "tenant_id": tenant_id},
+                    updates,
+                )
+        except Exception as err:
+            logger.critical(f"[SensorContainment] Compensation rollback error for {sensor_id}: {err}")
+
+    async def _record_compensation_audit(
+        self,
+        action: str,
+        sensor_id: str,
+        tenant_id: str,
+        stage: str,
+        details: Dict[str, Any],
+    ) -> None:
+        """Emits a compensating sealed audit entry when containment persistence/outbox rolls back."""
+        try:
+            await self._audit.append_entry(
+                action=action,
+                resource_type="sensor",
+                resource_id=sensor_id,
+                actor={"component": "AutonomousResponseController", "stage": stage},
+                tenant_id=tenant_id,
+                details=details,
+                status="COMPENSATED",
+            )
+        except Exception as err:
+            logger.critical(f"[SensorContainment] Compensation audit append failed for {sensor_id}: {err}")
+
     # --------------------------------------------------------------------------
     # Stage 1: Immediate Telemetry Quarantine & Session Disconnection
     # --------------------------------------------------------------------------
@@ -278,12 +324,19 @@ class SensorContainmentManager:
                     )
                 except Exception as ob_err:
                     if require_outbox:
-                        try:
-                            rollback_updates = {"status": "active", "is_active": True}
-                            if hasattr(repo, "update_sensor_fields"):
-                                await repo.update_sensor_fields(sensor_id, rollback_updates, tenant_id=tenant_id)
-                        except Exception:
-                            pass
+                        await self._rollback_sensor_repo(
+                            repo,
+                            sensor_id,
+                            tenant_id,
+                            {"status": "active", "is_active": True},
+                        )
+                        await self._record_compensation_audit(
+                            action="CONTAINMENT_QUARANTINE_ROLLED_BACK",
+                            sensor_id=sensor_id,
+                            tenant_id=tenant_id,
+                            stage="STAGE_1_COMPENSATION",
+                            details={"reason": f"Outbox enqueue failed: {ob_err}", "restored_status": "active"},
+                        )
                         raise ContainmentStorageError(f"Outbox enqueue failed for Stage 1 on {sensor_id}: {ob_err}")
                     logger.warning(f"[SensorContainment] Non-fatal outbox enqueue note: {ob_err}")
 
@@ -448,6 +501,24 @@ class SensorContainmentManager:
                     )
                 except Exception as ob_err:
                     if require_outbox:
+                        await self._rollback_sensor_repo(
+                            repo,
+                            sensor_id,
+                            tenant_id,
+                            {
+                                "status": "quarantined",
+                                "is_active": False,
+                                "revoked_at": None,
+                                "revocation_reason": None,
+                            },
+                        )
+                        await self._record_compensation_audit(
+                            action="CONTAINMENT_REVOKE_ROLLED_BACK",
+                            sensor_id=sensor_id,
+                            tenant_id=tenant_id,
+                            stage="STAGE_2_COMPENSATION",
+                            details={"reason": f"Outbox enqueue failed: {ob_err}", "restored_status": "quarantined"},
+                        )
                         raise ContainmentStorageError(f"Outbox enqueue failed for Stage 2 on {sensor_id}: {ob_err}")
                     logger.warning(f"[SensorContainment] Non-fatal outbox enqueue note: {ob_err}")
 

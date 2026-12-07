@@ -11,6 +11,7 @@ import httpx
 from httpx import HTTPStatusError, RequestError
 from backend.utils.logger import get_logger
 from backend.response.exceptions import QuarantineFailedError
+from backend.response.firewall import parse_strict_bool
 
 logger = get_logger(__name__)
 
@@ -18,11 +19,18 @@ QUARANTINE_API_URL = os.getenv("QUARANTINE_API_URL", "https://sdn-controller.loc
 QUARANTINE_API_KEY = os.getenv("QUARANTINE_API_KEY", "secret")
 QUARANTINE_MODE = os.getenv("QUARANTINE_MODE", "noop").lower()
 
+
+def get_quarantine_mode() -> str:
+    """Reads active SDN quarantine mode dynamically from environment or module default."""
+    return os.getenv("QUARANTINE_MODE", QUARANTINE_MODE).strip().lower()
+
+
 class QuarantineService:
     def __init__(self):
-        self.base_url = QUARANTINE_API_URL
+        self.base_url = os.getenv("QUARANTINE_API_URL", QUARANTINE_API_URL)
+        resolved_key = os.getenv("QUARANTINE_API_KEY", QUARANTINE_API_KEY)
         self.headers = {
-            "Authorization": f"Bearer {QUARANTINE_API_KEY}",
+            "Authorization": f"Bearer {resolved_key}",
             "Content-Type": "application/json"
         }
         self.timeout = httpx.Timeout(3.0, connect=1.0)
@@ -44,7 +52,7 @@ class QuarantineService:
         """
         Calls the SDN API to move the device to an isolation VLAN.
         """
-        if QUARANTINE_MODE == "noop":
+        if get_quarantine_mode() == "noop":
             if idempotency_key and idempotency_key in self._seen_keys:
                 return True
             if idempotency_key:
@@ -76,18 +84,19 @@ class QuarantineService:
 
     async def is_device_quarantined(self, ip_address: str, mac_address: Optional[str] = None) -> Optional[bool]:
         """Checks SDN controller / local state to verify whether device isolation is active."""
-        if QUARANTINE_MODE == "noop":
+        if get_quarantine_mode() == "noop":
             return self._device_key(ip_address, mac_address) in self._isolated_devices
         try:
             resp = await self.client.get(
                 f"{self.base_url}/status",
                 params={"ip_address": ip_address, "mac_address": mac_address or ""},
             )
-            if resp.is_success:
-                data = resp.json()
-                if "isolated" in data:
-                    return bool(data["isolated"])
-            return None
+            if not resp.is_success:
+                return None
+            data = resp.json()
+            if not isinstance(data, dict) or "isolated" not in data:
+                return None
+            return parse_strict_bool(data["isolated"])
         except Exception:
             return None
 
@@ -95,7 +104,7 @@ class QuarantineService:
         """
         Calls the SDN API to restore the device to its original VLAN.
         """
-        if QUARANTINE_MODE == "noop":
+        if get_quarantine_mode() == "noop":
             self._isolated_devices.discard(self._device_key(ip_address, mac_address))
             logger.info(f"[NoOp Quarantine] MOCK RELEASE issued for IP {ip_address} / MAC {mac_address}")
             return True

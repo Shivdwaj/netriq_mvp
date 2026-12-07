@@ -85,6 +85,13 @@ async def health_check():
     neon_cfg = neon_service.get_public_config()
     spool_status = ClickHouseManager.get_spool_status()
     outbox_status = arc_outbox_worker.get_status()
+    enforcement_cfg = outbox_status.get("enforcement") or {}
+    enforcement_valid = bool(enforcement_cfg.get("valid", True))
+    if not enforcement_valid:
+        overall = "degraded"
+        outbox_component = "degraded (noop_blocked_in_production)"
+    else:
+        outbox_component = "running" if outbox_status["running"] else "stopped"
 
     return {
         "status": overall,
@@ -96,7 +103,12 @@ async def health_check():
             "clickhouse": "online" if ch_ok else "degraded/offline",
             "analytics_spool_pending": spool_status["pending_batches"],
             "analytics_spool_saturated": spool_status["saturated"],
-            "outbox_worker": "running" if outbox_status["running"] else "stopped",
+            "outbox_worker": outbox_component,
+            "enforcement_mode": (
+                f"{enforcement_cfg.get('firewall_adapter_type', 'unknown')}/"
+                f"{enforcement_cfg.get('quarantine_mode', 'unknown')}"
+                + ("" if enforcement_valid else " (blocked_in_production)")
+            ),
             "minio": "online" if minio_ok else "offline",
             "redis": "online" if redis_ok else "inactive",
             "neon_branch": neon_cfg.get("branch") or "unconfigured",

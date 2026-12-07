@@ -15,14 +15,59 @@ import os
 import signal
 import time
 import uuid
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
-from backend.database.collections import responses_repo, sensors_repo
+from backend.database.collections import responses_repo
 from backend.database.postgres.connection import PostgresManager
+from backend.response.firewall import get_firewall_adapter_type
+from backend.response.quarantine import get_quarantine_mode
 from backend.self_defense.outbox_dispatcher import OutboxDispatcher
 from backend.utils.logger import get_logger
 
 logger = get_logger(__name__)
+
+_PLACEHOLDER_SECRETS = {"", "secret", "secret_key", "changeme", "default", "placeholder"}
+_PLACEHOLDER_HOSTS = ("firewall.local", "sdn-controller.local", "localhost", "127.0.0.1")
+
+
+def validate_production_enforcement_config() -> Dict[str, Any]:
+    """
+    Ensures production deployments never silently simulate containment using
+    NoOp adapters or placeholder endpoints/secrets unless explicitly overridden
+    for isolated drill testing via NETRIQ_ALLOW_NOOP_IN_PROD=true.
+    """
+    env = os.getenv("ENVIRONMENT", "development").strip().lower()
+    is_prod = env in ("production", "prod")
+    allow_noop = os.getenv("NETRIQ_ALLOW_NOOP_IN_PROD", "false").strip().lower() in ("true", "1", "yes")
+
+    fw_type = get_firewall_adapter_type()
+    fw_key = os.getenv("FIREWALL_API_KEY", "").strip()
+    fw_url = os.getenv("FIREWALL_API_URL", "").strip().lower()
+    q_mode = get_quarantine_mode()
+    q_key = os.getenv("QUARANTINE_API_KEY", "").strip()
+    q_url = os.getenv("QUARANTINE_API_URL", "").strip().lower()
+
+    issues: List[str] = []
+    if is_prod and not allow_noop:
+        if fw_type != "generic_rest":
+            issues.append(f"FIREWALL_ADAPTER_TYPE={fw_type!r} (expected 'generic_rest')")
+        elif fw_key.lower() in _PLACEHOLDER_SECRETS or not fw_url or any(h in fw_url for h in _PLACEHOLDER_HOSTS):
+            issues.append("FIREWALL_API_URL/FIREWALL_API_KEY uses empty or placeholder production value")
+
+        if q_mode != "active":
+            issues.append(f"QUARANTINE_MODE={q_mode!r} (expected 'active')")
+        elif q_key.lower() in _PLACEHOLDER_SECRETS or not q_url or any(h in q_url for h in _PLACEHOLDER_HOSTS):
+            issues.append("QUARANTINE_API_URL/QUARANTINE_API_KEY uses empty or placeholder production value")
+
+    return {
+        "environment": env,
+        "is_production": is_prod,
+        "allow_noop_override": allow_noop,
+        "firewall_adapter_type": fw_type,
+        "quarantine_mode": q_mode,
+        "valid": len(issues) == 0,
+        "issues": issues,
+    }
 
 
 class ARCOutboxWorker:
@@ -69,13 +114,16 @@ class ARCOutboxWorker:
             "cycles": self._cycles,
             "dispatched_total": self._dispatched_total,
             "deduplicated_total": self._deduplicated_total,
+            "enforcement": validate_production_enforcement_config(),
         }
 
     async def verify_external_state(self, event: Dict[str, Any], exec_key: str) -> Optional[Dict[str, Any]]:
         """
-        Independently inspects target adapters (FirewallAdapter, QuarantineService,
-        and recorded response history) to verify whether an action was already enforced
-        before crashing prior to PostgreSQL commit.
+        Independently verifies whether an external enforcement action already completed
+        prior to a worker crash before PostgreSQL commit:
+        1. Explicit execution proof in the responses ledger (`exec_idempotency_key`), OR
+        2. Authoritative live external firewall / SDN status query.
+        Never trusts pre-outbox sensor DB states (`quarantined`/`revoked`) as proof of execution.
         """
         engine = self._get_engine()
         tenant_id = str(event.get("tenant_id") or "default")
@@ -106,22 +154,6 @@ class ARCOutboxWorker:
             isolated = await engine.quarantine.is_device_quarantined(str(target_ip or ""), target_mac)
             if isolated is True and (event_type == "QUARANTINE_DEVICE" or attempts > 1):
                 return {"source": "quarantine_service", "ip": target_ip, "mac": target_mac, "isolated": True}
-
-        # 4. On crash recovery (attempts > 1) for pure sensor containment without host IP/MAC,
-        # verify sensor status & active state directly in sensors_repo.
-        if attempts > 1 and event_type in ("STAGE_1_QUARANTINE", "STAGE_2_REVOKE"):
-            sensor_id = str(payload.get("sensor_id") or event.get("aggregate_id") or "")
-            expected_status = "revoked" if event_type == "STAGE_2_REVOKE" else ("quarantined", "revoked")
-            rows = await sensors_repo.list(
-                filter_query={"sensor_id": sensor_id, "tenant_id": tenant_id},
-                limit=1,
-            )
-            if rows:
-                s = rows[0]
-                if event_type == "STAGE_2_REVOKE" and s.get("status") == "revoked" and s.get("is_active") is False:
-                    return {"source": "sensors_repo", "sensor_id": sensor_id, "status": "revoked"}
-                if event_type == "STAGE_1_QUARANTINE" and s.get("status") in expected_status and s.get("is_active") is False:
-                    return {"source": "sensors_repo", "sensor_id": sensor_id, "status": s.get("status")}
 
         return None
 
@@ -223,7 +255,15 @@ class ARCOutboxWorker:
         logger.info(f"[ARCOutboxWorker] Background outbox loop stopped (worker_id={self.worker_id}).")
 
     def start(self, response_engine: Optional[Any] = None) -> None:
-        """Starts the non-blocking background outbox consumer task."""
+        """Starts the non-blocking background outbox consumer task after checking enforcement config."""
+        cfg = validate_production_enforcement_config()
+        if not cfg["valid"]:
+            msg = (
+                "Refusing to start ARCOutboxWorker in production with NoOp or placeholder "
+                f"enforcement config: {'; '.join(cfg['issues'])}"
+            )
+            logger.critical(f"[ARCOutboxWorker] {msg}")
+            raise RuntimeError(msg)
         if response_engine is not None:
             self._response_engine = response_engine
             self._owns_engine = False
@@ -261,6 +301,13 @@ async def _run_standalone() -> None:
     await PostgresManager.connect()
     if not PostgresManager.is_connected():
         raise RuntimeError("Standalone ARC Outbox Worker requires PostgreSQL DATABASE_URL.")
+
+    cfg = validate_production_enforcement_config()
+    if not cfg["valid"]:
+        raise RuntimeError(
+            "Standalone ARC Outbox Worker refused production start with NoOp/placeholder "
+            f"enforcement config: {'; '.join(cfg['issues'])}"
+        )
 
     worker = ARCOutboxWorker()
     stop_event = asyncio.Event()
