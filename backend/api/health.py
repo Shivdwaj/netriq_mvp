@@ -81,8 +81,10 @@ async def health_check():
             pass
 
     from backend.services.neon_service import neon_service
+    from backend.self_defense.outbox_worker import arc_outbox_worker
     neon_cfg = neon_service.get_public_config()
     spool_status = ClickHouseManager.get_spool_status()
+    outbox_status = arc_outbox_worker.get_status()
 
     return {
         "status": overall,
@@ -94,6 +96,7 @@ async def health_check():
             "clickhouse": "online" if ch_ok else "degraded/offline",
             "analytics_spool_pending": spool_status["pending_batches"],
             "analytics_spool_saturated": spool_status["saturated"],
+            "outbox_worker": "running" if outbox_status["running"] else "stopped",
             "minio": "online" if minio_ok else "offline",
             "redis": "online" if redis_ok else "inactive",
             "neon_branch": neon_cfg.get("branch") or "unconfigured",

@@ -2,7 +2,7 @@ import os
 from abc import ABC, abstractmethod
 import httpx
 from httpx import HTTPStatusError, RequestError
-from typing import Dict, Any
+from typing import Dict, Any, Optional
 
 from backend.utils.logger import get_logger
 from backend.response.exceptions import FirewallUnreachableError, FirewallApiError
@@ -17,7 +17,7 @@ FIREWALL_FAIL_MODE = os.getenv("FIREWALL_FAIL_MODE", "fail_open").lower()  # Opt
 
 class FirewallAdapter(ABC):
     @abstractmethod
-    async def block_ip(self, ip_address: str, reason: str) -> bool:
+    async def block_ip(self, ip_address: str, reason: str, idempotency_key: Optional[str] = None) -> bool:
         """Issues a block command to the external firewall."""
         pass
     
@@ -30,6 +30,10 @@ class FirewallAdapter(ABC):
     async def get_status(self) -> Dict[str, Any]:
         """Checks the health and status of the external firewall."""
         pass
+
+    async def is_ip_blocked(self, ip_address: str) -> Optional[bool]:
+        """Verifies whether `ip_address` is currently blocked on the target firewall."""
+        return None
 
     async def close(self):
         """Cleanup resources."""
@@ -52,12 +56,16 @@ class GenericRESTFirewallAdapter(FirewallAdapter):
         # httpx AsyncClient handles connection pooling for us
         self.client = httpx.AsyncClient(headers=self.headers, timeout=self.timeout)
 
-    async def block_ip(self, ip_address: str, reason: str) -> bool:
+    async def block_ip(self, ip_address: str, reason: str, idempotency_key: Optional[str] = None) -> bool:
         url = f"{self.base_url}/block"
-        payload = {"ip": ip_address, "reason": reason}
+        payload: Dict[str, Any] = {"ip": ip_address, "reason": reason}
+        headers = dict(self.headers)
+        if idempotency_key:
+            payload["idempotency_key"] = idempotency_key
+            headers["Idempotency-Key"] = idempotency_key
         
         try:
-            response = await self.client.post(url, json=payload)
+            response = await self.client.post(url, json=payload, headers=headers)
             response.raise_for_status()
             logger.info(f"Firewall block command successful for IP: {ip_address}")
             return True
@@ -93,7 +101,19 @@ class GenericRESTFirewallAdapter(FirewallAdapter):
         except Exception as e:
             logger.warning(f"Firewall status check failed: {e}")
             return {"status": "unreachable"}
-            
+
+    async def is_ip_blocked(self, ip_address: str) -> Optional[bool]:
+        try:
+            status_data = await self.get_status()
+            if status_data.get("status") == "unreachable":
+                return None
+            blocked = status_data.get("blocked_ips")
+            if isinstance(blocked, list):
+                return ip_address in blocked
+            return None
+        except Exception:
+            return None
+
     async def close(self):
         await self.client.aclose()
 
@@ -103,16 +123,30 @@ class NoOpFirewallAdapter(FirewallAdapter):
     Mock adapter for local development and testing. 
     Does not make actual network requests.
     """
-    async def block_ip(self, ip_address: str, reason: str) -> bool:
+    def __init__(self):
+        self._blocked_ips: set[str] = set()
+        self._seen_keys: set[str] = set()
+
+    async def block_ip(self, ip_address: str, reason: str, idempotency_key: Optional[str] = None) -> bool:
+        if idempotency_key and idempotency_key in self._seen_keys:
+            logger.info(f"[NoOp Firewall] Idempotent skip for key={idempotency_key} IP={ip_address}")
+            return True
+        if idempotency_key:
+            self._seen_keys.add(idempotency_key)
+        self._blocked_ips.add(ip_address)
         logger.info(f"[NoOp Firewall] MOCK BLOCK issued for IP {ip_address} (Reason: {reason})")
         return True
         
     async def unblock_ip(self, ip_address: str) -> bool:
+        self._blocked_ips.discard(ip_address)
         logger.info(f"[NoOp Firewall] MOCK UNBLOCK issued for IP {ip_address}")
         return True
         
     async def get_status(self) -> Dict[str, Any]:
-        return {"status": "online", "mode": "noop"}
+        return {"status": "online", "mode": "noop", "blocked_ips": sorted(self._blocked_ips)}
+
+    async def is_ip_blocked(self, ip_address: str) -> Optional[bool]:
+        return ip_address in self._blocked_ips
 
 def get_firewall_adapter() -> FirewallAdapter:
     """Factory function to instantiate the correct adapter based on config."""

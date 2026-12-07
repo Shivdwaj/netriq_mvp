@@ -80,10 +80,16 @@ async def lifespan(app: FastAPI):
     await AuthService().seed_initial_users()
     app.state.response_engine = ResponseEngine()  # init AFTER DB is ready
 
+    # Start Stage 6 ARC Durable Outbox Worker when PostgreSQL is active
+    from backend.self_defense.outbox_worker import arc_outbox_worker
+    if PostgresManager.is_connected() and os.getenv("ARC_OUTBOX_WORKER_ENABLED", "true").lower() in ("true", "1", "yes"):
+        arc_outbox_worker.start(response_engine=app.state.response_engine)
+
     # Engage Layer 4 Correlation Engine on EventBus
     try:
         from backend.pipeline import event_bus
         from backend.services.correlation_service import correlation_engine
+        event_bus._is_closing = False
         event_bus.subscribe(correlation_engine.process_event)
         logger.info("[Startup] Layer 4 Security Intelligence Correlator subscribed to EventBus.")
     except Exception as corr_err:
@@ -107,6 +113,11 @@ async def lifespan(app: FastAPI):
     try:
         from backend.pipeline import event_bus
         await event_bus.shutdown()
+    except Exception:
+        pass
+    try:
+        from backend.self_defense.outbox_worker import arc_outbox_worker
+        await arc_outbox_worker.stop()
     except Exception:
         pass
     await DatabaseManager.close_db()

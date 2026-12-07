@@ -254,24 +254,38 @@ class SensorContainmentManager:
                     pass
                 raise ContainmentAuditError(f"Audit append failed during quarantine of sensor {sensor_id}: {ae}")
 
-            # 4. Transactional Outbox record when PostgreSQL is active
-            require_outbox = os.getenv("ARC_REQUIRE_OUTBOX", "false").lower() in ("true", "1", "yes")
-            try:
-                from backend.database.postgres.connection import PostgresManager
-                if PostgresManager.is_connected():
+            # 4. Transactional Outbox record when PostgreSQL is active (fail-closed by default)
+            from backend.database.postgres.connection import PostgresManager
+            if PostgresManager.is_connected():
+                require_outbox = os.getenv("ARC_REQUIRE_OUTBOX", "true").lower() in ("true", "1", "yes")
+                outbox_payload = {
+                    "sensor_id": sensor_id,
+                    "trust_score": trust_score,
+                    "reason": trigger_reason,
+                }
+                for key_name in ("target_ip", "target_mac", "ip", "mac"):
+                    if key_name in details:
+                        outbox_payload[key_name] = details[key_name]
+                try:
                     from backend.database.collections import outbox_repo
                     await outbox_repo._active_pg_delegate().enqueue(
                         tenant_id=tenant_id,
                         aggregate_type="arc_containment",
                         aggregate_id=sensor_id,
                         event_type="STAGE_1_QUARANTINE",
-                        payload={"sensor_id": sensor_id, "trust_score": trust_score, "reason": trigger_reason},
+                        payload=outbox_payload,
                         idempotency_key=f"arc:stage1:{tenant_id}:{sensor_id}:{int(now)}",
                     )
-            except Exception as ob_err:
-                if require_outbox:
-                    raise ContainmentStorageError(f"Outbox enqueue failed for Stage 1 on {sensor_id}: {ob_err}")
-                logger.warning(f"[SensorContainment] Non-fatal outbox enqueue note: {ob_err}")
+                except Exception as ob_err:
+                    if require_outbox:
+                        try:
+                            rollback_updates = {"status": "active", "is_active": True}
+                            if hasattr(repo, "update_sensor_fields"):
+                                await repo.update_sensor_fields(sensor_id, rollback_updates, tenant_id=tenant_id)
+                        except Exception:
+                            pass
+                        raise ContainmentStorageError(f"Outbox enqueue failed for Stage 1 on {sensor_id}: {ob_err}")
+                    logger.warning(f"[SensorContainment] Non-fatal outbox enqueue note: {ob_err}")
 
             # 5. Commit into in-memory store
             record = ContainmentRecord(
@@ -411,24 +425,31 @@ class SensorContainmentManager:
                 logger.critical(f"[SensorContainment] FAIL-CLOSED: Audit append failed for Stage 2 on {sensor_id}: {ae}")
                 raise ContainmentAuditError(f"Audit append failed during revocation of sensor {sensor_id}: {ae}")
 
-            # 5. Transactional Outbox record when PostgreSQL is active
-            require_outbox = os.getenv("ARC_REQUIRE_OUTBOX", "false").lower() in ("true", "1", "yes")
-            try:
-                from backend.database.postgres.connection import PostgresManager
-                if PostgresManager.is_connected():
+            # 5. Transactional Outbox record when PostgreSQL is active (fail-closed by default)
+            from backend.database.postgres.connection import PostgresManager
+            if PostgresManager.is_connected():
+                require_outbox = os.getenv("ARC_REQUIRE_OUTBOX", "true").lower() in ("true", "1", "yes")
+                outbox_payload = {
+                    "sensor_id": sensor_id,
+                    "confirmation_reason": confirmation_reason,
+                }
+                for key_name in ("target_ip", "target_mac", "ip", "mac"):
+                    if key_name in details:
+                        outbox_payload[key_name] = details[key_name]
+                try:
                     from backend.database.collections import outbox_repo
                     await outbox_repo._active_pg_delegate().enqueue(
                         tenant_id=tenant_id,
                         aggregate_type="arc_containment",
                         aggregate_id=sensor_id,
                         event_type="STAGE_2_REVOKE",
-                        payload={"sensor_id": sensor_id, "confirmation_reason": confirmation_reason},
+                        payload=outbox_payload,
                         idempotency_key=f"arc:stage2:{tenant_id}:{sensor_id}:{int(now_stage2)}",
                     )
-            except Exception as ob_err:
-                if require_outbox:
-                    raise ContainmentStorageError(f"Outbox enqueue failed for Stage 2 on {sensor_id}: {ob_err}")
-                logger.warning(f"[SensorContainment] Non-fatal outbox enqueue note: {ob_err}")
+                except Exception as ob_err:
+                    if require_outbox:
+                        raise ContainmentStorageError(f"Outbox enqueue failed for Stage 2 on {sensor_id}: {ob_err}")
+                    logger.warning(f"[SensorContainment] Non-fatal outbox enqueue note: {ob_err}")
 
             # 6. Transition in-memory record to REVOKED
             record = current or ContainmentRecord(

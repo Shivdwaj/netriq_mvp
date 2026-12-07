@@ -6,6 +6,7 @@ keep running normally while the threat is isolated on the switch level.
 """
 
 import os
+from typing import Any, Dict, Optional
 import httpx
 from httpx import HTTPStatusError, RequestError
 from backend.utils.logger import get_logger
@@ -26,25 +27,46 @@ class QuarantineService:
         }
         self.timeout = httpx.Timeout(3.0, connect=1.0)
         self.client = httpx.AsyncClient(headers=self.headers, timeout=self.timeout)
+        self._isolated_devices: set[str] = set()
+        self._seen_keys: set[str] = set()
 
-    async def quarantine_device(self, ip_address: str, mac_address: str, reason: str) -> bool:
+    @staticmethod
+    def _device_key(ip_address: str, mac_address: Optional[str]) -> str:
+        return f"{ip_address or ''}|{(mac_address or '').upper()}"
+
+    async def quarantine_device(
+        self,
+        ip_address: str,
+        mac_address: str,
+        reason: str,
+        idempotency_key: Optional[str] = None,
+    ) -> bool:
         """
         Calls the SDN API to move the device to an isolation VLAN.
         """
         if QUARANTINE_MODE == "noop":
+            if idempotency_key and idempotency_key in self._seen_keys:
+                return True
+            if idempotency_key:
+                self._seen_keys.add(idempotency_key)
+            self._isolated_devices.add(self._device_key(ip_address, mac_address))
             logger.info(f"[NoOp Quarantine] MOCK ISOLATE issued for IP {ip_address} / MAC {mac_address} (Reason: {reason})")
             return True
 
         url = f"{self.base_url}/isolate"
-        payload = {
+        payload: Dict[str, Any] = {
             "ip_address": ip_address,
             "mac_address": mac_address,
             "reason": reason,
             "vlan": "ISOLATION_VLAN"
         }
+        headers = dict(self.headers)
+        if idempotency_key:
+            payload["idempotency_key"] = idempotency_key
+            headers["Idempotency-Key"] = idempotency_key
         
         try:
-            response = await self.client.post(url, json=payload)
+            response = await self.client.post(url, json=payload, headers=headers)
             response.raise_for_status()
             logger.critical(f"SUCCESS: Device {ip_address} ({mac_address}) quarantined to isolation VLAN.")
             return True
@@ -52,11 +74,29 @@ class QuarantineService:
             logger.error(f"SDN API failed during quarantine for {ip_address}: {e}")
             raise QuarantineFailedError(f"Failed to quarantine device {ip_address}") from e
 
+    async def is_device_quarantined(self, ip_address: str, mac_address: Optional[str] = None) -> Optional[bool]:
+        """Checks SDN controller / local state to verify whether device isolation is active."""
+        if QUARANTINE_MODE == "noop":
+            return self._device_key(ip_address, mac_address) in self._isolated_devices
+        try:
+            resp = await self.client.get(
+                f"{self.base_url}/status",
+                params={"ip_address": ip_address, "mac_address": mac_address or ""},
+            )
+            if resp.is_success:
+                data = resp.json()
+                if "isolated" in data:
+                    return bool(data["isolated"])
+            return None
+        except Exception:
+            return None
+
     async def release_device(self, ip_address: str, mac_address: str) -> bool:
         """
         Calls the SDN API to restore the device to its original VLAN.
         """
         if QUARANTINE_MODE == "noop":
+            self._isolated_devices.discard(self._device_key(ip_address, mac_address))
             logger.info(f"[NoOp Quarantine] MOCK RELEASE issued for IP {ip_address} / MAC {mac_address}")
             return True
 

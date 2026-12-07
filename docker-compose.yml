@@ -112,6 +112,30 @@ services:
     networks:
       - netriq-network
 
+  outbox-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    container_name: netriq-outbox-worker
+    restart: unless-stopped
+    command: ["python", "-m", "backend.self_defense.outbox_worker"]
+    environment:
+      - ENVIRONMENT=${ENVIRONMENT:-production}
+      - DATABASE_URL=${DATABASE_URL:?DATABASE_URL (Neon or Postgres) must be configured}
+      - DATABASE_DIRECT_URL=${DATABASE_DIRECT_URL:-}
+      - ARC_REQUIRE_OUTBOX=true
+      - ARC_OUTBOX_POLL_INTERVAL_SEC=${ARC_OUTBOX_POLL_INTERVAL_SEC:-2.0}
+      - FIREWALL_ADAPTER_TYPE=${FIREWALL_ADAPTER_TYPE:-noop}
+      - FIREWALL_API_URL=${FIREWALL_API_URL:-https://firewall.local/api/v1}
+      - FIREWALL_API_KEY=${FIREWALL_API_KEY:-secret_key}
+      - QUARANTINE_MODE=${QUARANTINE_MODE:-noop}
+      - QUARANTINE_API_URL=${QUARANTINE_API_URL:-https://sdn-controller.local/api/isolate}
+      - QUARANTINE_API_KEY=${QUARANTINE_API_KEY:-secret_key}
+      - NETRIQ_AUDIT_SIGNING_KEY=${NETRIQ_AUDIT_SIGNING_KEY:?NETRIQ_AUDIT_SIGNING_KEY must be provided}
+      - NETRIQ_PIPELINE_MASTER_SECRET=${NETRIQ_PIPELINE_MASTER_SECRET:?NETRIQ_PIPELINE_MASTER_SECRET must be provided}
+    networks:
+      - netriq-network
+
   frontend:
     build:
       context: .
