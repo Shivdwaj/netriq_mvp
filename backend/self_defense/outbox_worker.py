@@ -294,9 +294,18 @@ class ARCOutboxWorker:
             raw_events = payload.get("events") or []
             published = 0
             for raw_ev in raw_events:
-                ok = await event_bus.publish(NormalizedSecurityEvent(**raw_ev))
+                if isinstance(raw_ev, NormalizedSecurityEvent):
+                    ev_obj = raw_ev
+                else:
+                    ev_dict = dict(raw_ev or {})
+                    ev_dict.setdefault("source_ip", "0.0.0.0")
+                    ev_dict.setdefault("destination_ip", "0.0.0.0")
+                    ev_obj = NormalizedSecurityEvent(**ev_dict)
+                ok = await event_bus.publish_and_wait(ev_obj)
                 if not ok:
-                    raise RuntimeError(f"EventBus rejected publication for event {raw_ev.get('event_id')}")
+                    raise RuntimeError(
+                        f"EventBus subscriber failure or timeout for outbox event {ev_obj.event_id}"
+                    )
                 published += 1
             actions_taken["published"] = published
             return actions_taken

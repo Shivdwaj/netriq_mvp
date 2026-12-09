@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from typing import List
 from backend.schemas.user import UserPublic, UserUpdateReq
 from backend.schemas.response import MessageResponse
@@ -10,6 +10,13 @@ from backend.utils.logger import get_logger
 
 logger = get_logger(__name__)
 router = APIRouter(prefix="/users", tags=["users"])
+
+
+def _extract_actor(req: Request) -> str:
+    user = getattr(req.state, "user", None)
+    if isinstance(user, dict):
+        return str(user.get("sub") or user.get("email") or "admin")
+    return "admin"
 
 
 @router.get("", response_model=List[UserPublic], dependencies=[Depends(require_permission(Capabilities.MANAGE_USERS))])
@@ -24,10 +31,11 @@ async def list_users():
 
 
 @router.patch("/{user_id}", response_model=UserPublic, dependencies=[Depends(require_permission(Capabilities.MANAGE_USERS))])
-async def update_user(user_id: str, req: UserUpdateReq):
+async def update_user(user_id: str, body: UserUpdateReq, req: Request):
     """Partially updates a user's profile fields. Admin only."""
     try:
-        updated = await user_service.update_user(user_id, req.model_dump(exclude_unset=True))
+        actor = _extract_actor(req)
+        updated = await user_service.update_user(user_id, body.model_dump(exclude_unset=True), actor=actor)
         return UserPublic(**updated)
     except DocumentNotFoundError as e:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
@@ -37,13 +45,14 @@ async def update_user(user_id: str, req: UserUpdateReq):
 
 
 @router.patch("/{user_id}/deactivate", response_model=MessageResponse, dependencies=[Depends(require_permission(Capabilities.MANAGE_USERS))])
-async def deactivate_user(user_id: str):
+async def deactivate_user(user_id: str, req: Request):
     """
     Soft-deactivates a user account, revoking all active sessions.
     Preferred over hard-delete to preserve the audit trail. Admin only.
     """
     try:
-        success = await user_service.deactivate_user(user_id)
+        actor = _extract_actor(req)
+        success = await user_service.deactivate_user(user_id, actor=actor)
         return MessageResponse(message=f"User {user_id} deactivated and sessions revoked.", success=success)
     except DocumentNotFoundError as e:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
@@ -53,10 +62,11 @@ async def deactivate_user(user_id: str):
 
 
 @router.delete("/{user_id}", response_model=MessageResponse, dependencies=[Depends(require_permission(Capabilities.MANAGE_USERS))])
-async def delete_user(user_id: str):
+async def delete_user(user_id: str, req: Request):
     """Hard-deletes a user record. Irreversible — prefer /deactivate for offboarding. Admin only."""
     try:
-        success = await user_service.delete_user(user_id)
+        actor = _extract_actor(req)
+        success = await user_service.delete_user(user_id, actor=actor)
         return MessageResponse(message=f"User {user_id} permanently deleted.", success=success)
     except DocumentNotFoundError as e:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))

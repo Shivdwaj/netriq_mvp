@@ -25,7 +25,7 @@ from backend.auth.jwt_handler import create_access_token, decode_token
 from backend.auth.password import hash_password
 from backend.auth.roles import Role
 from backend.config.security import get_verified_client_ip, validate_production_secret
-from backend.database.collections import audit_logs_repo, events_repo, idempotency_repo, sensors_repo, users_repo
+from backend.database.collections import audit_logs_repo, events_repo, idempotency_repo, sensors_repo, settings_repo, users_repo
 from backend.database.database import DatabaseManager
 from backend.database.in_memory_db import InMemoryDatabase
 from backend.database.postgres.connection import PostgresManager
@@ -461,3 +461,470 @@ async def test_watchdog_paginated_sweep_audit_pagination_secrets_and_proxy_ip(tm
     wiped_verdict = await ledger.verify_integrity()
     assert wiped_verdict.is_valid is False
     assert wiped_verdict.tamper_type == TamperType.ANCHOR_MISMATCH
+
+
+@pytest.mark.asyncio
+async def test_raw_sensor_ingest_routes_preserve_sequence_on_failure_and_bind_identity(monkeypatch):
+    DatabaseManager.db = InMemoryDatabase()
+    await PostgresManager.close()
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.setenv("NETRIQ_PIPELINE_STRICT_INTEGRITY", "true")
+    monkeypatch.setenv("NETRIQ_PIPELINE_MASTER_SECRET", "prod-pipeline-master-secret-32chars!")
+    monkeypatch.setenv("AUDIT_FAIL_CLOSED", "false")
+
+    from backend.api import events as events_api
+    from backend.api import sensor_ingest as sensor_ingest_api
+
+    events_api._IDEMPOTENCY_CACHE._store.clear()
+    sensor_ingest_api._INGEST_REPLAY_CACHE.clear()
+
+    reg = await central_management_service.register_software_sensor(
+        SensorRegistrationReq(
+            tenant_id="tenant-raw-sec",
+            name="raw-probe",
+            software_type=SensorSoftwareType.SURICATA,
+            software_version="7.0.2",
+            hostname="raw-box",
+            ip_address="10.20.30.40",
+        )
+    )
+
+    def _signed_headers(raw_bytes: bytes, seq: int) -> dict:
+        ts = str(time.time())
+        sig = pipeline_guard.sign_payload(
+            raw_body=raw_bytes,
+            sequence=seq,
+            timestamp_str=ts,
+            tenant_id="tenant-raw-sec",
+            sensor_id=reg.sensor_id,
+        )
+        return {
+            "X-Sensor-Key": reg.api_key,
+            "X-Sensor-Signature": sig,
+            "X-Sensor-Sequence": str(seq),
+            "X-Sensor-Timestamp": ts,
+            "Content-Type": "application/json",
+        }
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        # 1. Spoofed payload sensor_id must be rejected BEFORE PIG advances sequence
+        spoof_body = json.dumps(
+            {
+                "sensor_id": "victim-sensor-999",
+                "event_type": "alert",
+                "src_ip": "192.168.1.5",
+                "dest_ip": "10.0.0.1",
+                "alert": {"signature": "Spoof Test"},
+            }
+        ).encode("utf-8")
+        r_spoof = await client.post(
+            "/api/v1/sensors/suricata/eve",
+            content=spoof_body,
+            headers=_signed_headers(spoof_body, seq=1),
+        )
+        assert r_spoof.status_code == 403
+
+        # 2. Simulate durable event store outage -> must return 503 AND leave sequence=0 uncommitted
+        suricata_body = json.dumps(
+            {
+                "event_id": "evt-raw-fail-then-retry-1",
+                "event_type": "alert",
+                "src_ip": "192.168.1.50",
+                "dest_ip": "10.0.0.8",
+                "alert": {"signature": "ET EXPLOIT Retry Test", "severity": 1},
+            }
+        ).encode("utf-8")
+
+        async def _boom_create(_doc):
+            raise RuntimeError("Simulated ClickHouse/storage outage")
+
+        monkeypatch.setattr(events_repo, "create", _boom_create)
+        r_fail = await client.post(
+            "/api/v1/sensors/suricata/eve",
+            content=suricata_body,
+            headers=_signed_headers(suricata_body, seq=1),
+        )
+        assert r_fail.status_code == 503
+
+        # Restore events_repo.create; retry with SAME seq=1 must succeed (sequence was not burnt!)
+        monkeypatch.undo()
+        monkeypatch.setenv("ENVIRONMENT", "production")
+        monkeypatch.setenv("NETRIQ_PIPELINE_STRICT_INTEGRITY", "true")
+        monkeypatch.setenv("NETRIQ_PIPELINE_MASTER_SECRET", "prod-pipeline-master-secret-32chars!")
+        monkeypatch.setenv("AUDIT_FAIL_CLOSED", "false")
+
+        r_ok = await client.post(
+            "/api/v1/sensors/suricata/eve",
+            content=suricata_body,
+            headers=_signed_headers(suricata_body, seq=1),
+        )
+        assert r_ok.status_code == 200
+        assert r_ok.json()["events_ingested"] == 1
+        assert r_ok.json()["events_published"] == 1
+
+        stored = await events_repo.list({"tenant_id": "tenant-raw-sec", "event_id": "evt-raw-fail-then-retry-1"}, limit=5)
+        assert len(stored) == 1
+
+        # Replaying seq=1 now that commit succeeded must be rejected as 409
+        r_replay = await client.post(
+            "/api/v1/sensors/suricata/eve",
+            content=suricata_body,
+            headers=_signed_headers(suricata_body, seq=1),
+        )
+        assert r_replay.status_code == 409
+
+        # Zeek conn (seq=2) and Zeek DNS (seq=3) also go through durable persistence + deferred sequence
+        zeek_conn = json.dumps(
+            {
+                "event_id": "evt-zeek-conn-2",
+                "id.orig_h": "10.1.1.10",
+                "id.resp_h": "93.184.216.34",
+                "id.resp_p": 443,
+                "proto": "tcp",
+                "conn_state": "SF",
+            }
+        ).encode("utf-8")
+        r_conn = await client.post(
+            "/api/v1/sensors/zeek/conn",
+            content=zeek_conn,
+            headers=_signed_headers(zeek_conn, seq=2),
+        )
+        assert r_conn.status_code == 200
+        assert r_conn.json()["events_ingested"] == 1
+
+        zeek_dns = json.dumps(
+            {
+                "event_id": "evt-zeek-dns-3",
+                "id.orig_h": "10.1.1.10",
+                "id.resp_h": "8.8.8.8",
+                "query": "c2.example.invalid",
+                "proto": "udp",
+            }
+        ).encode("utf-8")
+        r_dns = await client.post(
+            "/api/v1/sensors/zeek/dns",
+            content=zeek_dns,
+            headers=_signed_headers(zeek_dns, seq=3),
+        )
+        assert r_dns.status_code == 200
+        assert r_dns.json()["events_ingested"] == 1
+
+
+@pytest.mark.asyncio
+async def test_cross_store_partial_clickhouse_retry_deduplicates_without_duplicate_rows(monkeypatch):
+    DatabaseManager.db = InMemoryDatabase()
+    await PostgresManager.close()
+    monkeypatch.setenv("ENVIRONMENT", "development")
+
+    from backend.api import events as events_api
+    events_api._IDEMPOTENCY_CACHE._store.clear()
+
+    reg = await central_management_service.register_software_sensor(
+        SensorRegistrationReq(
+            tenant_id="tenant-xstore",
+            name="xstore-probe",
+            software_type=SensorSoftwareType.ZEEK,
+            software_version="6.0.0",
+            hostname="xstore-box",
+        )
+    )
+
+    body_dict = {
+        "sensor_id": reg.sensor_id,
+        "batch_id": "xstore-batch-001",
+        "events": [
+            {
+                "event_id": "xstore-evt-1",
+                "source_ip": "10.0.0.5",
+                "destination_ip": "10.0.0.99",
+                "protocol": "TCP",
+                "severity": "HIGH",
+                "event_type": "alert",
+            }
+        ],
+    }
+    raw_body = json.dumps(body_dict).encode("utf-8")
+
+    # Simulate partial cross-store failure: analytical store succeeds, then idempotency commit fails -> 503
+    orig_idem_create = idempotency_repo.create
+
+    async def _fail_idem(_doc):
+        raise RuntimeError("Simulated PG commit failure after ClickHouse write")
+
+    monkeypatch.setattr(idempotency_repo, "create", _fail_idem)
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        ts1 = str(time.time())
+        sig1 = pipeline_guard.sign_payload(raw_body, 1, ts1, "tenant-xstore", reg.sensor_id)
+        hdrs1 = {
+            "X-Sensor-Key": reg.api_key,
+            "X-Sensor-Signature": sig1,
+            "X-Sensor-Sequence": "1",
+            "X-Sensor-Timestamp": ts1,
+            "Content-Type": "application/json",
+        }
+        r1 = await client.post("/api/v1/events/batch", content=raw_body, headers=hdrs1)
+        assert r1.status_code == 503
+
+        # Restore idempotency repo and retry with the exact same event_id -> must succeed with NO duplicate rows
+        monkeypatch.setattr(idempotency_repo, "create", orig_idem_create)
+        ts2 = str(time.time())
+        sig2 = pipeline_guard.sign_payload(raw_body, 1, ts2, "tenant-xstore", reg.sensor_id)
+        hdrs2 = {
+            "X-Sensor-Key": reg.api_key,
+            "X-Sensor-Signature": sig2,
+            "X-Sensor-Sequence": "1",
+            "X-Sensor-Timestamp": ts2,
+            "Content-Type": "application/json",
+        }
+        r2 = await client.post("/api/v1/events/batch", content=raw_body, headers=hdrs2)
+        assert r2.status_code == 200
+
+    persisted_events = await events_repo.list({"tenant_id": "tenant-xstore", "event_id": "xstore-evt-1"}, limit=10)
+    assert len(persisted_events) == 1
+
+
+@pytest.mark.asyncio
+async def test_event_bus_publish_and_wait_detects_subscriber_failure_and_defers_outbox_completion(monkeypatch):
+    from backend.pipeline.event_bus import event_bus
+    from backend.pipeline.schemas import NormalizedSecurityEvent
+
+    monkeypatch.setenv("QUARANTINE_MODE", "noop")
+    should_fail = True
+
+    async def _flaky_subscriber(_ev):
+        if should_fail:
+            raise RuntimeError("Correlator crash!")
+
+    event_bus.subscribe(_flaky_subscriber)
+    try:
+        sample_ev = NormalizedSecurityEvent(
+            event_id="bus-sync-evt-1",
+            tenant_id="tenant-bus",
+            sensor_id="sen-bus",
+            timestamp="2026-12-09T00:00:00Z",
+            source_ip="10.0.0.1",
+            destination_ip="10.0.0.2",
+        )
+        # publish_and_wait must surface subscriber failure (False), not swallow it
+        assert await event_bus.publish_and_wait(sample_ev) is False
+
+        worker = ARCOutboxWorker()
+        outbox_row = {
+            "id": "outbox-bus-1",
+            "event_type": "EVENT_BUS_PUBLISH",
+            "payload": {"sensor_id": "sen-bus", "events": [sample_ev.model_dump()]},
+        }
+        with pytest.raises(RuntimeError, match="EventBus subscriber failure"):
+            await worker.execute_command(outbox_row)
+
+        should_fail = False
+        assert await event_bus.publish_and_wait(sample_ev) is True
+        res = await worker.execute_command(outbox_row)
+        assert res["published"] == 1
+    finally:
+        event_bus.unsubscribe(_flaky_subscriber)
+
+
+@pytest.mark.asyncio
+async def test_compromised_sensor_heartbeat_spoofed_ip_never_overrides_control_plane_target():
+    DatabaseManager.db = InMemoryDatabase()
+    await PostgresManager.close()
+
+    reg = await central_management_service.register_software_sensor(
+        SensorRegistrationReq(
+            tenant_id="tenant-target-iso",
+            name="trusted-ip-probe",
+            software_type=SensorSoftwareType.SURICATA,
+            software_version="7.0.2",
+            hostname="trusted-probe-host",
+            ip_address="10.50.0.10",
+            mac_address="aa:bb:cc:dd:ee:10",
+        )
+    )
+
+    # Compromised sensor attempts to frame victim IP 192.168.77.77 via heartbeat
+    await central_management_service.record_sensor_heartbeat(
+        SensorHeartbeatReq(
+            sensor_id=reg.sensor_id,
+            cpu_usage_pct=25.0,
+            memory_usage_mb=200.0,
+            kernel_drops_count=0,
+            packets_processed=100,
+            uptime_seconds=60.0,
+            ip_address="192.168.77.77",
+            mac_address="ff:ff:ff:ff:ff:77",
+        )
+    )
+
+    sensor_doc = (await sensors_repo.list({"sensor_id": reg.sensor_id}, limit=1))[0]
+    assert sensor_doc["trusted_ip_address"] == "10.50.0.10"
+    assert sensor_doc["ip_address"] == "10.50.0.10"
+    assert sensor_doc["reported_ip_address"] == "192.168.77.77"
+
+    resolved = await sensor_trust_engine._resolve_network_targets(
+        reg.sensor_id,
+        "tenant-target-iso",
+        hint_data={"ip_address": "192.168.77.77", "mac_address": "ff:ff:ff:ff:ff:77"},
+    )
+    assert resolved.get("target_ip") == "10.50.0.10"
+    assert resolved.get("target_mac") == "aa:bb:cc:dd:ee:10"
+
+    # Sensor registered WITHOUT network IP must never pick up spoofed heartbeat IP
+    reg_no_ip = await central_management_service.register_software_sensor(
+        SensorRegistrationReq(
+            tenant_id="tenant-target-iso",
+            name="no-ip-probe",
+            software_type=SensorSoftwareType.ZEEK,
+            software_version="6.0.0",
+            hostname="no-ip-host",
+        )
+    )
+    await central_management_service.record_sensor_heartbeat(
+        SensorHeartbeatReq(
+            sensor_id=reg_no_ip.sensor_id,
+            cpu_usage_pct=10.0,
+            memory_usage_mb=100.0,
+            kernel_drops_count=0,
+            packets_processed=10,
+            uptime_seconds=30.0,
+            ip_address="192.168.88.88",
+        )
+    )
+    resolved_empty = await sensor_trust_engine._resolve_network_targets(
+        reg_no_ip.sensor_id,
+        "tenant-target-iso",
+        hint_data={"ip_address": "192.168.88.88"},
+    )
+    assert "target_ip" not in resolved_empty
+
+
+@pytest.mark.asyncio
+async def test_audit_ledger_detects_full_wipe_and_partial_checkpoint_deletion(tmp_path):
+    DatabaseManager.db = InMemoryDatabase()
+    await PostgresManager.close()
+
+    anchor_file = tmp_path / "split_anchors.jsonl"
+    ledger = CryptographicallySealedAuditLedger(
+        repository=audit_logs_repo,
+        anchor_store=ExternalAnchorStore(anchor_file),
+        signing_key="test-key-32-chars-minimum-secret!",
+        anchor_frequency=3,
+    )
+    for i in range(7):
+        await ledger.append_entry(action=f"EV_{i}", resource_type="test", resource_id=str(i))
+
+    # 1. Partial deletion: delete seq=3 anchor while keeping seq=6 anchor -> must detect missing checkpoint 3
+    lines = anchor_file.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 2
+    anchor_file.write_text(lines[1] + "\n", encoding="utf-8")
+
+    partial_verdict = await ledger.verify_integrity()
+    assert partial_verdict.is_valid is False
+    assert partial_verdict.tamper_type == TamperType.ANCHOR_MISMATCH
+    assert partial_verdict.tampered_sequence == 3
+
+    # 2. Full DB wipe while external anchor survives -> must detect full truncation, never return valid
+    await audit_logs_repo.clear_all()
+    full_wipe_verdict = await ledger.verify_integrity()
+    assert full_wipe_verdict.is_valid is False
+    assert full_wipe_verdict.tamper_type == TamperType.DELETED
+
+
+@pytest.mark.asyncio
+async def test_user_deactivation_and_reactivation_permanently_invalidates_stale_tokens(monkeypatch):
+    DatabaseManager.db = InMemoryDatabase()
+    await PostgresManager.close()
+    monkeypatch.setenv("ENVIRONMENT", "development")
+
+    from backend.services.user_service import user_service
+
+    svc = AuthService()
+    admin_id = await svc.register_user("seed", "secadmin@acme.io", "AdminSecret#2026!", Role.ADMIN, tenant_id="org_u")
+    analyst_id = await svc.register_user(admin_id, "analyst.re@acme.io", "AnalystPass#2026!", Role.ANALYST, tenant_id="org_u")
+
+    admin_login = await svc.login("secadmin@acme.io", "AdminSecret#2026!")
+    analyst_login = await svc.login("analyst.re@acme.io", "AnalystPass#2026!")
+    stale_token = analyst_login["access_token"]
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        # Before deactivation, stale_token works
+        r_ok = await client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {stale_token}"})
+        assert r_ok.status_code == 200
+
+        # Deactivate via API -> token must fail (401)
+        r_deact = await client.patch(
+            f"/api/v1/users/{analyst_id}/deactivate",
+            headers={"Authorization": f"Bearer {admin_login['access_token']}"},
+        )
+        assert r_deact.status_code == 200
+
+        r_after_deact = await client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {stale_token}"})
+        assert r_after_deact.status_code == 401
+
+        # Reactivate via PATCH /users/{id} -> dormant pre-deactivation token MUST STILL stay dead (401)!
+        r_react = await client.patch(
+            f"/api/v1/users/{analyst_id}",
+            json={"is_active": True},
+            headers={"Authorization": f"Bearer {admin_login['access_token']}"},
+        )
+        assert r_react.status_code == 200
+        assert r_react.json()["is_active"] is True
+
+        r_dormant = await client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {stale_token}"})
+        assert r_dormant.status_code == 401
+
+        # Fresh login after reactivation issues new token_version and works cleanly
+        relogin = await svc.login("analyst.re@acme.io", "AnalystPass#2026!")
+        r_fresh = await client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {relogin['access_token']}"})
+        assert r_fresh.status_code == 200
+
+        # Role change via user_service.change_role must also revoke existing sessions immediately
+        await user_service.change_role(analyst_id, Role.VIEWER.value, actor=admin_id)
+        r_post_role = await client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {relogin['access_token']}"})
+        assert r_post_role.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_setup_transient_db_error_recovers_in_progress_sentinel(monkeypatch):
+    DatabaseManager.db = InMemoryDatabase()
+    await PostgresManager.close()
+    monkeypatch.setenv("NETRIQ_SETUP_TOKEN", "setup-recovery-token-1234567890")
+
+    from backend.api import auth as auth_api
+    orig_register = auth_api.auth_service.register_user
+
+    async def _transient_db_boom(*args, **kwargs):
+        raise RuntimeError("Transient DB failure during setup")
+
+    monkeypatch.setattr(auth_api.auth_service, "register_user", _transient_db_boom)
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        r_err = await client.post(
+            "/api/v1/auth/setup",
+            json={"email": "root.rec@acme.io", "password": "StrongPassword#2026!", "tenant_id": "org_rec"},
+            headers={"X-Setup-Token": "setup-recovery-token-1234567890"},
+        )
+        assert r_err.status_code == 500
+
+        # Recovering register_user must allow setup retry without permanent lockout
+        monkeypatch.setattr(auth_api.auth_service, "register_user", orig_register)
+        r_ok = await client.post(
+            "/api/v1/auth/setup",
+            json={"email": "root.rec@acme.io", "password": "StrongPassword#2026!", "tenant_id": "org_rec"},
+            headers={"X-Setup-Token": "setup-recovery-token-1234567890"},
+        )
+        assert r_ok.status_code == 200
+        assert r_ok.json()["success"] is True
+
+        # Subsequent setup attempt after success must now permanently return 403
+        r_locked = await client.post(
+            "/api/v1/auth/setup",
+            json={"email": "root2.rec@acme.io", "password": "StrongPassword#2026!", "tenant_id": "org_rec"},
+            headers={"X-Setup-Token": "setup-recovery-token-1234567890"},
+        )
+        assert r_locked.status_code == 403

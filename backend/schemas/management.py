@@ -94,8 +94,6 @@ class SensorHeartbeatReq(BaseModel):
     software_version: Optional[str] = None
     ip_address: Optional[str] = None
     mac_address: Optional[str] = None
-    uptime_seconds: float
-    software_version: Optional[str] = None
     timestamp: Optional[float] = None
 
 # --- Remote Configuration & Rule Distribution Schemas ---

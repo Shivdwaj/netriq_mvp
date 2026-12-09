@@ -394,12 +394,27 @@ class CryptographicallySealedAuditLedger:
             logger.error(f"[AuditLedger] Failed to retrieve records for verification: {e}")
             raise AuditStorageError(f"Could not read audit records for verification: {e}") from e
 
+        anchors = await self.anchor_store.load_anchors()
         if not records:
+            if anchors:
+                return AuditVerificationResult(
+                    is_valid=False,
+                    total_records=0,
+                    verified_anchors=0,
+                    tamper_detected=True,
+                    tamper_type=TamperType.DELETED,
+                    tampered_sequence=anchors[0].sequence_number,
+                    error_message=(
+                        f"Audit ledger is empty while {len(anchors)} external anchor(s) exist "
+                        "(full ledger wipe/truncation detected)."
+                    ),
+                )
             return AuditVerificationResult(
                 is_valid=True,
                 total_records=0,
                 verified_anchors=0,
                 tamper_detected=False,
+                tamper_type=TamperType.NONE,
             )
 
         expected_seq = 1
@@ -482,20 +497,20 @@ class CryptographicallySealedAuditLedger:
             expected_seq += 1
 
         # E. External Anchor Reconciliation
-        anchors = await self.anchor_store.load_anchors()
-        if len(records) >= self.anchor_frequency and not anchors:
-            return AuditVerificationResult(
-                is_valid=False,
-                total_records=len(records),
-                verified_anchors=0,
-                tamper_detected=True,
-                tamper_type=TamperType.ANCHOR_MISMATCH,
-                tampered_sequence=self.anchor_frequency,
-                error_message=(
-                    f"Missing expected external audit anchors for ledger of {len(records)} records "
-                    f"(anchor_frequency={self.anchor_frequency}). Anchor store missing or wiped."
-                ),
-            )
+        if len(records) >= self.anchor_frequency:
+            expected_checkpoints = set(range(self.anchor_frequency, len(records) + 1, self.anchor_frequency))
+            anchor_seqs = {a.sequence_number for a in anchors}
+            missing_checkpoints = sorted(expected_checkpoints - anchor_seqs)
+            if missing_checkpoints:
+                return AuditVerificationResult(
+                    is_valid=False,
+                    total_records=len(records),
+                    verified_anchors=0,
+                    tamper_detected=True,
+                    tamper_type=TamperType.ANCHOR_MISMATCH,
+                    tampered_sequence=missing_checkpoints[0],
+                    error_message=f"Missing expected external audit anchor(s) at checkpoint sequence(s): {missing_checkpoints[:10]}",
+                )
         record_map = {r.sequence_number: r for r in records}
         verified_anchor_count = 0
 

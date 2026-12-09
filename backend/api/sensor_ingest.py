@@ -10,8 +10,9 @@ from pydantic import BaseModel
 from backend.auth.roles import Capabilities, Role, get_request_role
 from backend.auth.permissions import require_permission
 from backend.utils.logger import get_logger
-from backend.pipeline import event_bus
 from backend.adapters import suricata_adapter, zeek_adapter
+from backend.api.events import ingest_normalized_events_durable
+from backend.pipeline.deduplicator import deduplicator
 from backend.services.central_management_service import central_management_service
 from backend.schemas.management import (
     SensorRegistrationReq,
@@ -430,9 +431,23 @@ async def get_selective_pcap(
 
 # --- Secure Raw Ingestion Adapters (Suricata EVE & Zeek logs) ---
 
+def _compute_record_hash(rec: Dict[str, Any]) -> str:
+    return hashlib.sha256(json.dumps(rec, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+
+
+def _record_replay_hashes(records: List[Dict[str, Any]]) -> None:
+    for rec in records:
+        if not isinstance(rec, dict):
+            continue
+        if len(_INGEST_REPLAY_CACHE) >= _MAX_REPLAY_CACHE:
+            _INGEST_REPLAY_CACHE.clear()
+        _INGEST_REPLAY_CACHE.add(_compute_record_hash(rec))
+
+
 def _validate_and_filter_records(
     records: List[Dict[str, Any]],
-    now: float
+    now: float,
+    commit_cache: bool = True,
 ) -> List[Dict[str, Any]]:
     """Enforces replay protection and timestamp freshness filtering."""
     valid = []
@@ -441,7 +456,7 @@ def _validate_and_filter_records(
             continue
 
         # Replay check via record signature
-        rec_hash = hashlib.sha256(json.dumps(rec, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+        rec_hash = _compute_record_hash(rec)
         if rec_hash in _INGEST_REPLAY_CACHE:
             logger.warning("[SensorIngest] Duplicate event hash detected; dropping potential replay.")
             continue
@@ -461,9 +476,10 @@ def _validate_and_filter_records(
             except Exception:
                 pass
 
-        if len(_INGEST_REPLAY_CACHE) >= _MAX_REPLAY_CACHE:
-            _INGEST_REPLAY_CACHE.clear()
-        _INGEST_REPLAY_CACHE.add(rec_hash)
+        if commit_cache:
+            if len(_INGEST_REPLAY_CACHE) >= _MAX_REPLAY_CACHE:
+                _INGEST_REPLAY_CACHE.clear()
+            _INGEST_REPLAY_CACHE.add(rec_hash)
         valid.append(rec)
     return valid
 
@@ -482,224 +498,219 @@ async def _evaluate_sensor_trust_telemetry(req: Request, tenant_id: str, count: 
         logger.warning(f"[SensorIngest] Could not track telemetry in SensorTrustEngine: {e}")
     return None
 
-@router.post("/suricata/eve", response_model=IngestResponse, dependencies=[Depends(require_sensor_identity)])
+
+async def _handle_raw_sensor_ingest(
+    payload: Union[Dict[str, Any], List[Dict[str, Any]]],
+    req: Request,
+    adapter: Any,
+    source_tag: str,
+    error_label: str,
+) -> IngestResponse:
+    """Shared durable ingestion handler for raw Suricata and Zeek telemetry endpoints."""
+    try:
+        records = [payload] if isinstance(payload, dict) else payload
+        if not records:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Payload cannot be empty.")
+        if len(records) > 1000:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail="Batch limit exceeded: Maximum 1,000 events per ingestion request.",
+            )
+
+        tenant_id = _get_request_tenant(req)
+        auth_user = getattr(req.state, "user", {}) or {}
+        sensor_id = auth_user.get("sensor_id") or auth_user.get("sub", "sensor")
+
+        # Strict sensor identity binding before PIG check
+        for rec in records:
+            if isinstance(rec, dict):
+                rec_sensor_id = rec.get("sensor_id")
+                if rec_sensor_id and str(rec_sensor_id) != str(sensor_id):
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail=(
+                            f"Sensor identity mismatch: authenticated '{sensor_id}' "
+                            f"cannot submit events as '{rec_sensor_id}'."
+                        ),
+                    )
+
+        # Pipeline Integrity Guard Check with deferred sequence commit
+        raw_body = await req.body()
+        try:
+            verdict = await pipeline_guard.verify_request(
+                raw_body=raw_body,
+                headers=dict(req.headers),
+                authenticated_sensor_id=sensor_id,
+                authenticated_tenant_id=tenant_id,
+                defer_sequence_commit=True,
+            )
+        except PipelineIntegrityError as pie:
+            raise HTTPException(status_code=pie.status_code, detail=str(pie))
+
+        now = time.time()
+        filtered_records = _validate_and_filter_records(records, now, commit_cache=False)
+        trust_tag = await _evaluate_sensor_trust_telemetry(req, tenant_id, len(records))
+
+        # Autonomous Response Controller (ARC) Telemetry Quarantine Check
+        try:
+            from backend.self_defense.response_controller import response_controller
+            if await response_controller.is_sensor_quarantined(sensor_id, tenant_id):
+                logger.warning(
+                    f"[SensorIngest] Sensor {sensor_id} in tenant {tenant_id} is quarantined by ARC. "
+                    f"Holding {len(filtered_records)} records in quarantine without publishing to primary EventBus."
+                )
+                return IngestResponse(
+                    status="quarantined",
+                    events_ingested=len(filtered_records),
+                    events_published=0,
+                )
+        except Exception as q_err:
+            logger.debug(f"[SensorIngest] Quarantine check note: {q_err}")
+
+        effective_idem_key = req.headers.get("X-Idempotency-Key") or (
+            f"raw:{source_tag}:seq:{verdict.sequence_number}"
+            if verdict.sequence_number > 0
+            else f"raw:{source_tag}:{hashlib.sha256(raw_body).hexdigest()[:24]}"
+        )
+
+        # Snapshot adapter deduplicator state so failed persistence (503) can be cleanly retried
+        dedup_snapshot = dict(deduplicator._seen_signatures)
+        normalized_events = []
+        for idx, rec in enumerate(filtered_records):
+            event = adapter.transform(rec)
+            if event is not None:
+                event.tenant_id = tenant_id
+                event.sensor_id = sensor_id
+                if rec.get("event_id"):
+                    event.event_id = str(rec["event_id"])
+                else:
+                    rec_canonical = json.dumps(rec, sort_keys=True, default=str)
+                    det_hash = hashlib.sha256(
+                        f"{tenant_id}:{sensor_id}:{effective_idem_key}:{idx}:{rec_canonical}".encode("utf-8")
+                    ).hexdigest()[:24]
+                    event.event_id = f"{source_tag}-{det_hash}"
+                if trust_tag and hasattr(event, "evidence") and isinstance(event.evidence, dict):
+                    event.evidence["sensor_trust_tier"] = trust_tag
+                normalized_events.append(event)
+
+        try:
+            ingest_res = await ingest_normalized_events_durable(
+                tenant_id=tenant_id,
+                sensor_id=sensor_id,
+                batch_id=effective_idem_key,
+                effective_idem_key=effective_idem_key,
+                verdict=verdict,
+                events=normalized_events,
+                aggregate_type=f"raw_{source_tag}",
+            )
+        except Exception:
+            # Roll back ephemeral deduplicator entries recorded during this failed attempt
+            deduplicator._seen_signatures.clear()
+            deduplicator._seen_signatures.update(dedup_snapshot)
+            raise
+
+        _record_replay_hashes(filtered_records)
+
+        if ingest_res.get("is_duplicate_batch"):
+            return IngestResponse(
+                status="success",
+                events_ingested=0,
+                events_published=0,
+            )
+
+        events_ingested = (
+            len(filtered_records)
+            if not normalized_events
+            else ingest_res["accepted_count"]
+        )
+        return IngestResponse(
+            status="success",
+            events_ingested=events_ingested,
+            events_published=ingest_res["published_count"],
+        )
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"[SensorIngest API] Error ingesting {error_label}: {e}", exc_info=True)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to ingest {error_label}",
+        )
+
+
+@router.post(
+    "/suricata/eve",
+    response_model=IngestResponse,
+    dependencies=[
+        Depends(require_sensor_identity),
+        Depends(require_permission(Capabilities.INGEST_EVENTS)),
+    ],
+)
 async def ingest_suricata_eve(
     payload: Union[Dict[str, Any], List[Dict[str, Any]]],
-    req: Request
+    req: Request,
 ):
     """
     Ingests Suricata EVE JSON alerts, anomalies, or protocol events.
-    Requires authenticated sensor machine identity (X-Sensor-Key or Bearer token).
-    Enforces payload size limits, schema validation, and replay protection.
+    Requires authenticated sensor machine identity (X-Sensor-Key or Bearer token)
+    with INGEST_EVENTS capability and durable deferred-sequence ingestion.
     """
-    try:
-        records = [payload] if isinstance(payload, dict) else payload
-        if not records:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Payload cannot be empty.")
-        if len(records) > 1000:
-            raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail="Batch limit exceeded: Maximum 1,000 events per ingestion request.")
+    return await _handle_raw_sensor_ingest(
+        payload,
+        req,
+        adapter=suricata_adapter,
+        source_tag="suricata_eve",
+        error_label="Suricata EVE",
+    )
 
-        tenant_id = _get_request_tenant(req)
-        auth_user = getattr(req.state, "user", {}) or {}
-        sensor_id = auth_user.get("sensor_id") or auth_user.get("sub", "sensor")
 
-        # Pipeline Integrity Guard Check (HMAC-SHA256, sequence CAS, freshness)
-        raw_body = await req.body()
-        try:
-            verdict = await pipeline_guard.verify_request(
-                raw_body=raw_body,
-                headers=dict(req.headers),
-                authenticated_sensor_id=sensor_id,
-                authenticated_tenant_id=tenant_id
-            )
-        except PipelineIntegrityError as pie:
-            raise HTTPException(status_code=pie.status_code, detail=str(pie))
-
-        now = time.time()
-        filtered_records = _validate_and_filter_records(records, now)
-        trust_tag = await _evaluate_sensor_trust_telemetry(req, tenant_id, len(records))
-
-        # Autonomous Response Controller (ARC) Telemetry Quarantine Check
-        try:
-            from backend.self_defense.response_controller import response_controller
-            if await response_controller.is_sensor_quarantined(sensor_id, tenant_id):
-                logger.warning(
-                    f"[SensorIngest] Sensor {sensor_id} in tenant {tenant_id} is quarantined by ARC. "
-                    f"Holding {len(filtered_records)} records in quarantine without publishing to primary EventBus."
-                )
-                return IngestResponse(
-                    status="quarantined",
-                    events_ingested=len(filtered_records),
-                    events_published=0
-                )
-        except Exception as q_err:
-            logger.debug(f"[SensorIngest] Quarantine check note: {q_err}")
-
-        published = 0
-        for rec in filtered_records:
-            event = suricata_adapter.transform(rec)
-            if event:
-                event.tenant_id = tenant_id
-                if trust_tag and hasattr(event, "evidence") and isinstance(event.evidence, dict):
-                    event.evidence["sensor_trust_tier"] = trust_tag
-                await event_bus.publish(event)
-                published += 1
-
-        return IngestResponse(
-            status="success",
-            events_ingested=len(filtered_records),
-            events_published=published
-        )
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"[SensorIngest API] Error ingesting Suricata EVE: {e}", exc_info=True)
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to ingest Suricata EVE")
-
-@router.post("/zeek/conn", response_model=IngestResponse, dependencies=[Depends(require_sensor_identity)])
+@router.post(
+    "/zeek/conn",
+    response_model=IngestResponse,
+    dependencies=[
+        Depends(require_sensor_identity),
+        Depends(require_permission(Capabilities.INGEST_EVENTS)),
+    ],
+)
 async def ingest_zeek_conn(
     payload: Union[Dict[str, Any], List[Dict[str, Any]]],
-    req: Request
+    req: Request,
 ):
     """
     Ingests Zeek conn.log records describing connection state, duration, and session metrics.
-    Requires authenticated sensor machine identity (X-Sensor-Key or Bearer token).
-    Enforces payload size limits, schema validation, and replay protection.
+    Requires authenticated sensor machine identity (X-Sensor-Key or Bearer token)
+    with INGEST_EVENTS capability and durable deferred-sequence ingestion.
     """
-    try:
-        records = [payload] if isinstance(payload, dict) else payload
-        if not records:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Payload cannot be empty.")
-        if len(records) > 1000:
-            raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail="Batch limit exceeded: Maximum 1,000 events per ingestion request.")
+    return await _handle_raw_sensor_ingest(
+        payload,
+        req,
+        adapter=zeek_adapter,
+        source_tag="zeek_conn",
+        error_label="Zeek conn logs",
+    )
 
-        tenant_id = _get_request_tenant(req)
-        auth_user = getattr(req.state, "user", {}) or {}
-        sensor_id = auth_user.get("sensor_id") or auth_user.get("sub", "sensor")
 
-        # Pipeline Integrity Guard Check (HMAC-SHA256, sequence CAS, freshness)
-        raw_body = await req.body()
-        try:
-            verdict = await pipeline_guard.verify_request(
-                raw_body=raw_body,
-                headers=dict(req.headers),
-                authenticated_sensor_id=sensor_id,
-                authenticated_tenant_id=tenant_id
-            )
-        except PipelineIntegrityError as pie:
-            raise HTTPException(status_code=pie.status_code, detail=str(pie))
-
-        now = time.time()
-        filtered_records = _validate_and_filter_records(records, now)
-        trust_tag = await _evaluate_sensor_trust_telemetry(req, tenant_id, len(records))
-
-        # Autonomous Response Controller (ARC) Telemetry Quarantine Check
-        try:
-            from backend.self_defense.response_controller import response_controller
-            if await response_controller.is_sensor_quarantined(sensor_id, tenant_id):
-                logger.warning(
-                    f"[SensorIngest] Sensor {sensor_id} in tenant {tenant_id} is quarantined by ARC. "
-                    f"Holding {len(filtered_records)} records in quarantine without publishing to primary EventBus."
-                )
-                return IngestResponse(
-                    status="quarantined",
-                    events_ingested=len(filtered_records),
-                    events_published=0
-                )
-        except Exception as q_err:
-            logger.debug(f"[SensorIngest] Quarantine check note: {q_err}")
-
-        published = 0
-        for rec in filtered_records:
-            event = zeek_adapter.transform(rec)
-            if event:
-                event.tenant_id = tenant_id
-                if trust_tag and hasattr(event, "evidence") and isinstance(event.evidence, dict):
-                    event.evidence["sensor_trust_tier"] = trust_tag
-                await event_bus.publish(event)
-                published += 1
-
-        return IngestResponse(
-            status="success",
-            events_ingested=len(filtered_records),
-            events_published=published
-        )
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"[SensorIngest API] Error ingesting Zeek conn: {e}", exc_info=True)
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to ingest Zeek conn logs")
-
-@router.post("/zeek/dns", response_model=IngestResponse, dependencies=[Depends(require_sensor_identity)])
+@router.post(
+    "/zeek/dns",
+    response_model=IngestResponse,
+    dependencies=[
+        Depends(require_sensor_identity),
+        Depends(require_permission(Capabilities.INGEST_EVENTS)),
+    ],
+)
 async def ingest_zeek_dns(
     payload: Union[Dict[str, Any], List[Dict[str, Any]]],
-    req: Request
+    req: Request,
 ):
     """
     Ingests Zeek dns.log records describing domain queries and IP resolutions.
-    Requires authenticated sensor machine identity (X-Sensor-Key or Bearer token).
-    Enforces payload size limits, schema validation, and replay protection.
+    Requires authenticated sensor machine identity (X-Sensor-Key or Bearer token)
+    with INGEST_EVENTS capability and durable deferred-sequence ingestion.
     """
-    try:
-        records = [payload] if isinstance(payload, dict) else payload
-        if not records:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Payload cannot be empty.")
-        if len(records) > 1000:
-            raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail="Batch limit exceeded: Maximum 1,000 events per ingestion request.")
-
-        tenant_id = _get_request_tenant(req)
-        auth_user = getattr(req.state, "user", {}) or {}
-        sensor_id = auth_user.get("sensor_id") or auth_user.get("sub", "sensor")
-
-        # Pipeline Integrity Guard Check (HMAC-SHA256, sequence CAS, freshness)
-        raw_body = await req.body()
-        try:
-            verdict = await pipeline_guard.verify_request(
-                raw_body=raw_body,
-                headers=dict(req.headers),
-                authenticated_sensor_id=sensor_id,
-                authenticated_tenant_id=tenant_id
-            )
-        except PipelineIntegrityError as pie:
-            raise HTTPException(status_code=pie.status_code, detail=str(pie))
-
-        now = time.time()
-        filtered_records = _validate_and_filter_records(records, now)
-        trust_tag = await _evaluate_sensor_trust_telemetry(req, tenant_id, len(records))
-
-        # Autonomous Response Controller (ARC) Telemetry Quarantine Check
-        try:
-            from backend.self_defense.response_controller import response_controller
-            if await response_controller.is_sensor_quarantined(sensor_id, tenant_id):
-                logger.warning(
-                    f"[SensorIngest] Sensor {sensor_id} in tenant {tenant_id} is quarantined by ARC. "
-                    f"Holding {len(filtered_records)} records in quarantine without publishing to primary EventBus."
-                )
-                return IngestResponse(
-                    status="quarantined",
-                    events_ingested=len(filtered_records),
-                    events_published=0
-                )
-        except Exception as q_err:
-            logger.debug(f"[SensorIngest] Quarantine check note: {q_err}")
-
-        published = 0
-        for rec in filtered_records:
-            event = zeek_adapter.transform(rec)
-            if event:
-                event.tenant_id = tenant_id
-                if trust_tag and hasattr(event, "evidence") and isinstance(event.evidence, dict):
-                    event.evidence["sensor_trust_tier"] = trust_tag
-                await event_bus.publish(event)
-                published += 1
-
-        return IngestResponse(
-            status="success",
-            events_ingested=len(filtered_records),
-            events_published=published
-        )
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"[SensorIngest API] Error ingesting Zeek DNS: {e}", exc_info=True)
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to ingest Zeek DNS logs")
+    return await _handle_raw_sensor_ingest(
+        payload,
+        req,
+        adapter=zeek_adapter,
+        source_tag="zeek_dns",
+        error_label="Zeek DNS logs",
+    )

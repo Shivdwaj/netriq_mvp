@@ -12,7 +12,7 @@ import json
 import time
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from backend.database.clickhouse import ClickHouseManager
 from backend.database.exceptions import DocumentNotFoundError
@@ -32,6 +32,41 @@ def _parse_ts(val: Any) -> float:
         except Exception:
             pass
     return time.time()
+
+
+async def _filter_existing_event_ids(table: str, tenant_id: str, event_ids: List[str]) -> Set[str]:
+    clean_ids = [str(eid) for eid in event_ids if eid]
+    if not clean_ids:
+        return set()
+    clauses = ["event_id IN {eids:Array(String)}"]
+    params: Dict[str, Any] = {"eids": clean_ids}
+    if tenant_id and tenant_id != "global":
+        clauses.append("tenant_id = {tid:String}")
+        params["tid"] = str(tenant_id)
+    sql = f"SELECT DISTINCT event_id FROM {table} WHERE {' AND '.join(clauses)}"
+    rows = await ClickHouseManager.query_rows(sql, params)
+    return {str(r["event_id"]) for r in rows if r.get("event_id")}
+
+
+def _build_string_filters(
+    filter_query: Optional[Dict[str, Any]],
+    allowed_fields: Tuple[str, ...],
+    limit: int,
+    skip: int,
+) -> Tuple[str, Dict[str, Any]]:
+    clauses = []
+    params: Dict[str, Any] = {"limit": int(limit), "offset": int(skip)}
+    for idx, (k, v) in enumerate((filter_query or {}).items()):
+        if k in allowed_fields:
+            pname = f"p_{idx}"
+            if isinstance(v, dict) and "$in" in v:
+                params[pname] = [str(x) for x in v["$in"]]
+                clauses.append(f"{k} IN {{{pname}:Array(String)}}")
+            else:
+                params[pname] = str(v)
+                clauses.append(f"{k} = {{{pname}:String}}")
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    return where_sql, params
 
 
 class ClickHouseEventsRepository:
@@ -69,13 +104,24 @@ class ClickHouseEventsRepository:
             "created_at": float(row.get("created_at") or 0.0),
         }
 
+    async def filter_existing_event_ids(self, tenant_id: str, event_ids: List[str]) -> Set[str]:
+        """Returns the subset of event_ids already present in ClickHouse network_events for tenant_id."""
+        return await _filter_existing_event_ids(self.TABLE, tenant_id, event_ids)
+
     async def create(self, data: Dict[str, Any]) -> str:
         eid = str(data.get("event_id") or data.get("id") or uuid.uuid4().hex)
+        tid = str(data.get("tenant_id", "default"))
+        existing = await ClickHouseManager.query_rows(
+            f"SELECT event_id FROM {self.TABLE} WHERE tenant_id = {{tid:String}} AND event_id = {{eid:String}} LIMIT 1",
+            {"tid": tid, "eid": eid},
+        )
+        if existing:
+            return eid
         ts_epoch = _parse_ts(data.get("timestamp_epoch") or data.get("timestamp"))
         dt = _to_dt(ts_epoch)
         row = [
             eid,
-            str(data.get("tenant_id", "default")),
+            tid,
             str(data.get("sensor_id", "")),
             dt,
             ts_epoch,
@@ -101,19 +147,12 @@ class ClickHouseEventsRepository:
         skip: int = 0,
         sort_by: Optional[List[Any]] = None,
     ) -> List[Dict[str, Any]]:
-        clauses = []
-        params: Dict[str, Any] = {"limit": int(limit), "offset": int(skip)}
-        for idx, (k, v) in enumerate((filter_query or {}).items()):
-            if k in ("tenant_id", "sensor_id", "source_ip", "destination_ip", "protocol", "event_type", "severity", "event_id"):
-                if isinstance(v, dict) and "$in" in v:
-                    pname = f"p_{idx}"
-                    params[pname] = [str(x) for x in v["$in"]]
-                    clauses.append(f"{k} IN {{{pname}:Array(String)}}")
-                else:
-                    pname = f"p_{idx}"
-                    params[pname] = str(v)
-                    clauses.append(f"{k} = {{{pname}:String}}")
-        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        where_sql, params = _build_string_filters(
+            filter_query,
+            ("tenant_id", "sensor_id", "source_ip", "destination_ip", "protocol", "event_type", "severity", "event_id"),
+            limit,
+            skip,
+        )
         sql = f"SELECT * FROM {self.TABLE} {where_sql} ORDER BY event_time DESC LIMIT {{limit:UInt32}} OFFSET {{offset:UInt32}}"
         rows = await ClickHouseManager.query_rows(sql, params)
         return [self._row_to_doc(r) for r in rows]
@@ -199,8 +238,21 @@ class ClickHouseAlertsRepository:
             doc.setdefault(k, v)
         return doc
 
+    async def filter_existing_event_ids(self, tenant_id: str, event_ids: List[str]) -> Set[str]:
+        """Returns the subset of event_ids already present in ClickHouse alerts for tenant_id."""
+        return await _filter_existing_event_ids(self.TABLE, tenant_id, event_ids)
+
     async def create(self, data: Dict[str, Any]) -> str:
         aid = str(data.get("id") or data.get("alert_id") or uuid.uuid4().hex)
+        eid = str(data.get("event_id") or "")
+        tid = str(data.get("tenant_id", "default"))
+        if eid:
+            existing = await ClickHouseManager.query_rows(
+                f"SELECT id FROM {self.TABLE} WHERE tenant_id = {{tid:String}} AND event_id = {{eid:String}} LIMIT 1",
+                {"tid": tid, "eid": eid},
+            )
+            if existing:
+                return str(existing[0].get("id") or aid)
         ts = _parse_ts(data.get("timestamp"))
         dt = _to_dt(ts)
         known = {
@@ -213,8 +265,8 @@ class ClickHouseAlertsRepository:
         extra = {k: v for k, v in data.items() if k not in known}
         row = [
             aid,
-            str(data.get("event_id") or ""),
-            str(data.get("tenant_id", "default")),
+            eid,
+            tid,
             str(data.get("sensor_id", "")),
             dt,
             ts,
@@ -252,17 +304,39 @@ class ClickHouseAlertsRepository:
         skip: int = 0,
         sort_by: Optional[List[Any]] = None,
     ) -> List[Dict[str, Any]]:
-        clauses = []
-        params: Dict[str, Any] = {"limit": int(limit), "offset": int(skip)}
-        for idx, (k, v) in enumerate((filter_query or {}).items()):
-            if k in ("tenant_id", "severity", "src_ip", "dst_ip", "sensor_id", "event_id"):
-                pname = f"p_{idx}"
-                params[pname] = str(v)
-                clauses.append(f"{k} = {{{pname}:String}}")
-        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        where_sql, params = _build_string_filters(
+            filter_query,
+            ("tenant_id", "severity", "src_ip", "dst_ip", "sensor_id", "event_id"),
+            limit,
+            skip,
+        )
         sql = f"SELECT * FROM {self.TABLE} {where_sql} ORDER BY timestamp DESC LIMIT {{limit:UInt32}} OFFSET {{offset:UInt32}}"
         rows = await ClickHouseManager.query_rows(sql, params)
         return [self._row_to_doc(r) for r in rows]
+
+    async def list_by_tenant(
+        self,
+        tenant_id: str,
+        filter_query: Optional[Dict[str, Any]] = None,
+        limit: int = 50,
+        skip: int = 0,
+        sort_by: Optional[List[Any]] = None,
+    ) -> List[Dict[str, Any]]:
+        query = dict(filter_query) if filter_query else {}
+        if tenant_id and tenant_id != "global":
+            query["tenant_id"] = tenant_id
+        return await self.list(query, limit=limit, skip=skip, sort_by=sort_by)
+
+    async def list_by_field_in(
+        self,
+        tenant_id: str,
+        field: str,
+        values: List[Any],
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        if not values:
+            return []
+        return await self.list_by_tenant(tenant_id, {field: {"$in": values}}, limit=limit)
 
     async def get_dashboard_stats(
         self,

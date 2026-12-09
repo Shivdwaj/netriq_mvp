@@ -1,7 +1,7 @@
 from collections import OrderedDict
 import time
 import uuid
-from typing import List, Dict, Any, Optional, Union
+from typing import List, Dict, Any, Optional, Set, Union
 from fastapi import APIRouter, Depends, HTTPException, Request, Header, status
 from pydantic import BaseModel, Field, field_validator
 
@@ -107,6 +107,384 @@ def _extract_authenticated_tenant(req: Request) -> str:
     return "default"
 
 
+async def _get_existing_event_ids(repo: Any, tenant_id: str, event_ids: List[str]) -> Set[str]:
+    """Queries the analytical repository for event_ids that already exist to prevent cross-store retry duplicates."""
+    clean_ids = [str(eid) for eid in event_ids if eid]
+    if not clean_ids:
+        return set()
+    if hasattr(repo, "_active_ch_delegate"):
+        ch = repo._active_ch_delegate()
+        if ch is not None and hasattr(ch, "filter_existing_event_ids"):
+            return await ch.filter_existing_event_ids(tenant_id, clean_ids)
+    if hasattr(repo, "list_by_field_in"):
+        rows = await repo.list_by_field_in(
+            tenant_id, "event_id", clean_ids, limit=max(100, len(clean_ids))
+        )
+        return {str(r.get("event_id")) for r in rows if r.get("event_id")}
+    existing: Set[str] = set()
+    for eid in clean_ids:
+        rows = await repo.list(filter_query={"tenant_id": tenant_id, "event_id": eid}, limit=1)
+        if rows:
+            existing.add(eid)
+    return existing
+
+
+async def ingest_normalized_events_durable(
+    *,
+    tenant_id: str,
+    sensor_id: str,
+    batch_id: str,
+    effective_idem_key: str,
+    verdict: Any,
+    events: List[NormalizedSecurityEvent],
+    aggregate_type: str = "telemetry_batch",
+) -> Dict[str, Any]:
+    """
+    Shared durable ingestion pipeline used by both /events/batch and raw sensor routes:
+    1. Read-only batch & per-event idempotency check.
+    2. Analytical persistence (events_repo + threats_repo) with cross-store event_id deduplication.
+    3. Atomic PostgreSQL commit (PipelineSequenceModel CAS + IdempotencyRecordModel + OutboxEventModel)
+       or non-PG fallback.
+    4. Post-commit EventBus publish via publish_and_wait(), marking outbox dispatched only when all
+       subscribers complete cleanly.
+    """
+    now_iso = get_utc_iso_now()
+    now_ts = time.time()
+    cached_batch_key = f"batch:{sensor_id}:{effective_idem_key}"
+    all_input_ids = [e.event_id for e in events]
+
+    def _dup_result() -> Dict[str, Any]:
+        return {
+            "is_duplicate_batch": True,
+            "accepted_count": 0,
+            "duplicate_count": len(events),
+            "accepted_event_ids": [],
+            "duplicate_event_ids": all_input_ids,
+            "published_count": 0,
+            "all_published": True,
+            "outbox_id": None,
+            "timestamp": now_iso,
+        }
+
+    if cached_batch_key in _IDEMPOTENCY_CACHE:
+        return _dup_result()
+
+    existing_batch = await idempotency_repo.list(filter_query={"key": cached_batch_key}, limit=1)
+    if existing_batch:
+        _IDEMPOTENCY_CACHE.add(cached_batch_key)
+        return _dup_result()
+
+    from backend.database.redis_store import RedisManager
+    try:
+        if RedisManager.is_connected() and RedisManager.client is not None:
+            if await RedisManager.client.get(f"idem:{cached_batch_key}"):
+                _IDEMPOTENCY_CACHE.add(cached_batch_key)
+                return _dup_result()
+    except Exception:
+        pass
+
+    seq_num = int(getattr(verdict, "sequence_number", 0) or 0)
+    if not events and seq_num <= 0:
+        return {
+            "is_duplicate_batch": False,
+            "accepted_count": 0,
+            "duplicate_count": 0,
+            "accepted_event_ids": [],
+            "duplicate_event_ids": [],
+            "published_count": 0,
+            "all_published": True,
+            "outbox_id": None,
+            "timestamp": now_iso,
+        }
+
+    accepted_event_ids: List[str] = []
+    duplicate_event_ids: List[str] = []
+    new_event_docs: List[Dict[str, Any]] = []
+    accepted_events: List[NormalizedSecurityEvent] = []
+    staged_event_keys: List[str] = []
+    seen_in_batch: Set[str] = set()
+
+    for normalized in events:
+        evt_id = normalized.event_id
+        if evt_id in seen_in_batch:
+            duplicate_event_ids.append(evt_id)
+            continue
+        seen_in_batch.add(evt_id)
+
+        evt_cache_key = f"evt:{tenant_id}:{evt_id}"
+        if evt_cache_key in _IDEMPOTENCY_CACHE:
+            duplicate_event_ids.append(evt_id)
+            continue
+
+        existing_evt = await idempotency_repo.list(filter_query={"key": evt_cache_key}, limit=1)
+        if existing_evt:
+            _IDEMPOTENCY_CACHE.add(evt_cache_key)
+            duplicate_event_ids.append(evt_id)
+            continue
+
+        accepted_event_ids.append(evt_id)
+        staged_event_keys.append(evt_cache_key)
+        accepted_events.append(normalized)
+        evt_doc = normalized.model_dump()
+        evt_doc["created_at"] = now_ts
+        new_event_docs.append(evt_doc)
+
+    # 1. Durably persist analytical events & threats FIRST (fail-closed: never acknowledge unsaved data)
+    try:
+        if new_event_docs:
+            candidate_ids = [doc["event_id"] for doc in new_event_docs]
+            existing_ch_events = await _get_existing_event_ids(events_repo, tenant_id, candidate_ids)
+
+            threat_docs = [
+                doc for doc in new_event_docs
+                if doc.get("severity") in ["MEDIUM", "HIGH", "CRITICAL"]
+                or doc.get("event_type") in ["alert", "anomaly"]
+            ]
+            existing_ch_threats = await _get_existing_event_ids(
+                threats_repo, tenant_id, [doc["event_id"] for doc in threat_docs]
+            )
+
+            for doc in new_event_docs:
+                eid = doc["event_id"]
+                if eid not in existing_ch_events:
+                    await events_repo.create(doc)
+                is_threat = (
+                    doc.get("severity") in ["MEDIUM", "HIGH", "CRITICAL"]
+                    or doc.get("event_type") in ["alert", "anomaly"]
+                )
+                if is_threat and eid not in existing_ch_threats:
+                    evidence = doc.get("evidence") or {}
+                    prediction_label = (
+                        evidence.get("alert_name")
+                        or evidence.get("signature")
+                        or f"{doc['detection_source'].upper()} {doc['event_type'].upper()}"
+                    )
+                    await threats_repo.create({
+                        "event_id": eid,
+                        "tenant_id": doc["tenant_id"],
+                        "sensor_id": doc.get("sensor_id", sensor_id),
+                        "timestamp": now_ts,
+                        "timestamp_iso": doc["timestamp"],
+                        "src_ip": doc["source_ip"],
+                        "dst_ip": doc["destination_ip"],
+                        "src_port": doc["source_port"],
+                        "dst_port": doc["destination_port"],
+                        "protocol": doc["protocol"],
+                        "prediction": prediction_label,
+                        "severity": doc["severity"].lower(),
+                        "confidence": float(evidence.get("confidence", 0.85)),
+                        "detection_source": doc["detection_source"],
+                    })
+    except Exception as db_err:
+        logger.error(f"[EventsAPI] Durable event persistence failed for batch '{batch_id}': {db_err}")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Durable event storage failed; batch not acknowledged. Safe to retry.",
+        )
+
+    # 2. Commit idempotency + sequence CAS + downstream outbox atomically in PostgreSQL
+    outbox_id: Optional[str] = None
+    from backend.database.postgres.connection import PostgresManager
+
+    if PostgresManager.is_connected():
+        from sqlalchemy import select, update
+        from sqlalchemy.exc import IntegrityError
+        from backend.database.postgres.models import (
+            IdempotencyRecordModel,
+            OutboxEventModel,
+            PipelineSequenceModel,
+        )
+
+        try:
+            async with PostgresManager.session() as sess:
+                existing_in_tx = (
+                    await sess.execute(
+                        select(IdempotencyRecordModel.id)
+                        .where(IdempotencyRecordModel.key == cached_batch_key)
+                        .limit(1)
+                    )
+                ).scalar_one_or_none()
+                if existing_in_tx is not None:
+                    await sess.rollback()
+                    _IDEMPOTENCY_CACHE.add(cached_batch_key)
+                    return _dup_result()
+
+                if seq_num > 0:
+                    composite_key = f"{tenant_id}:{sensor_id}"
+                    seq_row = await sess.get(PipelineSequenceModel, composite_key)
+                    if seq_row is None:
+                        sess.add(
+                            PipelineSequenceModel(
+                                id=composite_key,
+                                tenant_id=tenant_id,
+                                sensor_id=sensor_id,
+                                last_sequence=seq_num,
+                                last_timestamp=verdict.timestamp,
+                                updated_at=now_ts,
+                            )
+                        )
+                    else:
+                        if seq_num <= seq_row.last_sequence:
+                            await sess.rollback()
+                            raise HTTPException(
+                                status_code=status.HTTP_409_CONFLICT,
+                                detail=f"Sequence {seq_num} rejected (anti-replay).",
+                            )
+                        cas_res = await sess.execute(
+                            update(PipelineSequenceModel)
+                            .where(
+                                PipelineSequenceModel.id == composite_key,
+                                PipelineSequenceModel.last_sequence < seq_num,
+                            )
+                            .values(
+                                last_sequence=seq_num,
+                                last_timestamp=verdict.timestamp,
+                                updated_at=now_ts,
+                            )
+                        )
+                        if (cas_res.rowcount or 0) == 0:
+                            await sess.rollback()
+                            raise HTTPException(
+                                status_code=status.HTTP_409_CONFLICT,
+                                detail=f"Concurrent sequence race rejected for seq={seq_num}.",
+                            )
+
+                sess.add(
+                    IdempotencyRecordModel(
+                        key=cached_batch_key,
+                        tenant_id=tenant_id,
+                        timestamp=now_ts,
+                        created_at=now_ts,
+                    )
+                )
+                for e_key in staged_event_keys:
+                    sess.add(
+                        IdempotencyRecordModel(
+                            key=e_key,
+                            tenant_id=tenant_id,
+                            timestamp=now_ts,
+                            created_at=now_ts,
+                        )
+                    )
+
+                if accepted_events:
+                    outbox_id = uuid.uuid4().hex
+                    sess.add(
+                        OutboxEventModel(
+                            id=outbox_id,
+                            tenant_id=tenant_id,
+                            aggregate_type=aggregate_type,
+                            aggregate_id=batch_id,
+                            event_type="EVENT_BUS_PUBLISH",
+                            idempotency_key=f"bus:{cached_batch_key}",
+                            payload={
+                                "sensor_id": sensor_id,
+                                "events": [ev.model_dump() for ev in accepted_events],
+                            },
+                            status="pending",
+                            created_at=now_ts,
+                        )
+                    )
+
+                await sess.commit()
+        except HTTPException:
+            raise
+        except IntegrityError:
+            _IDEMPOTENCY_CACHE.add(cached_batch_key)
+            return _dup_result()
+        except Exception as tx_err:
+            logger.error(f"[EventsAPI] Atomic ingest commit failed for batch '{batch_id}': {tx_err}")
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Atomic batch commit failed; retry safely.",
+            )
+    else:
+        created_idem_keys: List[str] = []
+        try:
+            await idempotency_repo.create({"key": cached_batch_key, "tenant_id": tenant_id, "timestamp": now_ts})
+            created_idem_keys.append(cached_batch_key)
+            for e_key in staged_event_keys:
+                await idempotency_repo.create({"key": e_key, "tenant_id": tenant_id, "timestamp": now_ts})
+                created_idem_keys.append(e_key)
+        except Exception as idem_err:
+            for k in created_idem_keys:
+                try:
+                    rows = await idempotency_repo.list(filter_query={"key": k}, limit=1)
+                    if rows and rows[0].get("id"):
+                        await idempotency_repo.delete(str(rows[0]["id"]))
+                except Exception:
+                    pass
+            logger.error(f"[EventsAPI] Fallback idempotency commit failed for batch '{batch_id}': {idem_err}")
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Fallback batch commit failed; retry safely.",
+            )
+
+        if seq_num > 0:
+            try:
+                await pipeline_guard.verify_and_advance_sequence_atomic(
+                    tenant_id=tenant_id,
+                    sensor_id=sensor_id,
+                    sequence=seq_num,
+                    timestamp=verdict.timestamp,
+                )
+            except PipelineIntegrityError as pie:
+                for k in created_idem_keys:
+                    try:
+                        rows = await idempotency_repo.list(filter_query={"key": k}, limit=1)
+                        if rows and rows[0].get("id"):
+                            await idempotency_repo.delete(str(rows[0]["id"]))
+                    except Exception:
+                        pass
+                raise HTTPException(status_code=pie.status_code, detail=str(pie))
+
+    # Populate ephemeral caches only AFTER durable commit succeeded
+    _IDEMPOTENCY_CACHE.add(cached_batch_key)
+    for e_key in staged_event_keys:
+        _IDEMPOTENCY_CACHE.add(e_key)
+    await RedisManager.check_and_set_idempotency(f"idem:{cached_batch_key}", ttl_seconds=86400)
+
+    # 3. Publish committed events downstream AFTER commit, awaiting subscriber completion
+    all_published = True
+    published_count = 0
+    for normalized in accepted_events:
+        try:
+            pub_ok = await event_bus.publish_and_wait(normalized)
+            if pub_ok:
+                published_count += 1
+            else:
+                all_published = False
+        except Exception as bus_err:
+            all_published = False
+            logger.warning(f"[EventsAPI] Error publishing committed event {normalized.event_id}: {bus_err}")
+
+    if outbox_id and all_published and PostgresManager.is_connected():
+        try:
+            from backend.database.collections import outbox_repo
+            await outbox_repo._active_pg_delegate().mark_dispatched(
+                outbox_id, {"published": len(accepted_events), "mode": "immediate_post_commit"}
+            )
+        except Exception:
+            pass
+
+    logger.info(
+        f"[EventsAPI] Ingested batch '{batch_id}' from sensor '{sensor_id}' "
+        f"(Accepted: {len(accepted_event_ids)}, Duplicates: {len(duplicate_event_ids)}, bus_ok={all_published})"
+    )
+
+    return {
+        "is_duplicate_batch": False,
+        "accepted_count": len(accepted_event_ids),
+        "duplicate_count": len(duplicate_event_ids),
+        "accepted_event_ids": accepted_event_ids,
+        "duplicate_event_ids": duplicate_event_ids,
+        "published_count": published_count,
+        "all_published": all_published,
+        "outbox_id": outbox_id,
+        "timestamp": now_iso,
+    }
+
+
 # --- Batch Ingestion Endpoint (A. Local sensor -> Central platform) ---
 
 @router.post(
@@ -167,68 +545,11 @@ async def ingest_event_batch(
 
     batch_id = payload.batch_id
     effective_idem_key = idempotency_key or batch_id
-    cached_batch_key = f"batch:{sensor_id}:{effective_idem_key}"
-
-    def _duplicate_ack() -> BatchIngestResponse:
-        all_ids = [e.event_id or f"{batch_id}-{idx}" for idx, e in enumerate(payload.events)]
-        return BatchIngestResponse(
-            status="acknowledged",
-            batch_id=batch_id,
-            sensor_id=sensor_id,
-            accepted_count=0,
-            duplicate_count=len(payload.events),
-            accepted_event_ids=[],
-            duplicate_event_ids=all_ids,
-            timestamp=get_utc_iso_now(),
-            message="Batch previously processed; duplicate batch safely acknowledged."
-        )
-
-    # Read-only deduplication check before persistence (never pre-claim Redis/cache prior to commit!)
-    if cached_batch_key in _IDEMPOTENCY_CACHE:
-        return _duplicate_ack()
-
-    existing_batch = await idempotency_repo.list(filter_query={"key": cached_batch_key}, limit=1)
-    if existing_batch:
-        _IDEMPOTENCY_CACHE.add(cached_batch_key)
-        return _duplicate_ack()
-
-    from backend.database.redis_store import RedisManager
-    try:
-        if RedisManager.is_connected() and RedisManager.client is not None:
-            if await RedisManager.client.get(f"idem:{cached_batch_key}"):
-                _IDEMPOTENCY_CACHE.add(cached_batch_key)
-                return _duplicate_ack()
-    except Exception:
-        pass
-
-    accepted_event_ids: List[str] = []
-    duplicate_event_ids: List[str] = []
-    new_event_docs: List[Dict[str, Any]] = []
-    normalized_events: List[NormalizedSecurityEvent] = []
-    staged_event_keys: List[str] = []
-
     now_iso = get_utc_iso_now()
-    now_ts = time.time()
 
-    for idx, raw_evt in enumerate(payload.events):
-        evt_id = raw_evt.event_id or f"{batch_id}-{idx}"
-        evt_cache_key = f"evt:{tenant_id}:{evt_id}"
-
-        if evt_cache_key in _IDEMPOTENCY_CACHE:
-            duplicate_event_ids.append(evt_id)
-            continue
-
-        existing_evt = await idempotency_repo.list(filter_query={"key": evt_cache_key}, limit=1)
-        if existing_evt:
-            _IDEMPOTENCY_CACHE.add(evt_cache_key)
-            duplicate_event_ids.append(evt_id)
-            continue
-
-        accepted_event_ids.append(evt_id)
-        staged_event_keys.append(evt_cache_key)
-
-        normalized = NormalizedSecurityEvent(
-            event_id=evt_id,
+    normalized_events = [
+        NormalizedSecurityEvent(
+            event_id=raw_evt.event_id or f"{batch_id}-{idx}",
             tenant_id=tenant_id,
             sensor_id=sensor_id,
             timestamp=format_utc_timestamp(raw_evt.timestamp),
@@ -241,211 +562,47 @@ async def ingest_event_batch(
             detection_source=raw_evt.detection_source or "sensor",
             severity=raw_evt.severity or "INFO",
             evidence=raw_evt.evidence or {},
-            ingestion_time=now_iso
+            ingestion_time=now_iso,
         )
-        normalized_events.append(normalized)
-        evt_doc = normalized.model_dump()
-        evt_doc["created_at"] = now_ts
-        new_event_docs.append(evt_doc)
+        for idx, raw_evt in enumerate(payload.events)
+    ]
 
-    # 1. Durably persist events & threats FIRST (fail-closed: never acknowledge unsaved data)
-    try:
-        for doc in new_event_docs:
-            await events_repo.create(doc)
-            if doc.get("severity") in ["MEDIUM", "HIGH", "CRITICAL"] or doc.get("event_type") in ["alert", "anomaly"]:
-                await threats_repo.create({
-                    "event_id": doc["event_id"],
-                    "tenant_id": doc["tenant_id"],
-                    "timestamp": time.time(),
-                    "timestamp_iso": doc["timestamp"],
-                    "src_ip": doc["source_ip"],
-                    "dst_ip": doc["destination_ip"],
-                    "src_port": doc["source_port"],
-                    "dst_port": doc["destination_port"],
-                    "protocol": doc["protocol"],
-                    "prediction": doc.get("evidence", {}).get("alert_name", f"{doc['detection_source'].upper()} {doc['event_type'].upper()}"),
-                    "severity": doc["severity"].lower(),
-                    "confidence": float(doc.get("evidence", {}).get("confidence", 0.85)),
-                    "detection_source": doc["detection_source"]
-                })
-    except Exception as db_err:
-        logger.error(f"[EventsAPI] Durable event persistence failed for batch '{batch_id}': {db_err}")
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Durable event storage failed; batch not acknowledged. Safe to retry.",
-        )
-
-    # 2. Commit idempotency + sequence CAS + downstream outbox atomically after event persistence succeeds
-    outbox_id: Optional[str] = None
-    from backend.database.postgres.connection import PostgresManager
-
-    if PostgresManager.is_connected():
-        from sqlalchemy import select, update
-        from sqlalchemy.exc import IntegrityError
-        from backend.database.postgres.models import (
-            IdempotencyRecordModel,
-            OutboxEventModel,
-            PipelineSequenceModel,
-        )
-
-        try:
-            async with PostgresManager.session() as sess:
-                # Re-verify idempotency inside transaction before inserting
-                existing_in_tx = (
-                    await sess.execute(
-                        select(IdempotencyRecordModel.id).where(IdempotencyRecordModel.key == cached_batch_key).limit(1)
-                    )
-                ).scalar_one_or_none()
-                if existing_in_tx is not None:
-                    await sess.rollback()
-                    _IDEMPOTENCY_CACHE.add(cached_batch_key)
-                    return _duplicate_ack()
-
-                # Advance pipeline sequence CAS inside the same transaction
-                if verdict.sequence_number > 0:
-                    composite_key = f"{tenant_id}:{sensor_id}"
-                    seq_row = await sess.get(PipelineSequenceModel, composite_key)
-                    if seq_row is None:
-                        sess.add(
-                            PipelineSequenceModel(
-                                id=composite_key,
-                                tenant_id=tenant_id,
-                                sensor_id=sensor_id,
-                                last_sequence=verdict.sequence_number,
-                                last_timestamp=verdict.timestamp,
-                                updated_at=now_ts,
-                            )
-                        )
-                    else:
-                        if verdict.sequence_number <= seq_row.last_sequence:
-                            await sess.rollback()
-                            raise HTTPException(
-                                status_code=status.HTTP_409_CONFLICT,
-                                detail=f"Sequence {verdict.sequence_number} rejected (anti-replay).",
-                            )
-                        cas_res = await sess.execute(
-                            update(PipelineSequenceModel)
-                            .where(
-                                PipelineSequenceModel.id == composite_key,
-                                PipelineSequenceModel.last_sequence < verdict.sequence_number,
-                            )
-                            .values(
-                                last_sequence=verdict.sequence_number,
-                                last_timestamp=verdict.timestamp,
-                                updated_at=now_ts,
-                            )
-                        )
-                        if (cas_res.rowcount or 0) == 0:
-                            await sess.rollback()
-                            raise HTTPException(
-                                status_code=status.HTTP_409_CONFLICT,
-                                detail=f"Concurrent sequence race rejected for seq={verdict.sequence_number}.",
-                            )
-
-                sess.add(
-                    IdempotencyRecordModel(
-                        key=cached_batch_key,
-                        tenant_id=tenant_id,
-                        timestamp=now_ts,
-                        created_at=now_ts,
-                    )
-                )
-                for e_key in staged_event_keys:
-                    sess.add(
-                        IdempotencyRecordModel(
-                            key=e_key,
-                            tenant_id=tenant_id,
-                            timestamp=now_ts,
-                            created_at=now_ts,
-                        )
-                    )
-
-                if new_event_docs:
-                    outbox_id = uuid.uuid4().hex
-                    sess.add(
-                        OutboxEventModel(
-                            id=outbox_id,
-                            tenant_id=tenant_id,
-                            aggregate_type="telemetry_batch",
-                            aggregate_id=batch_id,
-                            event_type="EVENT_BUS_PUBLISH",
-                            idempotency_key=f"bus:{cached_batch_key}",
-                            payload={"sensor_id": sensor_id, "events": [ev.model_dump() for ev in normalized_events]},
-                            status="pending",
-                            created_at=now_ts,
-                        )
-                    )
-
-                await sess.commit()
-        except HTTPException:
-            raise
-        except IntegrityError:
-            _IDEMPOTENCY_CACHE.add(cached_batch_key)
-            return _duplicate_ack()
-        except Exception as tx_err:
-            logger.error(f"[EventsAPI] Atomic ingest commit failed for batch '{batch_id}': {tx_err}")
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="Atomic batch commit failed; retry safely.",
-            )
-    else:
-        # InMemory/Mongo non-PG fallback: advance sequence & persist idempotency AFTER event writes succeed
-        if verdict.sequence_number > 0:
-            try:
-                await pipeline_guard.verify_and_advance_sequence_atomic(
-                    tenant_id=tenant_id,
-                    sensor_id=sensor_id,
-                    sequence=verdict.sequence_number,
-                    timestamp=verdict.timestamp,
-                )
-            except PipelineIntegrityError as pie:
-                raise HTTPException(status_code=pie.status_code, detail=str(pie))
-
-        await idempotency_repo.create({"key": cached_batch_key, "tenant_id": tenant_id, "timestamp": now_ts})
-        for e_key in staged_event_keys:
-            await idempotency_repo.create({"key": e_key, "tenant_id": tenant_id, "timestamp": now_ts})
-
-    # Populate ephemeral caches only AFTER durable commit succeeded
-    _IDEMPOTENCY_CACHE.add(cached_batch_key)
-    for e_key in staged_event_keys:
-        _IDEMPOTENCY_CACHE.add(e_key)
-    await RedisManager.check_and_set_idempotency(f"idem:{cached_batch_key}", ttl_seconds=86400)
-
-    # 3. Publish committed events downstream AFTER commit, checking boolean backpressure return
-    all_published = True
-    for normalized in normalized_events:
-        try:
-            pub_ok = await event_bus.publish(normalized)
-            if not pub_ok:
-                all_published = False
-        except Exception as bus_err:
-            all_published = False
-            logger.warning(f"[EventsAPI] Error publishing committed event {normalized.event_id}: {bus_err}")
-
-    if outbox_id and all_published and PostgresManager.is_connected():
-        try:
-            from backend.database.collections import outbox_repo
-            await outbox_repo._active_pg_delegate().mark_dispatched(
-                outbox_id, {"published": len(normalized_events), "mode": "immediate_post_commit"}
-            )
-        except Exception:
-            pass
-
-    logger.info(
-        f"[EventsAPI] Ingested batch '{batch_id}' from sensor '{sensor_id}' "
-        f"(Accepted: {len(accepted_event_ids)}, Duplicates: {len(duplicate_event_ids)}, bus_ok={all_published})"
+    result = await ingest_normalized_events_durable(
+        tenant_id=tenant_id,
+        sensor_id=sensor_id,
+        batch_id=batch_id,
+        effective_idem_key=effective_idem_key,
+        verdict=verdict,
+        events=normalized_events,
+        aggregate_type="telemetry_batch",
     )
+
+    if result["is_duplicate_batch"]:
+        return BatchIngestResponse(
+            status="acknowledged",
+            batch_id=batch_id,
+            sensor_id=sensor_id,
+            accepted_count=0,
+            duplicate_count=result["duplicate_count"],
+            accepted_event_ids=[],
+            duplicate_event_ids=result["duplicate_event_ids"],
+            timestamp=result["timestamp"],
+            message="Batch previously processed; duplicate batch safely acknowledged.",
+        )
 
     return BatchIngestResponse(
         status="acknowledged",
         batch_id=batch_id,
         sensor_id=sensor_id,
-        accepted_count=len(accepted_event_ids),
-        duplicate_count=len(duplicate_event_ids),
-        accepted_event_ids=accepted_event_ids,
-        duplicate_event_ids=duplicate_event_ids,
-        timestamp=now_iso,
-        message=f"Batch processed. {len(accepted_event_ids)} accepted, {len(duplicate_event_ids)} duplicates ignored."
+        accepted_count=result["accepted_count"],
+        duplicate_count=result["duplicate_count"],
+        accepted_event_ids=result["accepted_event_ids"],
+        duplicate_event_ids=result["duplicate_event_ids"],
+        timestamp=result["timestamp"],
+        message=(
+            f"Batch processed. {result['accepted_count']} accepted, "
+            f"{result['duplicate_count']} duplicates ignored."
+        ),
     )
 
 

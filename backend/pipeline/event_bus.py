@@ -24,6 +24,7 @@ class SecurityEventBus:
         self.max_queue_size = max_queue_size
         self._semaphore: Optional[asyncio.Semaphore] = None
         self._active_tasks: Set[asyncio.Task] = set()
+        self._inline_inflight: int = 0
         self._dropped_count = 0
         self._is_closing = False
 
@@ -41,50 +42,45 @@ class SecurityEventBus:
         if callback in self._subscribers:
             self._subscribers.remove(callback)
 
-    async def publish(self, event: NormalizedSecurityEvent, timeout: float = 2.0) -> bool:
-        """
-        Publishes an event to all subscribers with bounded concurrency and backpressure.
-        If the bus is shutting down (closing state), immediately rejects publication.
-        If active pending tasks reach max_queue_size, waits up to timeout for capacity;
-        if capacity is not available within timeout, applies backpressure and drops event.
-        Guarantees atomic queue-limit verification and task enrollment under lock.
-        Returns True if dispatched, False if rejected due to backpressure or closing state.
-        """
+    async def _dispatch_subscribers(self, event: NormalizedSecurityEvent) -> bool:
+        """Executes all subscriber callbacks under the concurrency semaphore."""
+        all_ok = True
+        async with self._get_semaphore():
+            for callback in list(self._subscribers):
+                try:
+                    await callback(event)
+                except Exception as e:
+                    all_ok = False
+                    logger.warning(
+                        f"[SecurityEventBus] Subscriber {getattr(callback, '__name__', 'cb')} "
+                        f"failed on event {getattr(event, 'event_id', '?')}: {e}"
+                    )
+        return all_ok
+
+    async def _acquire_slot(
+        self,
+        event: NormalizedSecurityEvent,
+        timeout: float,
+        start_time: float,
+        on_acquired: Optional[Callable[[], bool]] = None,
+    ) -> bool:
+        """Checks closing state and queue-depth backpressure under lock, recording recent events."""
         if self._is_closing:
-            logger.warning(f"[SecurityEventBus] Bus is closing. Rejected publication for event {getattr(event, 'event_id', '?')}.")
+            logger.warning(
+                f"[SecurityEventBus] Bus is closing. Rejected publication for event {getattr(event, 'event_id', '?')}."
+            )
             return False
 
-        sem = self._get_semaphore()
-
-        async def _bounded_dispatch(ev: NormalizedSecurityEvent):
-            async with sem:
-                for callback in list(self._subscribers):
-                    try:
-                        await callback(ev)
-                    except Exception as e:
-                        logger.warning(
-                            f"[SecurityEventBus] Subscriber {getattr(callback, '__name__', 'cb')} "
-                            f"failed on event {getattr(ev, 'event_id', '?')}: {e}"
-                        )
-
-        # Atomic backpressure limit check and task enrollment under lock with timeout
-        start_time = time.time()
         while True:
             async with self._lock:
                 if self._is_closing:
                     return False
-                if len(self._active_tasks) < self.max_queue_size:
+                if (len(self._active_tasks) + self._inline_inflight) < self.max_queue_size:
                     self._recent_events.append(event)
-                    try:
-                        task = asyncio.create_task(_bounded_dispatch(event))
-                        self._active_tasks.add(task)
-                        task.add_done_callback(self._active_tasks.discard)
-                        return True
-                    except RuntimeError as rt_err:
-                        logger.debug(f"[SecurityEventBus] Direct fallback dispatch: {rt_err}")
-                        return False
+                    if on_acquired is not None:
+                        return on_acquired()
+                    return True
 
-            # Queue at capacity: check if backpressure wait timeout exceeded
             elapsed = time.time() - start_time
             if elapsed >= timeout:
                 async with self._lock:
@@ -95,7 +91,66 @@ class SecurityEventBus:
                         f"Total dropped: {self._dropped_count}"
                     )
                     return False
-            await asyncio.sleep(min(0.01, timeout))
+            await asyncio.sleep(min(0.01, max(0.0, timeout)))
+
+    async def publish(self, event: NormalizedSecurityEvent, timeout: float = 2.0) -> bool:
+        """
+        Publishes an event to all subscribers with bounded concurrency and backpressure.
+        If the bus is shutting down (closing state), immediately rejects publication.
+        If active pending tasks reach max_queue_size, waits up to timeout for capacity;
+        if capacity is not available within timeout, applies backpressure and drops event.
+        Guarantees atomic queue-limit verification and task enrollment under lock.
+        Returns True if dispatched, False if rejected due to backpressure or closing state.
+        """
+        start_time = time.time()
+
+        def _schedule() -> bool:
+            try:
+                task = asyncio.create_task(self._dispatch_subscribers(event))
+                self._active_tasks.add(task)
+                task.add_done_callback(self._active_tasks.discard)
+                return True
+            except RuntimeError as rt_err:
+                logger.debug(f"[SecurityEventBus] Direct fallback dispatch: {rt_err}")
+                return False
+
+        return await self._acquire_slot(event, timeout, start_time, on_acquired=_schedule)
+
+    async def publish_and_wait(self, event: NormalizedSecurityEvent, timeout: float = 5.0) -> bool:
+        """
+        Publishes an event and awaits every subscriber callback inline under bounded concurrency.
+        Returns True only when backpressure allows acceptance and all subscribers complete without
+        raising or timing out; returns False if closing, backpressure-dropped, timed out, or if any
+        subscriber raises an exception.
+        """
+        start_time = time.time()
+
+        def _reserve_inline() -> bool:
+            self._inline_inflight += 1
+            return True
+
+        slot_ok = await self._acquire_slot(event, timeout, start_time, on_acquired=_reserve_inline)
+        if not slot_ok:
+            return False
+
+        try:
+            remaining = max(0.001, timeout - (time.time() - start_time))
+            return await asyncio.wait_for(self._dispatch_subscribers(event), timeout=remaining)
+        except (asyncio.TimeoutError, TimeoutError):
+            async with self._lock:
+                self._dropped_count += 1
+            logger.warning(
+                f"[SecurityEventBus] publish_and_wait timed out after {timeout}s "
+                f"for event {getattr(event, 'event_id', '?')}."
+            )
+            return False
+        except Exception as e:
+            logger.warning(
+                f"[SecurityEventBus] publish_and_wait failed for event {getattr(event, 'event_id', '?')}: {e}"
+            )
+            return False
+        finally:
+            self._inline_inflight = max(0, self._inline_inflight - 1)
 
     async def drain(self, timeout: float = 5.0):
         """Awaits completion of all currently in-flight dispatch tasks."""

@@ -78,15 +78,12 @@ class SensorTrustEngine:
         tenant_id: str,
         hint_data: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """Resolves verified IP/MAC targets for physical firewall/SDN enforcement on trust collapse."""
+        """Resolves verified control-plane IP/MAC targets for physical firewall/SDN enforcement on trust collapse."""
         import ipaddress as _ipaddr
 
+        # hint_data from untrusted heartbeat telemetry is intentionally ignored
+        _ = hint_data
         targets: Dict[str, Any] = {}
-        hint = hint_data or {}
-        if hint.get("ip_address"):
-            targets["target_ip"] = str(hint["ip_address"])
-        if hint.get("mac_address"):
-            targets["target_mac"] = str(hint["mac_address"])
 
         try:
             repo = self._get_repo()
@@ -95,16 +92,18 @@ class SensorTrustEngine:
                 docs = await repo.list(filter_query={"sensor_id": sensor_id}, limit=1)
             if docs:
                 doc = docs[0]
-                if "target_ip" not in targets and doc.get("ip_address"):
-                    targets["target_ip"] = str(doc["ip_address"])
-                elif "target_ip" not in targets and doc.get("hostname"):
+                trusted_ip = doc.get("trusted_ip_address") or doc.get("ip_address")
+                if trusted_ip:
+                    targets["target_ip"] = str(trusted_ip)
+                elif doc.get("hostname"):
                     try:
                         _ipaddr.ip_address(str(doc["hostname"]).strip())
                         targets["target_ip"] = str(doc["hostname"]).strip()
                     except ValueError:
                         pass
-                if "target_mac" not in targets and doc.get("mac_address"):
-                    targets["target_mac"] = str(doc["mac_address"])
+                trusted_mac = doc.get("trusted_mac_address") or doc.get("mac_address")
+                if trusted_mac:
+                    targets["target_mac"] = str(trusted_mac)
         except Exception as err:
             logger.debug(f"[SensorTrustEngine] Network target resolution note for {sensor_id}: {err}")
         return targets
@@ -323,7 +322,7 @@ class SensorTrustEngine:
             if state.trust_score < 0.50:
                 try:
                     from backend.self_defense.response_controller import response_controller
-                    targets = await self._resolve_network_targets(sensor_id, tenant_id, heartbeat_data)
+                    targets = await self._resolve_network_targets(sensor_id, tenant_id)
                     await response_controller.handle_trust_collapse(
                         sensor_id=sensor_id,
                         tenant_id=tenant_id,

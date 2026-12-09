@@ -110,6 +110,8 @@ class CentralManagementService:
             "hostname": req.hostname,
             "ip_address": req.ip_address,
             "mac_address": req.mac_address,
+            "trusted_ip_address": req.ip_address,
+            "trusted_mac_address": req.mac_address,
             "listening_interface": req.listening_interface or "eth0",
             "environment": req.environment,
             "api_key_hash": key_hash,
@@ -192,15 +194,25 @@ class CentralManagementService:
         else:
             status = SensorHealthStatus.HEALTHY.value
 
-        # Stage 2: Evaluate continuous Sensor Trust (carrying verified host IP/MAC targets)
+        # Stage 2: Evaluate continuous Sensor Trust (never trust heartbeat-supplied IP/MAC as containment targets)
         tenant_id = sensor.get("tenant_id", "default")
-        resolved_ip = getattr(req, "ip_address", None) or sensor.get("ip_address")
-        resolved_mac = getattr(req, "mac_address", None) or sensor.get("mac_address")
         hb_payload = req.model_dump()
-        if resolved_ip:
-            hb_payload.setdefault("ip_address", resolved_ip)
-        if resolved_mac:
-            hb_payload.setdefault("mac_address", resolved_mac)
+        reported_ip = hb_payload.pop("ip_address", None)
+        reported_mac = hb_payload.pop("mac_address", None)
+        if reported_ip:
+            hb_payload["reported_ip_address"] = reported_ip
+        if reported_mac:
+            hb_payload["reported_mac_address"] = reported_mac
+
+        registered_ip = sensor.get("trusted_ip_address") or sensor.get("ip_address")
+        registered_mac = sensor.get("trusted_mac_address") or sensor.get("mac_address")
+        if (
+            (reported_ip and registered_ip and str(reported_ip).strip() != str(registered_ip).strip())
+            or (reported_mac and registered_mac and str(reported_mac).strip().lower() != str(registered_mac).strip().lower())
+        ):
+            logger.warning(
+                f"[CentralManagement] Sensor {req.sensor_id} reported address differs from control-plane registered target"
+            )
 
         from backend.self_defense.sensor_trust import sensor_trust_engine
         reported_ts = getattr(req, "timestamp", None)
@@ -224,10 +236,10 @@ class CentralManagementService:
             "uptime_seconds": req.uptime_seconds,
             "updated_at": now
         }
-        if resolved_ip:
-            updates["ip_address"] = resolved_ip
-        if resolved_mac:
-            updates["mac_address"] = resolved_mac
+        if reported_ip:
+            updates["reported_ip_address"] = reported_ip
+        if reported_mac:
+            updates["reported_mac_address"] = reported_mac
 
         if req.software_version:
             updates["software_version"] = req.software_version

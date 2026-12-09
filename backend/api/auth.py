@@ -21,7 +21,7 @@ from backend.auth.exceptions import (
     InvalidTokenError,
     WeakPasswordError
 )
-from backend.database.exceptions import DocumentNotFoundError
+from backend.database.exceptions import DocumentNotFoundError, DuplicateKeyError
 from backend.utils.logger import get_logger
 from backend.self_defense.management_monitor import (
     management_monitor,
@@ -70,12 +70,24 @@ async def initial_setup(
     async with _SETUP_LOCK:
         existing_flag = await settings_repo.list({"key": "system_setup"}, limit=1)
         if existing_flag:
-            val_obj = existing_flag[0].get("value") if isinstance(existing_flag[0].get("value"), dict) else existing_flag[0]
+            existing_doc = existing_flag[0]
+            existing_id = str(existing_doc.get("id") or "system_setup")
+            val_obj = existing_doc.get("value") if isinstance(existing_doc.get("value"), dict) else existing_doc
             if val_obj.get("setup_completed"):
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
                     detail="System setup has already been completed. Setup mode is permanently disabled.",
                 )
+            if val_obj.get("status") == "in_progress":
+                expires_at = float(val_obj.get("expires_at") or 0)
+                if expires_at > time.time():
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail="System setup is currently in progress.",
+                    )
+                await settings_repo.delete(existing_id)
+            else:
+                await settings_repo.delete(existing_id)
 
         admins = await users_repo.list({"role": Role.ADMIN.value}, limit=1)
         if admins:
@@ -96,25 +108,37 @@ async def initial_setup(
             )
 
         tenant_id = (request.tenant_id or "").strip() or "default"
+        admin_created = False
+        user_id = None
+        lock_doc_id: Optional[str] = None
         try:
-            # Atomic setup sentinel reservation via unique settings key in PG before user insert
+            # Reserve an expiring in-progress sentinel before user creation so crashes recover cleanly
             try:
-                await settings_repo.create(
+                lock_doc_id = await settings_repo.create(
                     {
                         "id": "system_setup",
                         "key": "system_setup",
                         "value": {
-                            "setup_completed": True,
-                            "completed_at": time.time(),
+                            "setup_completed": False,
+                            "status": "in_progress",
+                            "expires_at": time.time() + 30.0,
                             "admin_email": request.email,
                         },
                         "updated_at": time.time(),
                     }
                 )
-            except Exception as sentinel_err:
+            except DuplicateKeyError as sentinel_err:
+                latest = await settings_repo.list({"key": "system_setup"}, limit=1)
+                if latest:
+                    latest_val = latest[0].get("value") if isinstance(latest[0].get("value"), dict) else latest[0]
+                    if latest_val.get("setup_completed"):
+                        raise HTTPException(
+                            status_code=status.HTTP_403_FORBIDDEN,
+                            detail="System setup has already been completed. Setup mode is permanently disabled.",
+                        ) from sentinel_err
                 raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail="System setup has already been completed. Setup mode is permanently disabled.",
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="System setup is currently in progress.",
                 ) from sentinel_err
 
             user_id = await auth_service.register_user(
@@ -125,6 +149,33 @@ async def initial_setup(
                 username=request.username,
                 tenant_id=tenant_id,
             )
+            admin_created = True
+
+            completed_data = {
+                "value": {
+                    "setup_completed": True,
+                    "status": "completed",
+                    "completed_at": time.time(),
+                    "admin_email": request.email,
+                },
+                "updated_at": time.time(),
+            }
+            target_id = lock_doc_id or "system_setup"
+            try:
+                await settings_repo.update(target_id, completed_data)
+            except Exception:
+                try:
+                    await settings_repo.delete(target_id)
+                except Exception:
+                    pass
+                await settings_repo.create(
+                    {
+                        "id": "system_setup",
+                        "key": "system_setup",
+                        **completed_data,
+                    }
+                )
+
             logger.info(f"[AuthService] Initial administrator account '{request.email}' created successfully.")
             return {
                 "success": True,
@@ -137,13 +188,18 @@ async def initial_setup(
         except HTTPException:
             raise
         except (InvalidCredentialsError, WeakPasswordError) as e:
-            # Release sentinel ONLY if validation failed before creating admin
-            try:
-                await settings_repo.delete("system_setup")
-            except Exception:
-                pass
+            if not admin_created and lock_doc_id:
+                try:
+                    await settings_repo.delete(lock_doc_id)
+                except Exception:
+                    pass
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
         except Exception as e:
+            if not admin_created and lock_doc_id:
+                try:
+                    await settings_repo.delete(lock_doc_id)
+                except Exception:
+                    pass
             logger.error(f"[AuthService] Initial setup failed: {e}")
             raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to initialize administrator.")
 
