@@ -96,15 +96,56 @@ class AuthMiddleware(BaseHTTPMiddleware):
                 )
 
             sub = payload.get("sub")
-            if sub:
+            token_role = payload.get("role")
+            if sub and token_role in ("sensor", "sensor_ingest"):
+                from backend.database.collections import sensors_repo
+                try:
+                    s_recs = await sensors_repo.list(filter_query={"sensor_id": sub}, limit=1)
+                except Exception as db_err:
+                    logger.error(f"[AuthMiddleware] Sensor lookup DB error for {sub}: {db_err}")
+                    return JSONResponse(
+                        status_code=503,
+                        content={"error": "ServiceUnavailable", "message": "Authentication store temporarily unavailable."},
+                    )
+                if not s_recs:
+                    return JSONResponse(
+                        status_code=401,
+                        headers={"WWW-Authenticate": "Bearer error=\"invalid_token\""},
+                        content={"error": "InvalidTokenError", "message": "Sensor account not found."},
+                    )
+                s_rec = s_recs[0]
+                if not s_rec.get("is_active", True) or s_rec.get("status") in (
+                    "revoked",
+                    "deactivated",
+                    "disabled",
+                    "quarantined",
+                ):
+                    return JSONResponse(
+                        status_code=401,
+                        headers={"WWW-Authenticate": "Bearer error=\"invalid_token\""},
+                        content={"error": "Unauthorized", "message": "Sensor is inactive, revoked, or quarantined."},
+                    )
+                token_tenant = str(payload.get("tenant_id") or "").strip()
+                db_sensor_tenant = str(s_rec.get("tenant_id") or "default").strip()
+                if token_tenant and token_tenant != db_sensor_tenant:
+                    return JSONResponse(
+                        status_code=403,
+                        content={"error": "Forbidden", "message": "Sensor token tenant identity mismatch."},
+                    )
+                payload["tenant_id"] = db_sensor_tenant
+            elif sub:
                 from backend.database.collections import users_repo
                 from backend.database.exceptions import DocumentNotFoundError
                 try:
                     user_rec = await users_repo.get(sub)
                 except DocumentNotFoundError:
                     user_rec = None
-                except Exception:
-                    user_rec = None
+                except Exception as db_err:
+                    logger.error(f"[AuthMiddleware] User lookup DB error for {sub}: {db_err}")
+                    return JSONResponse(
+                        status_code=503,
+                        content={"error": "ServiceUnavailable", "message": "Authentication store temporarily unavailable."},
+                    )
 
                 if user_rec is not None:
                     if (

@@ -41,8 +41,11 @@ class OutboxDispatcher:
 
     @staticmethod
     def _exec_key(event: Dict[str, Any]) -> str:
-        idem = event.get("idempotency_key") or event.get("id")
-        return f"outbox_exec:{idem}"
+        tenant_id = str(event.get("tenant_id") or "default")
+        idem = str(event.get("idempotency_key") or event.get("id") or "")
+        if f":{tenant_id}:" in idem or idem.startswith(f"{tenant_id}:"):
+            return f"outbox_exec:{idem}"
+        return f"outbox_exec:{tenant_id}:{idem}"
 
     async def _already_executed(self, exec_key: str) -> bool:
         async with PostgresManager.session() as sess:

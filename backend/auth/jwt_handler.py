@@ -9,11 +9,26 @@ from backend.config.security import get_environment, is_production_env, validate
 
 logger = get_logger(__name__)
 
+_ALLOWED_JWT_ALGORITHMS = {"HS256", "HS384", "HS512"}
+
+def validate_jwt_algorithm(alg: Optional[str]) -> str:
+    cleaned = (alg or "HS256").strip()
+    if cleaned not in _ALLOWED_JWT_ALGORITHMS:
+        raise RuntimeError(
+            f"FATAL SECURITY ERROR: Unsupported or unsafe JWT_ALGORITHM={cleaned!r}. "
+            f"Allowed algorithms: {sorted(_ALLOWED_JWT_ALGORITHMS)}"
+        )
+    return cleaned
+
 ENVIRONMENT = get_environment()
 JWT_SECRET_KEY = validate_production_secret("JWT_SECRET_KEY", os.getenv("JWT_SECRET_KEY"))
 
-JWT_ALGORITHM = os.getenv("JWT_ALGORITHM", "HS256")
-JWT_ACCESS_EXPIRY_MINUTES = int(os.getenv("JWT_ACCESS_EXPIRY_MINUTES", "1440"))  # 24 hours
+JWT_ALGORITHM = validate_jwt_algorithm(os.getenv("JWT_ALGORITHM", "HS256"))
+JWT_ACCESS_EXPIRY_MINUTES = int(os.getenv("JWT_ACCESS_EXPIRY_MINUTES", "60"))
+if JWT_ACCESS_EXPIRY_MINUTES > 120 and is_production_env():
+    logger.warning(
+        f"SECURITY WARNING: JWT_ACCESS_EXPIRY_MINUTES={JWT_ACCESS_EXPIRY_MINUTES} exceeds recommended 60-minute limit in production."
+    )
 JWT_REFRESH_EXPIRY_DAYS = int(os.getenv("JWT_REFRESH_EXPIRY_DAYS", "7"))
 
 # RFC 7519 issuer and audience claims for strict token scoping

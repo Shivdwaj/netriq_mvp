@@ -11,7 +11,7 @@ from backend.auth.roles import Capabilities, Role, get_request_role
 from backend.auth.permissions import require_permission
 from backend.utils.logger import get_logger
 from backend.adapters import suricata_adapter, zeek_adapter
-from backend.api.events import ingest_normalized_events_durable
+from backend.api.events import _BoundedIdempotencyCache, ingest_normalized_events_durable
 from backend.pipeline.deduplicator import deduplicator
 from backend.services.central_management_service import central_management_service
 from backend.schemas.management import (
@@ -33,16 +33,20 @@ class IngestResponse(BaseModel):
     status: str
     events_ingested: int
     events_published: int
+    events_transformed: int = 0
+    events_rejected: int = 0
+    partial_failure: bool = False
 
-# Replay protection: cache recent event hashes (sliding memory set)
-_INGEST_REPLAY_CACHE = set()
+# Bounded LRU + TTL replay protection (never wipes entire cache on capacity)
 _MAX_REPLAY_CACHE = 100000
+_INGEST_REPLAY_CACHE = _BoundedIdempotencyCache(maxsize=_MAX_REPLAY_CACHE, ttl_seconds=3600.0)
 
 async def require_sensor_identity(req: Request) -> Dict[str, Any]:
     """
-    Dedicated sensor-ingestion permission dependency (Critical Security Fix).
-    Enforces that callers submitting telemetry must authenticate as a registered sensor
-    via 'X-Sensor-Key' or 'Authorization: Bearer <sensor-token>'.
+    Dedicated sensor-ingestion permission dependency.
+    Strictly restricts raw sensor telemetry routes to registered, active sensor
+    identities ('sensor' or 'sensor_ingest') bound to their tenant.
+    Human accounts (Admin, Analyst, Viewer) are explicitly rejected.
     """
     auth_user = getattr(req.state, "user", None)
     x_sensor_key = req.headers.get("X-Sensor-Key")
@@ -51,53 +55,87 @@ async def require_sensor_identity(req: Request) -> Dict[str, Any]:
         try:
             key_hash = hashlib.sha256(x_sensor_key.encode("utf-8")).hexdigest()
             sensors = await sensors_repo.list(filter_query={"api_key_hash": key_hash}, limit=1)
-            if sensors:
-                s = sensors[0]
-                # Reject inactive, revoked, or quarantined sensors
-                if not s.get("is_active", True) or s.get("status") in ("revoked", "deactivated", "disabled", "quarantined"):
-                    raise HTTPException(
-                        status_code=status.HTTP_401_UNAUTHORIZED,
-                        detail="Sensor authentication failed: Sensor key has been revoked, deactivated, or quarantined."
-                    )
-                auth_user = {
-                    "sub": s["sensor_id"],
-                    "sensor_id": s["sensor_id"],
-                    "username": s.get("name", "sensor"),
-                    "role": "sensor",
-                    "tenant_id": s.get("tenant_id", "default"),
-                    "software_type": s.get("software_type", "sensor")
-                }
-                req.state.user = auth_user
-        except HTTPException:
-            raise
         except Exception as e:
-            logger.warning(f"Error checking sensor API key: {e}")
+            logger.error(f"Error verifying sensor API key: {e}")
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Sensor authentication store temporarily unavailable.",
+            ) from e
+        if sensors:
+            s = sensors[0]
+            if not s.get("is_active", True) or s.get("status") in (
+                "revoked",
+                "deactivated",
+                "disabled",
+                "quarantined",
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Sensor authentication failed: Sensor key has been revoked, deactivated, or quarantined.",
+                )
+            auth_user = {
+                "sub": s["sensor_id"],
+                "sensor_id": s["sensor_id"],
+                "username": s.get("name", "sensor"),
+                "role": "sensor",
+                "tenant_id": s.get("tenant_id", "default"),
+                "software_type": s.get("software_type", "sensor"),
+            }
+            req.state.user = auth_user
 
     if not auth_user:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Sensor authentication required: Provide a valid 'X-Sensor-Key' header or Bearer token."
+            detail="Sensor authentication required: Provide a valid 'X-Sensor-Key' header or sensor Bearer token.",
         )
 
-    # If authenticated via Bearer token as a sensor, ensure it has not been revoked/deactivated
     user_role = auth_user.get("role")
-    sensor_id = auth_user.get("sensor_id") or auth_user.get("sub")
-    if user_role in ("sensor", "sensor_ingest") and sensor_id:
-        try:
-            s_recs = await sensors_repo.list(filter_query={"sensor_id": sensor_id}, limit=1)
-            if s_recs and (not s_recs[0].get("is_active", True) or s_recs[0].get("status") in ("revoked", "deactivated", "disabled", "quarantined")):
-                raise HTTPException(
-                    status_code=status.HTTP_401_UNAUTHORIZED,
-                    detail="Sensor authentication failed: Sensor has been revoked, deactivated, or quarantined."
-                )
-        except HTTPException:
-            raise
-        except Exception as e:
-            logger.warning(f"Error checking sensor active status: {e}")
-    if user_role not in (Role.ADMIN.value, "sensor", "sensor_ingest", Role.ANALYST.value):
+    if user_role not in ("sensor", "sensor_ingest"):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Forbidden: Caller lacks sensor telemetry ingestion permissions."
+            detail="Forbidden: Raw sensor telemetry ingestion is restricted to registered sensor identities.",
+        )
+
+    sensor_id = auth_user.get("sensor_id") or auth_user.get("sub")
+    if not sensor_id:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Sensor authentication failed: Missing sensor identity.",
+        )
+
+    try:
+        s_recs = await sensors_repo.list(filter_query={"sensor_id": sensor_id}, limit=1)
+    except Exception as e:
+        logger.error(f"Error checking sensor record for {sensor_id}: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Sensor verification store temporarily unavailable.",
+        ) from e
+
+    if not s_recs:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Sensor authentication failed: Registered sensor record not found.",
+        )
+
+    sensor_doc = s_recs[0]
+    if not sensor_doc.get("is_active", True) or sensor_doc.get("status") in (
+        "revoked",
+        "deactivated",
+        "disabled",
+        "quarantined",
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Sensor authentication failed: Sensor has been revoked, deactivated, or quarantined.",
+        )
+
+    auth_tenant = str(auth_user.get("tenant_id") or "default").strip()
+    db_tenant = str(sensor_doc.get("tenant_id") or "default").strip()
+    if auth_tenant != db_tenant:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Forbidden: Sensor tenant identity mismatch.",
         )
 
     return auth_user
@@ -435,51 +473,69 @@ def _compute_record_hash(rec: Dict[str, Any]) -> str:
     return hashlib.sha256(json.dumps(rec, sort_keys=True, default=str).encode("utf-8")).hexdigest()
 
 
-def _record_replay_hashes(records: List[Dict[str, Any]]) -> None:
+async def _record_replay_hashes(records: List[Dict[str, Any]]) -> None:
+    from backend.database.redis_store import RedisManager
     for rec in records:
         if not isinstance(rec, dict):
             continue
-        if len(_INGEST_REPLAY_CACHE) >= _MAX_REPLAY_CACHE:
-            _INGEST_REPLAY_CACHE.clear()
-        _INGEST_REPLAY_CACHE.add(_compute_record_hash(rec))
+        rec_hash = _compute_record_hash(rec)
+        _INGEST_REPLAY_CACHE.add(rec_hash)
+        try:
+            await RedisManager.check_and_set_idempotency(f"replay:raw:{rec_hash}", ttl_seconds=3600)
+        except Exception:
+            pass
 
 
-def _validate_and_filter_records(
+async def _validate_and_filter_records(
     records: List[Dict[str, Any]],
     now: float,
     commit_cache: bool = True,
 ) -> List[Dict[str, Any]]:
-    """Enforces replay protection and timestamp freshness filtering."""
+    """Enforces bounded/shared replay protection and strict timestamp validation."""
+    from backend.database.redis_store import RedisManager
     valid = []
     for rec in records:
         if not isinstance(rec, dict):
             continue
 
-        # Replay check via record signature
+        # Replay check via bounded LRU cache + shared Redis
         rec_hash = _compute_record_hash(rec)
         if rec_hash in _INGEST_REPLAY_CACHE:
             logger.warning("[SensorIngest] Duplicate event hash detected; dropping potential replay.")
             continue
+        try:
+            if RedisManager.is_connected() and RedisManager.client is not None:
+                if await RedisManager.client.get(f"replay:raw:{rec_hash}"):
+                    _INGEST_REPLAY_CACHE.add(rec_hash)
+                    logger.warning("[SensorIngest] Shared Redis replay hash detected; dropping replay.")
+                    continue
+        except Exception:
+            pass
 
-        # Timestamp freshness check (allow window: past 24 hours to future 5 minutes)
-        ts = rec.get("timestamp") or rec.get("ts")
-        if ts:
+        # Strict timestamp freshness check (allow window: past 24 hours to future 5 minutes)
+        ts = rec.get("timestamp") if "timestamp" in rec else rec.get("ts")
+        if ts is not None and ts != "":
             try:
                 if isinstance(ts, (int, float)):
                     event_time = float(ts)
-                else:
-                    clean_ts = str(ts).replace("Z", "+00:00")
+                elif isinstance(ts, str):
+                    clean_ts = ts.strip().replace("Z", "+00:00")
                     event_time = datetime.fromisoformat(clean_ts).timestamp()
+                else:
+                    raise ValueError("Unsupported timestamp type")
                 if (now - event_time) > 86400 or (event_time - now) > 300:
                     logger.warning(f"[SensorIngest] Stale or future event timestamp detected ({ts}); dropping.")
                     continue
-            except Exception:
-                pass
+            except Exception as ts_err:
+                logger.warning(f"[SensorIngest] Malformed event timestamp rejected ({ts}): {ts_err}")
+                continue
 
         if commit_cache:
-            if len(_INGEST_REPLAY_CACHE) >= _MAX_REPLAY_CACHE:
-                _INGEST_REPLAY_CACHE.clear()
             _INGEST_REPLAY_CACHE.add(rec_hash)
+            try:
+                await RedisManager.check_and_set_idempotency(f"replay:raw:{rec_hash}", ttl_seconds=3600)
+            except Exception:
+                pass
         valid.append(rec)
     return valid
 
@@ -548,8 +604,8 @@ async def _handle_raw_sensor_ingest(
             raise HTTPException(status_code=pie.status_code, detail=str(pie))
 
         now = time.time()
-        filtered_records = _validate_and_filter_records(records, now, commit_cache=False)
-        trust_tag = await _evaluate_sensor_trust_telemetry(req, tenant_id, len(records))
+        filtered_records = await _validate_and_filter_records(records, now, commit_cache=False)
+        trust_tag = await _evaluate_sensor_trust_telemetry(req, tenant_id, len(filtered_records))
 
         # Autonomous Response Controller (ARC) Telemetry Quarantine Check
         try:
@@ -609,7 +665,7 @@ async def _handle_raw_sensor_ingest(
             deduplicator._seen_signatures.update(dedup_snapshot)
             raise
 
-        _record_replay_hashes(filtered_records)
+        await _record_replay_hashes(filtered_records)
 
         if ingest_res.get("is_duplicate_batch"):
             return IngestResponse(
@@ -623,10 +679,24 @@ async def _handle_raw_sensor_ingest(
             if not normalized_events
             else ingest_res["accepted_count"]
         )
+        transformed_cnt = len(normalized_events)
+        published_cnt = int(ingest_res["published_count"])
+        rejected_cnt = max(0, transformed_cnt - published_cnt) if not ingest_res.get("is_duplicate_batch") else 0
+        is_partial = rejected_cnt > 0 or (transformed_cnt > 0 and not ingest_res.get("all_published", True))
+        if is_partial and transformed_cnt > 0:
+            drop_rate = rejected_cnt / max(1, transformed_cnt)
+            if drop_rate >= 0.1:
+                logger.critical(
+                    f"[SensorIngest] ALERT: High EventBus drop rate ({rejected_cnt}/{transformed_cnt}, "
+                    f"{drop_rate:.0%}) for sensor {sensor_id} in tenant {tenant_id}; pending retry via outbox."
+                )
         return IngestResponse(
-            status="success",
+            status="partial_success" if is_partial else "success",
             events_ingested=events_ingested,
-            events_published=ingest_res["published_count"],
+            events_published=published_cnt,
+            events_transformed=transformed_cnt,
+            events_rejected=rejected_cnt,
+            partial_failure=is_partial,
         )
     except HTTPException:
         raise

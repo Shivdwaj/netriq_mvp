@@ -318,18 +318,26 @@ class AutonomousResponseController:
         self,
         approver_id: str,
         notes: str = "",
+        requester_id: Optional[str] = None,
+        verification_evidence: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
         Deactivates Safe Mode and restores normal automated responses once models are validated.
-        Requires explicit administrator approval.
+        Requires explicit non-anonymous administrator approval (and rejects self-approval if requester_id supplied).
         """
+        clean_approver = (approver_id or "").strip()
+        if not clean_approver or clean_approver.lower() in ("anonymous", "unknown", "none"):
+            raise PermissionError("Safe Mode recovery requires a verified authenticated approver_id.")
+        if requester_id and requester_id.strip() == clean_approver:
+            raise PermissionError("Two-person recovery violation: requester cannot self-approve Safe Mode exit.")
+
         async with self._lock:
             from backend.self_defense.intelligence_guard import intelligence_guard
             intelligence_guard.deactivate_safe_mode()
             self._automated_blocks_suspended = False
 
             now = get_utc_now_timestamp()
-            logger.info(f"[ARC] Safe Mode DEACTIVATED by {approver_id}. Automated blocks resumed.")
+            logger.info(f"[ARC] Safe Mode DEACTIVATED by {clean_approver}. Automated blocks resumed.")
 
             # Sealed Audit
             try:
@@ -337,8 +345,12 @@ class AutonomousResponseController:
                     action="SAFE_MODE_DEACTIVATED",
                     resource_type="intelligence",
                     resource_id="ml_models",
-                    actor={"approver_id": approver_id},
-                    details={"notes": notes, "automated_blocks_resumed": True},
+                    actor={"approver_id": clean_approver, "requester_id": requester_id},
+                    details={
+                        "notes": notes,
+                        "verification_evidence": verification_evidence or {},
+                        "automated_blocks_resumed": True,
+                    },
                     status="SUCCESS",
                 )
             except Exception as ae:
@@ -349,8 +361,8 @@ class AutonomousResponseController:
                 severity=AlertSeverity.INFO,
                 category=AlertCategory.SAFE_MODE_DEACTIVATED,
                 source="arc.recovery",
-                message=f"Safe Detection Mode deactivated by {approver_id}. Normal ML operations restored.",
-                details={"approver_id": approver_id, "notes": notes},
+                message=f"Safe Detection Mode deactivated by {clean_approver}. Normal ML operations restored.",
+                details={"approver_id": clean_approver, "requester_id": requester_id, "notes": notes},
             )
             await self.broadcast_alert(alert)
 

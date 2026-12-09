@@ -23,10 +23,10 @@ export const Sidebar = () => {
   const { role } = useAuth();
 
   const [systemHealth, setSystemHealth] = useState({
-    status: 'healthy',
-    components: { database: 'online', model_manager: 'online', live_monitor: 'running' },
+    status: 'unknown',
+    components: { database: 'checking', model_manager: 'checking', live_monitor: 'checking' },
   });
-  const [lastUpdated, setLastUpdated] = useState('Just now');
+  const [lastUpdated, setLastUpdated] = useState('Checking...');
 
   useEffect(() => {
     let isMounted = true;
@@ -39,7 +39,10 @@ export const Sidebar = () => {
         }
       } catch (err) {
         if (isMounted) {
-          setSystemHealth((prev) => ({ ...prev, status: 'degraded' }));
+          setSystemHealth({
+            status: 'unavailable',
+            components: { database: 'unavailable', model_manager: 'unavailable', live_monitor: 'unavailable' },
+          });
         }
       }
     };

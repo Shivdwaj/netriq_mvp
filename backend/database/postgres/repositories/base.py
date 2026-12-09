@@ -229,12 +229,60 @@ class PostgresBaseRepository:
         return await self.list(query, limit=limit, skip=skip, sort_by=sort_by)
 
     async def update_by_tenant(self, tenant_id: str, doc_id: str, data: Dict[str, Any]) -> bool:
-        await self.get_by_tenant(tenant_id, doc_id)
-        return await self.update(doc_id, data)
+        if not tenant_id or tenant_id == "global" or "tenant_id" not in self._column_names:
+            await self.get_by_tenant(tenant_id, doc_id)
+            return await self.update(doc_id, data)
+        async with PostgresManager.session() as sess:
+            existing = (
+                await sess.execute(
+                    select(self.model_cls).where(
+                        self.model_cls.id == str(doc_id),
+                        self.model_cls.tenant_id == str(tenant_id),
+                    )
+                )
+            ).scalar_one_or_none()
+            if existing is None:
+                raise DocumentNotFoundError(
+                    f"Document with ID {doc_id} not found in {self.collection_name} for tenant {tenant_id}"
+                )
+            split = self._split_payload(data)
+            split.pop("id", None)
+            extra = split.pop("extra_metadata", None)
+            values_map: Dict[str, Any] = dict(split)
+            if extra and "extra_metadata" in self._column_names:
+                merged_extra = dict(getattr(existing, "extra_metadata", None) or {})
+                merged_extra.update(extra)
+                values_map["extra_metadata"] = merged_extra
+            if not values_map:
+                return True
+            res = await sess.execute(
+                update(self.model_cls)
+                .where(
+                    self.model_cls.id == str(doc_id),
+                    self.model_cls.tenant_id == str(tenant_id),
+                )
+                .values(**values_map)
+            )
+            await sess.commit()
+            return (res.rowcount or 0) == 1
 
     async def delete_by_tenant(self, tenant_id: str, doc_id: str) -> bool:
-        await self.get_by_tenant(tenant_id, doc_id)
-        return await self.delete(doc_id)
+        if not tenant_id or tenant_id == "global" or "tenant_id" not in self._column_names:
+            await self.get_by_tenant(tenant_id, doc_id)
+            return await self.delete(doc_id)
+        async with PostgresManager.session() as sess:
+            res = await sess.execute(
+                delete(self.model_cls).where(
+                    self.model_cls.id == str(doc_id),
+                    self.model_cls.tenant_id == str(tenant_id),
+                )
+            )
+            await sess.commit()
+            if (res.rowcount or 0) == 0:
+                raise DocumentNotFoundError(
+                    f"Document with ID {doc_id} not found in {self.collection_name} for tenant {tenant_id}"
+                )
+            return True
 
     async def count_by_tenant(self, tenant_id: str, filter_query: Optional[Dict[str, Any]] = None) -> int:
         query = dict(filter_query) if filter_query else {}

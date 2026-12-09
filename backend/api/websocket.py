@@ -27,7 +27,21 @@ _preauth_lock = asyncio.Lock()
 
 
 async def _acquire_preauth_slot(client_ip: str) -> bool:
-    """Limits concurrent unauthenticated WebSocket connections per IP to prevent socket exhaustion."""
+    """Limits concurrent unauthenticated WebSocket connections per IP across workers via Redis when available."""
+    try:
+        from backend.database.redis_store import RedisManager
+
+        if RedisManager.is_connected() and RedisManager.client is not None:
+            rkey = f"ws:preauth:{client_ip}"
+            count = int(await RedisManager.client.incr(rkey))
+            await RedisManager.client.expire(rkey, 15)
+            if count > MAX_PREAUTH_PER_IP:
+                await RedisManager.client.decr(rkey)
+                return False
+            return True
+    except Exception:
+        pass
+
     async with _preauth_lock:
         count = _preauth_connections.get(client_ip, 0)
         if count >= MAX_PREAUTH_PER_IP:
@@ -38,6 +52,18 @@ async def _acquire_preauth_slot(client_ip: str) -> bool:
 
 async def _release_preauth_slot(client_ip: str):
     """Releases the unauthenticated connection slot for the IP."""
+    try:
+        from backend.database.redis_store import RedisManager
+
+        if RedisManager.is_connected() and RedisManager.client is not None:
+            rkey = f"ws:preauth:{client_ip}"
+            val = int(await RedisManager.client.decr(rkey))
+            if val <= 0:
+                await RedisManager.client.delete(rkey)
+            return
+    except Exception:
+        pass
+
     async with _preauth_lock:
         if client_ip in _preauth_connections:
             _preauth_connections[client_ip] = max(0, _preauth_connections[client_ip] - 1)
@@ -68,7 +94,13 @@ async def websocket_endpoint(websocket: WebSocket):
         return
 
     await websocket.accept()
-    token = websocket.query_params.get("token")
+    default_qtok = "false" if is_production_env() else "true"
+    allow_query_token = os.getenv("NETRIQ_ALLOW_WS_QUERY_TOKEN", default_qtok).strip().lower() in ("true", "1", "yes")
+    token = websocket.query_params.get("token") if allow_query_token else None
+    if not allow_query_token and websocket.query_params.get("token"):
+        logger.warning("[WebSocket] Query-string JWT rejected; send token in auth handshake frame.")
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+        return
     user_id = None
     role = None
 
@@ -127,8 +159,10 @@ async def websocket_endpoint(websocket: WebSocket):
             user_rec = await users_repo.get(user_id)
         except DocumentNotFoundError:
             user_rec = None
-        except Exception:
-            user_rec = None
+        except Exception as db_err:
+            logger.error(f"[WebSocket] User lookup DB error for {user_id}: {db_err}")
+            await websocket.close(code=status.WS_1011_INTERNAL_ERROR)
+            return
 
         if user_rec is not None:
             if (
@@ -196,6 +230,10 @@ async def websocket_endpoint(websocket: WebSocket):
                     user = await users_repo.get(user_id)
                 except DocumentNotFoundError:
                     user = None
+                except Exception as db_err:
+                    logger.error(f"[WebSocket] Periodic session check DB error for {user_id}: {db_err}")
+                    await websocket.close(code=status.WS_1011_INTERNAL_ERROR)
+                    break
                 if (
                     (user is None and is_production_env())
                     or (

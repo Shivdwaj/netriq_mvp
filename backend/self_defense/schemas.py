@@ -179,6 +179,8 @@ class SensorTrustScore(BaseModel):
     consecutive_healthy: int = Field(default=0)
     last_heartbeat_timestamp: Optional[float] = None
     heartbeat_intervals: List[float] = Field(default_factory=list)
+    volume_history: List[int] = Field(default_factory=list)
+    state_version: int = Field(default=0)
     recent_anomalies: List[SensorAnomalyEvent] = Field(default_factory=list)
     updated_at: float = Field(default_factory=get_utc_now_timestamp)
     updated_at_iso: str = Field(default_factory=get_utc_now_iso)

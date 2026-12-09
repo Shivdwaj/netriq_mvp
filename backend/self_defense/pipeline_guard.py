@@ -143,9 +143,17 @@ class PipelineIntegrityGuard:
         """Evaluates runtime strict mode (mandatory true in production unless explicitly overridden)."""
         if is_production_env():
             if os.getenv("NETRIQ_ALLOW_LEGACY_PIPELINE_IN_PROD", "false").lower() in ("true", "1", "yes"):
+                logger.critical(
+                    "[PipelineGuard] SECURITY WARNING: NETRIQ_ALLOW_LEGACY_PIPELINE_IN_PROD is enabled in production!"
+                )
                 return False
             return True
         return os.getenv("NETRIQ_PIPELINE_STRICT_INTEGRITY", str(self.strict_mode).lower()).lower() in ("true", "1", "yes")
+
+    @staticmethod
+    def get_allowed_key_versions() -> set[str]:
+        raw = os.getenv("NETRIQ_PIPELINE_ALLOWED_KEY_VERSIONS", "v1,v2")
+        return {v.strip() for v in raw.split(",") if v.strip()}
 
     def _get_repo(self):
         if self._repo is not None:
@@ -418,7 +426,12 @@ class PipelineIntegrityGuard:
         sig_header = get_header("X-Sensor-Signature")
         seq_header = get_header("X-Sensor-Sequence")
         ts_header = get_header("X-Sensor-Timestamp")
-        key_ver_header = get_header("X-Sensor-Key-Version") or "v1"
+        key_ver_header = (get_header("X-Sensor-Key-Version") or "v1").strip()
+
+        if key_ver_header not in self.get_allowed_key_versions():
+            raise InvalidSignatureError(
+                f"Rejected unsupported or retired key version: {key_ver_header!r}."
+            )
 
         # Check for missing headers in strict mode vs migration mode
         if not sig_header or not seq_header or not ts_header:

@@ -1,7 +1,9 @@
 import asyncio
-import time
-import os
 import hashlib
+import os
+import secrets
+import time
+from collections import defaultdict
 from typing import Dict, Any, Optional
 
 from backend.utils.logger import get_logger
@@ -22,6 +24,7 @@ from backend.config.security import is_production_env, revoke_jti
 from backend.database.collections import settings_repo, users_repo
 
 logger = get_logger(__name__)
+_USER_OP_LOCKS: Dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
 
 # Configurable lockout settings
 LOGIN_MAX_ATTEMPTS = int(os.getenv("LOGIN_MAX_ATTEMPTS", "5"))
@@ -115,18 +118,46 @@ class AuthService:
             
         # 3. Verify Password
         if not verify_password(password, user.get("hashed_password", "")):
-            # Handle failed attempt
-            failed_attempts = user.get("failed_login_attempts", 0) + 1
-            updates = {"failed_login_attempts": failed_attempts}
-            
-            if failed_attempts >= LOGIN_MAX_ATTEMPTS:
-                lockout_end = now + (LOGIN_LOCKOUT_MINUTES * 60)
-                updates["locked_until"] = lockout_end
-                logger.warning(f"Account {email} locked due to too many failed attempts.")
-                
-            upd_res = users_repo.update(user_id, updates)
-            if asyncio.iscoroutine(upd_res) or hasattr(upd_res, "__await__"):
-                await upd_res
+            lockout_secs = LOGIN_LOCKOUT_MINUTES * 60
+            from backend.database.postgres.connection import PostgresManager
+
+            if PostgresManager.is_connected():
+                from sqlalchemy import case, update
+                from backend.database.postgres.models import UserModel
+
+                async with PostgresManager.session() as sess:
+                    new_count_expr = UserModel.failed_login_attempts + 1
+                    stmt = (
+                        update(UserModel)
+                        .where(UserModel.id == user_id)
+                        .values(
+                            failed_login_attempts=new_count_expr,
+                            locked_until=case(
+                                (new_count_expr >= LOGIN_MAX_ATTEMPTS, now + lockout_secs),
+                                else_=UserModel.locked_until,
+                            ),
+                            updated_at=now,
+                        )
+                        .returning(UserModel.failed_login_attempts)
+                    )
+                    res = await sess.execute(stmt)
+                    failed_attempts = int(res.scalar_one_or_none() or 1)
+                    await sess.commit()
+                if failed_attempts >= LOGIN_MAX_ATTEMPTS:
+                    logger.warning(f"Account {email} locked due to too many failed attempts.")
+            else:
+                async with _USER_OP_LOCKS[user_id]:
+                    get_res = users_repo.get(user_id)
+                    fresh_res = (await get_res) if (asyncio.iscoroutine(get_res) or hasattr(get_res, "__await__")) else get_res
+                    fresh_user = fresh_res if isinstance(fresh_res, dict) else user
+                    failed_attempts = int(fresh_user.get("failed_login_attempts", 0)) + 1
+                    updates: Dict[str, Any] = {"failed_login_attempts": failed_attempts}
+                    if failed_attempts >= LOGIN_MAX_ATTEMPTS:
+                        updates["locked_until"] = now + lockout_secs
+                        logger.warning(f"Account {email} locked due to too many failed attempts.")
+                    upd_res = users_repo.update(user_id, updates)
+                    if asyncio.iscoroutine(upd_res) or hasattr(upd_res, "__await__"):
+                        await upd_res
             raise InvalidCredentialsError("Invalid email or password.")
             
         # 4. Success: Reset lockout counters
@@ -214,38 +245,71 @@ class AuthService:
         if not user_id:
             raise InvalidTokenError("Refresh token missing subject (user_id).")
             
-        # 2. Fetch user and validate token rotation state
-        user = await users_repo.get(user_id)
-        if (
-            not user
-            or user.get("is_active") is False
-            or str(user.get("status", "active")).lower() in ("disabled", "inactive", "suspended", "revoked")
-        ):
-            raise InvalidTokenError("User is inactive or deleted.")
-            
-        stored_hash = user.get("active_refresh_token_hash")
-        
-        if stored_hash != self._hash_token(old_refresh_token):
-            # Token Rotation Security Alert:
-            # A validly signed old refresh token was used; revoke all active access tokens as well.
-            logger.critical(f"Token rotation anomaly detected for user {user_id}. Revoking sessions.")
-            next_tv = int(user.get("token_version", 0)) + 1
-            await users_repo.update(user_id, {"active_refresh_token_hash": None, "token_version": next_tv})
-            raise InvalidTokenError("Compromised refresh token detected. Please login again.")
-            
-        # 3. Issue new tokens (Rotation) preserving tenant_id and token_version
-        role = user.get("role", Role.VIEWER.value)
-        tenant_id = (user.get("tenant_id") or "").strip()
-        if not tenant_id:
-            if is_production_env():
-                raise InvalidTokenError("User account missing tenant assignment.")
-            tenant_id = "default"
-        token_version = int(user.get("token_version", 0))
-        new_access_token = create_access_token(user_id, role, tenant_id=tenant_id, token_version=token_version)
-        new_refresh_token = create_refresh_token(user_id)
-        
-        # Update stored refresh token hash (rotation)
-        await users_repo.update(user_id, {"active_refresh_token_hash": self._hash_token(new_refresh_token)})
+        # 2 & 3. Validate and rotate refresh token atomically (CAS against active_refresh_token_hash)
+        presented_hash = self._hash_token(old_refresh_token)
+        from backend.database.postgres.connection import PostgresManager
+
+        async with _USER_OP_LOCKS[user_id]:
+            get_res = users_repo.get(user_id)
+            user = (await get_res) if (asyncio.iscoroutine(get_res) or hasattr(get_res, "__await__")) else get_res
+            if (
+                not user
+                or user.get("is_active") is False
+                or str(user.get("status", "active")).lower() in ("disabled", "inactive", "suspended", "revoked")
+            ):
+                raise InvalidTokenError("User is inactive or deleted.")
+
+            role = user.get("role", Role.VIEWER.value)
+            tenant_id = (user.get("tenant_id") or "").strip()
+            if not tenant_id:
+                if is_production_env():
+                    raise InvalidTokenError("User account missing tenant assignment.")
+                tenant_id = "default"
+            token_version = int(user.get("token_version", 0))
+
+            new_access_token = create_access_token(user_id, role, tenant_id=tenant_id, token_version=token_version)
+            new_refresh_token = create_refresh_token(user_id)
+            new_hash = self._hash_token(new_refresh_token)
+
+            if PostgresManager.is_connected():
+                from sqlalchemy import update
+                from backend.database.postgres.models import UserModel
+
+                async with PostgresManager.session() as sess:
+                    cas_res = await sess.execute(
+                        update(UserModel)
+                        .where(
+                            UserModel.id == user_id,
+                            UserModel.active_refresh_token_hash == presented_hash,
+                        )
+                        .values(
+                            active_refresh_token_hash=new_hash,
+                            updated_at=time.time(),
+                        )
+                    )
+                    if (cas_res.rowcount or 0) != 1:
+                        next_tv = token_version + 1
+                        await sess.execute(
+                            update(UserModel)
+                            .where(UserModel.id == user_id)
+                            .values(
+                                active_refresh_token_hash=None,
+                                updated_at=time.time(),
+                            )
+                        )
+                        await sess.commit()
+                        await users_repo.update(user_id, {"active_refresh_token_hash": None, "token_version": next_tv})
+                        logger.critical(f"Token rotation CAS conflict for user {user_id}. Revoking sessions.")
+                        raise InvalidTokenError("Compromised refresh token detected. Please login again.")
+                    await sess.commit()
+            else:
+                stored_hash = user.get("active_refresh_token_hash")
+                if stored_hash != presented_hash:
+                    logger.critical(f"Token rotation anomaly detected for user {user_id}. Revoking sessions.")
+                    next_tv = token_version + 1
+                    await users_repo.update(user_id, {"active_refresh_token_hash": None, "token_version": next_tv})
+                    raise InvalidTokenError("Compromised refresh token detected. Please login again.")
+                await users_repo.update(user_id, {"active_refresh_token_hash": new_hash})
         
         logger.info(f"Token refreshed successfully for user: {user_id}")
         return {

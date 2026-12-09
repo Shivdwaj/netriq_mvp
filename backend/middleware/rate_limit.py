@@ -18,16 +18,17 @@ DEFAULT_GENERAL_LIMIT = int(os.getenv("RATE_LIMIT_GENERAL_MAX", "300"))
 DEFAULT_AUTH_LIMIT = int(os.getenv("RATE_LIMIT_AUTH_MAX", "30"))
 DEFAULT_INGEST_LIMIT = int(os.getenv("RATE_LIMIT_INGEST_MAX", "1200"))
 DEFAULT_WINDOW_SECONDS = 60
+MAX_PAYLOAD_BYTES_LIMIT = int(os.getenv("RATE_LIMIT_MAX_PAYLOAD_BYTES", str(5 * 1024 * 1024)))
 
 
 class RateLimitMiddleware(BaseHTTPMiddleware):
     """
-    Hardened in-memory sliding/fixed-window rate limiter.
+    Hardened multi-store rate limiter.
     Features:
-    1. Multi-tier bucket partitioning (Auth vs Ingest vs General).
-    2. Bounded LRU-style eviction: never drops the entire cache on threshold overflow.
-    3. Fail-secure handling with structured HTTP 429 response and Retry-After header.
-    4. Safe client IP extraction.
+    1. Multi-tier bucket partitioning (Auth vs Ingest vs General) + per-sensor / per-tenant keys.
+    2. Shared Redis + PostgreSQL counters with fail-closed controls for sensitive/production tiers.
+    3. Payload Content-Length enforcement.
+    4. Bounded LRU eviction on non-critical local fallback.
     """
     def __init__(
         self,
@@ -61,11 +62,24 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             return "auth", self.auth_max, self.window_seconds
 
         # Machine telemetry / sensor ingestion endpoints
-        if path.startswith("/api/v1/sensor") or "/sensors/heartbeat" in path or "/sensors/eve" in path:
+        if path.startswith("/api/v1/sensor") or path.startswith("/api/v1/events") or "/sensors/heartbeat" in path or "/sensors/eve" in path:
             return "ingest", self.ingest_max, self.window_seconds
 
         # General application routes
         return "general", self.max_requests, self.window_seconds
+
+    def _build_rate_limit_keys(self, request: Request, bucket: str, client_ip: str, path: str) -> list[str]:
+        import hashlib
+        keys = [f"auth:{client_ip}:{path}" if bucket == "auth" else f"{bucket}:{client_ip}"]
+        if bucket == "ingest":
+            tenant_hdr = (request.headers.get("X-Tenant-ID") or "").strip()
+            if tenant_hdr:
+                keys.append(f"ingest:tenant:{tenant_hdr}")
+            skey = request.headers.get("X-Sensor-Key")
+            if skey:
+                skey_fp = hashlib.sha256(skey.encode("utf-8")).hexdigest()[:16]
+                keys.append(f"ingest:sensor:{skey_fp}")
+        return keys
 
     def _evict_stale_or_oldest(self, now: float):
         """
@@ -85,22 +99,29 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
                 self._cache.popitem(last=False)
 
     @staticmethod
-    def _is_auth_fail_closed() -> bool:
-        return os.getenv(
-            "RATE_LIMIT_AUTH_FAIL_CLOSED",
-            "true" if is_production_env() else "false",
-        ).lower() in ("true", "1", "yes")
+    def _is_tier_fail_closed(bucket: str) -> bool:
+        if bucket == "auth":
+            return os.getenv(
+                "RATE_LIMIT_AUTH_FAIL_CLOSED",
+                "true" if is_production_env() else "false",
+            ).lower() in ("true", "1", "yes")
+        if bucket == "ingest":
+            return os.getenv(
+                "RATE_LIMIT_INGEST_FAIL_CLOSED",
+                "true" if is_production_env() else "false",
+            ).lower() in ("true", "1", "yes")
+        return False
 
     @staticmethod
-    def _rate_limit_unavailable_response(path: str) -> JSONResponse:
+    def _rate_limit_unavailable_response(path: str, bucket: str = "auth") -> JSONResponse:
         logger.critical(
-            f"[RateLimit] FAIL-CLOSED: Shared rate-limit stores unavailable for auth route {path}."
+            f"[RateLimit] FAIL-CLOSED: Shared rate-limit stores unavailable for {bucket} route {path}."
         )
         return JSONResponse(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             content={
-                "error": "AuthRateLimitUnavailable",
-                "message": "Authentication rate-limit verification unavailable; failing closed.",
+                "error": "RateLimitUnavailable",
+                "message": f"Shared rate-limit verification unavailable for {bucket} tier; failing closed.",
             },
         )
 
@@ -112,20 +133,35 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         if path in ("/api/v1/health", "/health", "/docs", "/openapi.json", "/redoc"):
             return await call_next(request)
 
+        content_len = request.headers.get("content-length")
+        if content_len:
+            try:
+                if int(content_len) > MAX_PAYLOAD_BYTES_LIMIT:
+                    return JSONResponse(
+                        status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                        content={"error": "PayloadTooLarge", "message": "Request payload exceeds configured byte limit."},
+                    )
+            except ValueError:
+                pass
+
         bucket, limit, window = self._determine_bucket_and_limit(path)
-        cache_key = f"{bucket}:{client_ip}" if bucket != "auth" else f"auth:{client_ip}:{path}"
+        limit_keys = self._build_rate_limit_keys(request, bucket, client_ip, path)
         now = time.time()
 
         try:
             try:
                 from backend.database.redis_store import RedisManager
                 if RedisManager.is_connected():
-                    redis_res = await RedisManager.incr_window(f"rl:{cache_key}", window)
-                    if redis_res is not None:
+                    all_ok = True
+                    for ckey in limit_keys:
+                        redis_res = await RedisManager.incr_window(f"rl:{ckey}", window)
+                        if redis_res is None:
+                            all_ok = False
+                            break
                         count, retry_after = redis_res
                         if count > limit:
                             logger.warning(
-                                f"[RateLimit] Redis rate limit exceeded for {client_ip} on [{bucket}] {path} "
+                                f"[RateLimit] Redis rate limit exceeded for {ckey} on [{bucket}] {path} "
                                 f"({count}/{limit}). Retry-After: {retry_after}s"
                             )
                             return JSONResponse(
@@ -137,6 +173,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
                                 },
                                 headers={"Retry-After": str(retry_after)}
                             )
+                    if all_ok:
                         return await call_next(request)
             except Exception as redis_err:
                 logger.warning(f"[RateLimit] Redis evaluation failed ({redis_err}); checking PostgreSQL shared fallback.")
@@ -145,28 +182,31 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             from backend.database.postgres.connection import PostgresManager
             if PostgresManager.is_connected():
                 from backend.database.postgres.repositories import PostgresRateLimitRepository
-                pg_res = await PostgresRateLimitRepository().incr_window(f"rl:{cache_key}", window)
-                count, retry_after = pg_res
-                if count > limit:
-                    logger.warning(
-                        f"[RateLimit] PostgreSQL shared fallback limit exceeded for {client_ip} on [{bucket}] {path} "
-                        f"({count}/{limit}). Retry-After: {retry_after}s"
-                    )
-                    return JSONResponse(
-                        status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                        content={
-                            "error": "TooManyRequests",
-                            "message": f"Rate limit exceeded for {bucket} tier. Try again in {retry_after} seconds.",
-                            "retry_after": retry_after,
-                        },
-                        headers={"Retry-After": str(retry_after)},
-                    )
+                pg_repo = PostgresRateLimitRepository()
+                for ckey in limit_keys:
+                    pg_res = await pg_repo.incr_window(f"rl:{ckey}", window)
+                    count, retry_after = pg_res
+                    if count > limit:
+                        logger.warning(
+                            f"[RateLimit] PostgreSQL shared fallback limit exceeded for {ckey} on [{bucket}] {path} "
+                            f"({count}/{limit}). Retry-After: {retry_after}s"
+                        )
+                        return JSONResponse(
+                            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                            content={
+                                "error": "TooManyRequests",
+                                "message": f"Rate limit exceeded for {bucket} tier. Try again in {retry_after} seconds.",
+                                "retry_after": retry_after,
+                            },
+                            headers={"Retry-After": str(retry_after)},
+                        )
                 return await call_next(request)
 
             # Neither Redis nor PostgreSQL shared store is available.
-            if bucket == "auth" and self._is_auth_fail_closed():
-                return self._rate_limit_unavailable_response(path)
+            if self._is_tier_fail_closed(bucket):
+                return self._rate_limit_unavailable_response(path, bucket)
 
+            cache_key = limit_keys[0]
             async with self._lock:
                 if len(self._cache) >= MAX_CACHE_ENTRIES:
                     self._evict_stale_or_oldest(now)
@@ -200,9 +240,9 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
 
         except Exception as e:
             logger.error(f"[RateLimit] Error during rate limit evaluation: {e}")
-            if bucket == "auth" and self._is_auth_fail_closed():
-                return self._rate_limit_unavailable_response(path)
-            # Fail safely for non-auth tiers: do not crash server, allow request with warning
+            if self._is_tier_fail_closed(bucket):
+                return self._rate_limit_unavailable_response(path, bucket)
+            # Fail safely for non-critical local tiers: do not crash server
             return await call_next(request)
 
         return await call_next(request)

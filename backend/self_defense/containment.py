@@ -276,6 +276,8 @@ class SensorContainmentManager:
         failure_action: str,
         rollback_updates: Dict[str, Any],
         cause_error: Exception,
+        raise_error_cls: type = ContainmentStorageError,
+        failure_label: str = "Outbox enqueue failed",
     ) -> None:
         """
         Rolls back persisted sensor state on fail-closed abort, verifies the restored state,
@@ -299,22 +301,22 @@ class SensorContainmentManager:
             stage=stage_label,
             status=audit_status,
             details={
-                "reason": f"Outbox enqueue failed: {cause_error}",
+                "reason": f"{failure_label}: {cause_error}",
                 "expected_restored_status": rollback_updates.get("status"),
                 "verification": verify_detail,
             },
         )
         if not audit_ok:
             raise ContainmentAuditError(
-                f"Outbox enqueue failed for {stage_label} on {sensor_id}: {cause_error}; "
+                f"{failure_label} for {stage_label} on {sensor_id}: {cause_error}; "
                 f"COMPENSATION_AUDIT_FAILED ({audit_err}) [rollback={verify_detail}]"
             )
         if not rollback_ok:
             raise ContainmentStorageError(
-                f"Outbox enqueue failed for {stage_label} on {sensor_id}: {cause_error}; "
+                f"{failure_label} for {stage_label} on {sensor_id}: {cause_error}; "
                 f"COMPENSATION_FAILED ({verify_detail})"
             )
-        raise ContainmentStorageError(f"Outbox enqueue failed for {stage_label} on {sensor_id}: {cause_error}")
+        raise raise_error_cls(f"{failure_label} for {stage_label} on {sensor_id}: {cause_error}")
 
     # --------------------------------------------------------------------------
     # Stage 1: Immediate Telemetry Quarantine & Session Disconnection
@@ -418,22 +420,24 @@ class SensorContainmentManager:
                     status="SUCCESS",
                 )
             except Exception as ae:
-                # Rollback database update on audit failure
                 logger.critical(f"[SensorContainment] FAIL-CLOSED: Audit append failed for Stage 1 on {sensor_id}: {ae}. Enforcing rollback.")
-                try:
-                    rollback_updates = {"status": "active", "is_active": True}
-                    if hasattr(repo, "update_sensor_fields"):
-                        await repo.update_sensor_fields(sensor_id, rollback_updates, tenant_id=tenant_id)
-                    elif hasattr(repo, "collection") and hasattr(repo.collection, "update_one"):
-                        await repo.collection.update_one(
-                            {"sensor_id": sensor_id, "tenant_id": tenant_id},
-                            {"$set": rollback_updates}
-                        )
-                except Exception:
-                    pass
-                raise ContainmentAuditError(f"Audit append failed during quarantine of sensor {sensor_id}: {ae}")
+                await self._abort_with_compensated_rollback(
+                    repo=repo,
+                    sensor_id=sensor_id,
+                    tenant_id=tenant_id,
+                    stage_label="STAGE_1_AUDIT_COMPENSATION",
+                    success_action="CONTAINMENT_QUARANTINE_ROLLED_BACK",
+                    failure_action="CONTAINMENT_QUARANTINE_ROLLBACK_FAILED",
+                    rollback_updates={"status": "active", "is_active": True},
+                    cause_error=ae,
+                    raise_error_cls=ContainmentAuditError,
+                    failure_label="Audit append failed",
+                )
 
             # 4. Transactional Outbox record when PostgreSQL is active (fail-closed by default)
+            import uuid
+            transition_id = str(details.get("transition_id") or uuid.uuid4().hex[:16])
+            details = {**details, "transition_id": transition_id}
             from backend.database.postgres.connection import PostgresManager
             if PostgresManager.is_connected():
                 require_outbox = os.getenv("ARC_REQUIRE_OUTBOX", "true").lower() in ("true", "1", "yes")
@@ -441,6 +445,7 @@ class SensorContainmentManager:
                     "sensor_id": sensor_id,
                     "trust_score": trust_score,
                     "reason": trigger_reason,
+                    "transition_id": transition_id,
                 }
                 for key_name in ("target_ip", "target_mac", "ip", "mac"):
                     if key_name in details:
@@ -453,7 +458,7 @@ class SensorContainmentManager:
                         aggregate_id=sensor_id,
                         event_type="STAGE_1_QUARANTINE",
                         payload=outbox_payload,
-                        idempotency_key=f"arc:stage1:{tenant_id}:{sensor_id}:{int(now)}",
+                        idempotency_key=f"arc:{tenant_id}:{sensor_id}:{transition_id}:stage1",
                     )
                 except Exception as ob_err:
                     if require_outbox:
@@ -604,16 +609,37 @@ class SensorContainmentManager:
                     status="SUCCESS",
                 )
             except Exception as ae:
-                logger.critical(f"[SensorContainment] FAIL-CLOSED: Audit append failed for Stage 2 on {sensor_id}: {ae}")
-                raise ContainmentAuditError(f"Audit append failed during revocation of sensor {sensor_id}: {ae}")
+                logger.critical(f"[SensorContainment] FAIL-CLOSED: Audit append failed for Stage 2 on {sensor_id}: {ae}. Enforcing rollback.")
+                await self._abort_with_compensated_rollback(
+                    repo=repo,
+                    sensor_id=sensor_id,
+                    tenant_id=tenant_id,
+                    stage_label="STAGE_2_AUDIT_COMPENSATION",
+                    success_action="CONTAINMENT_REVOKE_ROLLED_BACK",
+                    failure_action="CONTAINMENT_REVOKE_ROLLBACK_FAILED",
+                    rollback_updates={
+                        "status": "quarantined",
+                        "is_active": False,
+                        "revoked_at": None,
+                        "revocation_reason": None,
+                    },
+                    cause_error=ae,
+                    raise_error_cls=ContainmentAuditError,
+                    failure_label="Audit append failed",
+                )
 
             # 5. Transactional Outbox record when PostgreSQL is active (fail-closed by default)
+            import uuid
+            prior_details = current.details if (current and isinstance(current.details, dict)) else {}
+            transition_id = str(details.get("transition_id") or prior_details.get("transition_id") or uuid.uuid4().hex[:16])
+            details = {**details, "transition_id": transition_id}
             from backend.database.postgres.connection import PostgresManager
             if PostgresManager.is_connected():
                 require_outbox = os.getenv("ARC_REQUIRE_OUTBOX", "true").lower() in ("true", "1", "yes")
                 outbox_payload = {
                     "sensor_id": sensor_id,
                     "confirmation_reason": confirmation_reason,
+                    "transition_id": transition_id,
                 }
                 for key_name in ("target_ip", "target_mac", "ip", "mac"):
                     if key_name in details:
@@ -626,7 +652,7 @@ class SensorContainmentManager:
                         aggregate_id=sensor_id,
                         event_type="STAGE_2_REVOKE",
                         payload=outbox_payload,
-                        idempotency_key=f"arc:stage2:{tenant_id}:{sensor_id}:{int(now_stage2)}",
+                        idempotency_key=f"arc:{tenant_id}:{sensor_id}:{transition_id}:stage2",
                     )
                 except Exception as ob_err:
                     if require_outbox:

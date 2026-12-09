@@ -184,11 +184,14 @@ class SensorRecoveryManager:
                 pass
             raise RecoveryError(f"Database write failure during recovery: {e}", status_code=500)
 
-        # 6. Reset SensorTrustEngine score to clean baseline (Transaction Step 3)
+        # 6. Reset SensorTrustEngine score (both persisted DB and local cache) to clean baseline
         ste = self._get_ste()
         if ste:
             try:
-                ste.reset_sensor_trust(sensor_id, tenant_id, new_score=recovery_request.reset_trust_score)
+                if hasattr(ste, "persist_reset_sensor_trust"):
+                    await ste.persist_reset_sensor_trust(sensor_id, tenant_id, new_score=recovery_request.reset_trust_score)
+                else:
+                    ste.reset_sensor_trust(sensor_id, tenant_id, new_score=recovery_request.reset_trust_score)
             except Exception as se:
                 logger.warning(f"[SensorRecovery] Could not reset trust score for {sensor_id}: {se}")
 

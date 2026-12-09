@@ -467,7 +467,16 @@ async def test_sensor_ingestion_authentication_and_limits():
         res_zeek_no_auth = await client.post("/api/v1/sensors/zeek/conn", json={"id.orig_h": "192.168.1.50"})
         assert res_zeek_no_auth.status_code == 401, f"Expected 401 Unauthorized for Zeek, got {res_zeek_no_auth.status_code}"
 
-        # 2. Authenticated sensor submission succeeds
+        # 2. Authenticated active registered sensor submission succeeds
+        from backend.database.collections import sensors_repo
+        await sensors_repo.create({
+            "sensor_id": "sensor-edge-01",
+            "tenant_id": "org_demo",
+            "name": "Edge Sensor 01",
+            "is_active": True,
+            "status": "active",
+            "api_key_hash": "dummy_hash_edge_01",
+        })
         sensor_token = create_access_token("sensor-edge-01", "sensor", "org_demo")
         headers = {"Authorization": f"Bearer {sensor_token}"}
 

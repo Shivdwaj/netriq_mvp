@@ -80,9 +80,13 @@ async def lifespan(app: FastAPI):
     await AuthService().seed_initial_users()
     app.state.response_engine = ResponseEngine()  # init AFTER DB is ready
 
-    # Start Stage 6 ARC Durable Outbox Worker when PostgreSQL is active
+    # Start Stage 6 ARC Durable Outbox Worker when PostgreSQL is active (mutually exclusive with external worker)
     from backend.self_defense.outbox_worker import arc_outbox_worker
-    if PostgresManager.is_connected() and os.getenv("ARC_OUTBOX_WORKER_ENABLED", "true").lower() in ("true", "1", "yes"):
+    if (
+        PostgresManager.is_connected()
+        and os.getenv("ARC_OUTBOX_WORKER_ENABLED", "true").lower() in ("true", "1", "yes")
+        and os.getenv("ARC_OUTBOX_EXTERNAL_WORKER", "false").lower() not in ("true", "1", "yes")
+    ):
         arc_outbox_worker.start(response_engine=app.state.response_engine)
 
     # Start Independent Security Watchdog if enabled in-process (when not run as external Compose service)

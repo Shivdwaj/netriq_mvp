@@ -98,10 +98,11 @@ def validate_production_secret(
 
 
 async def revoke_jti(jti: Optional[str], ttl_seconds: int = 86400) -> None:
-    """Records a revoked JWT JTI in bounded local cache and Redis (if active)."""
+    """Records a revoked JWT JTI in bounded local cache, Redis, and PostgreSQL (if active)."""
     if not jti:
         return
-    expires_at = time.time() + max(60, ttl_seconds)
+    now = time.time()
+    expires_at = now + max(60, ttl_seconds)
     _REVOKED_JTIS[jti] = expires_at
     _REVOKED_JTIS.move_to_end(jti)
     while len(_REVOKED_JTIS) > _MAX_REVOKED_CACHE:
@@ -112,12 +113,24 @@ async def revoke_jti(jti: Optional[str], ttl_seconds: int = 86400) -> None:
 
         if RedisManager.is_connected() and RedisManager.client is not None:
             await RedisManager.client.set(f"revoked:jti:{jti}", "1", ex=max(60, ttl_seconds))
-    except Exception:
-        pass
+    except Exception as redis_err:
+        logger.warning(f"[Security] Could not persist JTI revocation to Redis: {redis_err}")
+
+    try:
+        from backend.database.postgres.connection import PostgresManager
+
+        if PostgresManager.is_connected():
+            from backend.database.collections import idempotency_repo
+
+            await idempotency_repo.create(
+                {"key": f"revoked:jti:{jti}", "tenant_id": "global", "timestamp": now}
+            )
+    except Exception as pg_err:
+        logger.debug(f"[Security] JTI PostgreSQL persistence note: {pg_err}")
 
 
 async def is_jti_revoked(jti: Optional[str]) -> bool:
-    """Checks whether an access/refresh JWT JTI has been explicitly revoked."""
+    """Checks whether an access/refresh JWT JTI has been explicitly revoked across stores."""
     if not jti:
         return False
     now = time.time()
@@ -127,15 +140,39 @@ async def is_jti_revoked(jti: Optional[str]) -> bool:
             return True
         _REVOKED_JTIS.pop(jti, None)
 
+    redis_checked = False
     try:
         from backend.database.redis_store import RedisManager
 
         if RedisManager.is_connected() and RedisManager.client is not None:
+            redis_checked = True
             if await RedisManager.client.get(f"revoked:jti:{jti}"):
                 _REVOKED_JTIS[jti] = now + 3600
                 return True
-    except Exception:
-        pass
+    except Exception as redis_err:
+        logger.warning(f"[Security] Redis JTI revocation check failed: {redis_err}")
+
+    try:
+        from backend.database.postgres.connection import PostgresManager
+
+        if PostgresManager.is_connected():
+            from backend.database.collections import idempotency_repo
+
+            rows = await idempotency_repo.list(filter_query={"key": f"revoked:jti:{jti}"}, limit=1)
+            if rows:
+                _REVOKED_JTIS[jti] = now + 3600
+                return True
+            return False
+    except Exception as pg_err:
+        logger.error(f"[Security] PostgreSQL JTI revocation check failed: {pg_err}")
+        if is_production_env() and not redis_checked:
+            return True
+
+    if is_production_env() and not redis_checked:
+        redis_expected = os.getenv("REDIS_ENABLED", "false").strip().lower() in ("true", "1", "yes")
+        if redis_expected:
+            logger.error("[Security] Neither Redis nor PostgreSQL available for JTI revocation verification; failing closed.")
+            return True
     return False
 
 

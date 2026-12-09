@@ -49,6 +49,12 @@ class _BoundedIdempotencyCache:
         while len(self._store) > self.maxsize:
             self._store.popitem(last=False)
 
+    def clear(self) -> None:
+        self._store.clear()
+
+    def __len__(self) -> int:
+        return len(self._store)
+
 
 _IDEMPOTENCY_CACHE = _BoundedIdempotencyCache()
 

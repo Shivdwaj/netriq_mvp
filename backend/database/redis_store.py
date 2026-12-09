@@ -85,24 +85,42 @@ class RedisManager:
             logger.warning(f"[RedisManager] Health check failed: {exc}")
             return False
 
+    _INCR_WINDOW_LUA = """
+    local current = redis.call('INCR', KEYS[1])
+    if current == 1 then
+        redis.call('EXPIRE', KEYS[1], tonumber(ARGV[1]))
+        return {current, tonumber(ARGV[1])}
+    end
+    local ttl = redis.call('TTL', KEYS[1])
+    if ttl <= 0 then
+        redis.call('EXPIRE', KEYS[1], tonumber(ARGV[1]))
+        ttl = tonumber(ARGV[1])
+    end
+    return {current, ttl}
+    """
+
     @classmethod
     async def incr_window(cls, key: str, window_seconds: int) -> Optional[tuple[int, int]]:
         """
-        Increments a fixed-window counter and sets TTL on first hit.
+        Atomically increments a fixed-window counter and sets TTL via Lua script.
         Returns (count, ttl_remaining) or None if Redis is offline.
         """
         if cls.client is None:
             return None
         try:
+            win = max(1, int(window_seconds))
+            if hasattr(cls.client, "eval"):
+                res = await cls.client.eval(cls._INCR_WINDOW_LUA, 1, key, win)
+                return int(res[0]), max(1, int(res[1]))
             count = int(await cls.client.incr(key))
             if count == 1:
-                await cls.client.expire(key, int(window_seconds))
-                ttl = int(window_seconds)
+                await cls.client.expire(key, win)
+                ttl = win
             else:
                 ttl = int(await cls.client.ttl(key))
                 if ttl <= 0:
-                    await cls.client.expire(key, int(window_seconds))
-                    ttl = int(window_seconds)
+                    await cls.client.expire(key, win)
+                    ttl = win
             return count, max(1, ttl)
         except Exception as exc:
             logger.debug(f"[RedisManager] incr_window degraded: {exc}")

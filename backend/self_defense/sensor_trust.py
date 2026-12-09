@@ -118,13 +118,10 @@ class SensorTrustEngine:
 
     async def get_or_create_trust_score(self, sensor_id: str, tenant_id: str) -> SensorTrustScore:
         """
-        Retrieves the trust score for a sensor, checking memory cache first,
-        then database persistence, or initializing to 1.0 for newly registered sensors.
+        Retrieves the authoritative trust score for a sensor directly from shared persistence
+        before updating the read-through local cache so multiple API workers stay consistent.
         """
         cache_key = (tenant_id, sensor_id)
-        if cache_key in self._trust_cache:
-            return self._trust_cache[cache_key]
-
         repo = self._get_repo()
         try:
             docs = await repo.list(filter_query={"sensor_id": sensor_id, "tenant_id": tenant_id}, limit=1)
@@ -133,22 +130,35 @@ class SensorTrustEngine:
 
             if docs and docs[0].get("trust_state"):
                 raw_state = docs[0]["trust_state"]
-                score_obj = SensorTrustScore(**raw_state)
-                self._trust_cache[cache_key] = score_obj
-                return score_obj
+                db_score = SensorTrustScore(**raw_state)
+                cached = self._trust_cache.get(cache_key)
+                if cached is not None and int(getattr(db_score, "state_version", 0) or 0) <= int(getattr(cached, "state_version", 0) or 0):
+                    return cached
+                self._trust_cache[cache_key] = db_score
+                self._volume_history[cache_key] = list(db_score.volume_history or [])[-20:]
+                return db_score
             elif docs and "trust_score" in docs[0]:
                 raw_score = float(docs[0]["trust_score"])
-                score_obj = SensorTrustScore(
-                    sensor_id=sensor_id,
-                    tenant_id=tenant_id,
-                    trust_score=raw_score,
-                    trust_tier=self._compute_tier(raw_score),
-                    observation_count=int(docs[0].get("packets_processed", 0)),
-                )
+                cached = self._trust_cache.get(cache_key)
+                if cached is not None and abs(cached.trust_score - raw_score) < 1e-6:
+                    score_obj = cached
+                else:
+                    score_obj = SensorTrustScore(
+                        sensor_id=sensor_id,
+                        tenant_id=tenant_id,
+                        trust_score=raw_score,
+                        trust_tier=self._compute_tier(raw_score),
+                        observation_count=int(docs[0].get("packets_processed", 0)),
+                    )
                 self._trust_cache[cache_key] = score_obj
                 return score_obj
         except Exception as e:
             logger.warning(f"[SensorTrustEngine] Could not read persisted trust state for {sensor_id}: {e}")
+            if cache_key in self._trust_cache:
+                return self._trust_cache[cache_key]
+
+        if cache_key in self._trust_cache:
+            return self._trust_cache[cache_key]
 
         # Brand new sensor defaults to 1.0 (Trusted)
         score_obj = SensorTrustScore(
@@ -163,7 +173,13 @@ class SensorTrustEngine:
         return score_obj
 
     async def _persist_state(self, state: SensorTrustScore) -> None:
-        """Persists the trust score and history into the database."""
+        """Persists the trust score, state version, and volume history into shared storage."""
+        state.state_version = int(getattr(state, "state_version", 0) or 0) + 1
+        cache_key = (state.tenant_id, state.sensor_id)
+        if cache_key in self._volume_history and not state.volume_history:
+            state.volume_history = list(self._volume_history[cache_key])[-20:]
+        self._trust_cache[cache_key] = state
+
         repo = self._get_repo()
         try:
             payload = {
@@ -347,7 +363,7 @@ class SensorTrustEngine:
         cache_key = (tenant_id, sensor_id)
         async with self._locks[cache_key]:
             state = await self.get_or_create_trust_score(sensor_id, tenant_id)
-            history = self._volume_history[cache_key]
+            history = list(state.volume_history or self._volume_history.get(cache_key) or [])
             now = get_utc_now_timestamp()
 
             if len(history) >= 5:
@@ -365,7 +381,6 @@ class SensorTrustEngine:
                             details={"batch_size": batch_size, "mean_volume": mean_vol},
                         )
                     )
-                    await self._persist_state(state)
                 # Volume collapse during active monitoring
                 elif batch_size == 0 and mean_vol > 50:
                     penalty = PENALTY_VOLUME_ANOMALY
@@ -379,11 +394,15 @@ class SensorTrustEngine:
                             details={"batch_size": batch_size, "mean_volume": mean_vol},
                         )
                     )
-                    await self._persist_state(state)
 
             history.append(batch_size)
             if len(history) > 20:
-                self._volume_history[cache_key] = history[-20:]
+                history = history[-20:]
+            state.volume_history = history
+            state.updated_at = now
+            state.updated_at_iso = get_utc_now_iso()
+            self._volume_history[cache_key] = list(history)
+            await self._persist_state(state)
 
             if state.trust_score < 0.50:
                 try:
@@ -402,7 +421,7 @@ class SensorTrustEngine:
             return state
 
     def reset_sensor_trust(self, sensor_id: str, tenant_id: str, new_score: float = 1.0) -> None:
-        """Resets the sensor trust score and clears penalty history upon authorized recovery."""
+        """Resets the sensor trust score and clears penalty/volume history in local state."""
         cache_key = (tenant_id, sensor_id)
         self._trust_cache[cache_key] = SensorTrustScore(
             sensor_id=sensor_id,
@@ -411,12 +430,22 @@ class SensorTrustEngine:
             trust_tier=self._compute_tier(new_score),
             observation_count=0,
             consecutive_healthy=0,
+            volume_history=[],
             recent_anomalies=[],
             updated_at=get_utc_now_timestamp(),
             updated_at_iso=get_utc_now_iso(),
         )
-        if cache_key in self._volume_history:
-            self._volume_history[cache_key] = []
+        self._volume_history[cache_key] = []
+
+    async def persist_reset_sensor_trust(self, sensor_id: str, tenant_id: str, new_score: float = 1.0) -> None:
+        """Resets both local cached and persisted database trust state upon authorized recovery."""
+        cache_key = (tenant_id, sensor_id)
+        async with self._locks[cache_key]:
+            prior = await self.get_or_create_trust_score(sensor_id, tenant_id)
+            prior_ver = int(getattr(prior, "state_version", 0) or 0)
+            self.reset_sensor_trust(sensor_id, tenant_id, new_score=new_score)
+            self._trust_cache[cache_key].state_version = prior_ver
+            await self._persist_state(self._trust_cache[cache_key])
 
 
     async def record_invalid_report(

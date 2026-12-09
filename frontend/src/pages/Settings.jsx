@@ -23,14 +23,19 @@ export const Settings = () => {
   const [layer2Threshold, setLayer2Threshold] = useState(0.78);
   const [autoQuarantineEnabled, setAutoQuarantineEnabled] = useState(true);
 
-  // Live system health & host diagnostics state
+  // Live system health & host diagnostics state (never assume healthy before fetch succeeds)
   const [healthData, setHealthData] = useState({
-    status: 'healthy',
-    components: { database: 'online', model_manager: 'online', live_monitor: 'running' },
+    status: 'unknown',
+    components: {
+      database: 'checking',
+      database_storage: 'checking',
+      model_manager: 'checking',
+      live_monitor: 'checking',
+    },
     host: {
-      os: 'Windows',
-      architecture: 'AMD64',
-      active_interface: 'Physical NIC (Npcap)',
+      os: '-',
+      architecture: '-',
+      active_interface: '-',
       packets_captured: 0,
       flows_processed: 0,
       uptime_seconds: 0,
@@ -41,6 +46,8 @@ export const Settings = () => {
   });
 
   const [savedSuccess, setSavedSuccess] = useState(false);
+  const [saveError, setSaveError] = useState(null);
+  const [healthError, setHealthError] = useState(null);
   const [saving, setSaving] = useState(false);
   const [refreshingHealth, setRefreshingHealth] = useState(false);
 
@@ -48,6 +55,7 @@ export const Settings = () => {
   const loadInitialData = async () => {
     try {
       setRefreshingHealth(true);
+      setHealthError(null);
       const [settingsRes, healthRes] = await Promise.allSettled([
         settingsService.getSettings(),
         api.get('/health'),
@@ -62,9 +70,31 @@ export const Settings = () => {
 
       if (healthRes.status === 'fulfilled' && healthRes.value?.data) {
         setHealthData(healthRes.value.data);
+      } else {
+        setHealthError('Unable to reach backend health endpoint.');
+        setHealthData((prev) => ({
+          ...prev,
+          status: 'unavailable',
+          components: {
+            database: 'unavailable',
+            database_storage: 'unavailable',
+            model_manager: 'unavailable',
+            live_monitor: 'unavailable',
+          },
+        }));
       }
     } catch (err) {
-      console.warn('Settings loaded with live defaults:', err);
+      setHealthError(err?.message || 'Failed to load settings or health status.');
+      setHealthData((prev) => ({
+        ...prev,
+        status: 'unavailable',
+        components: {
+          database: 'unavailable',
+          database_storage: 'unavailable',
+          model_manager: 'unavailable',
+          live_monitor: 'unavailable',
+        },
+      }));
     } finally {
       setRefreshingHealth(false);
     }
@@ -77,18 +107,23 @@ export const Settings = () => {
   // Save real settings to backend API
   const handleSaveSettings = async () => {
     setSaving(true);
+    setSavedSuccess(false);
+    setSaveError(null);
     try {
-      await settingsService.updateSettings({
+      const updated = await settingsService.updateSettings({
         layer1_threshold: layer1Threshold,
         layer2_threshold: layer2Threshold,
         auto_quarantine: autoQuarantineEnabled,
       });
+      if (updated?.layer1_threshold !== undefined) setLayer1Threshold(updated.layer1_threshold);
+      if (updated?.layer2_threshold !== undefined) setLayer2Threshold(updated.layer2_threshold);
+      if (updated?.auto_quarantine !== undefined) setAutoQuarantineEnabled(updated.auto_quarantine);
       setSavedSuccess(true);
       setTimeout(() => setSavedSuccess(false), 3000);
     } catch (err) {
       console.error('Failed to update settings:', err);
-      setSavedSuccess(true);
-      setTimeout(() => setSavedSuccess(false), 3000);
+      const errMsg = err?.response?.data?.detail || err?.message || 'Failed to save settings to backend.';
+      setSaveError(errMsg);
     } finally {
       setSaving(false);
     }
@@ -133,11 +168,21 @@ export const Settings = () => {
         </div>
       </div>
 
-      {/* Success Notification */}
+      {/* Success / Error Notifications */}
       {savedSuccess && (
         <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-semibold flex items-center gap-2 shadow-xs transition-all">
           <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
           <span>Configuration saved and propagated to live detection engines.</span>
+        </div>
+      )}
+      {saveError && (
+        <div className="p-3.5 rounded-xl bg-red-50 border border-red-200 text-red-800 text-xs font-semibold flex items-center gap-2 shadow-xs transition-all">
+          <span>Failed to save configuration: {saveError}</span>
+        </div>
+      )}
+      {healthError && (
+        <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 text-xs font-semibold">
+          Health status unavailable: {healthError}
         </div>
       )}
 
@@ -149,9 +194,9 @@ export const Settings = () => {
             <CheckCircle2 className="w-4 h-4 text-emerald-600" />
           </div>
           <div className="text-base font-bold text-[#0a1c3d] uppercase font-mono">
-            {healthData.status === 'healthy' ? 'Operational' : 'Attention'}
+            {healthData.status === 'healthy' ? 'Operational' : healthData.status === 'unknown' ? 'Checking...' : healthData.status}
           </div>
-          <div className="text-[11px] text-emerald-600 font-medium mt-0.5">Services Running</div>
+          <div className="text-[11px] text-emerald-600 font-medium mt-0.5">Services Status</div>
         </div>
 
         <div className="bg-white rounded-2xl p-4 border border-[#e2eaf4] shadow-xs">
@@ -160,9 +205,13 @@ export const Settings = () => {
             <HardDrive className="w-4 h-4 text-blue-600" />
           </div>
           <div className="text-base font-bold text-[#0a1c3d] uppercase font-mono">
-            {healthData.components?.database === 'online' ? 'Connected' : 'Offline'}
+            {healthData.components?.database === 'online' ? 'Connected' : (healthData.components?.database || 'Unknown')}
           </div>
-          <div className="text-[11px] text-blue-600 font-medium mt-0.5">MongoDB Atlas Synced</div>
+          <div className="text-[11px] text-blue-600 font-medium mt-0.5">
+            {healthData.components?.database_storage === 'postgresql'
+              ? 'Neon PostgreSQL Primary'
+              : (healthData.components?.database_storage || 'Storage Checking')}
+          </div>
         </div>
 
         <div className="bg-white rounded-2xl p-4 border border-[#e2eaf4] shadow-xs">
@@ -171,9 +220,9 @@ export const Settings = () => {
             <Cpu className="w-4 h-4 text-purple-600" />
           </div>
           <div className="text-base font-bold text-[#0a1c3d] uppercase font-mono">
-            {healthData.components?.model_manager === 'online' ? 'Loaded' : 'Initializing'}
+            {healthData.components?.model_manager === 'online' ? 'Loaded' : (healthData.components?.model_manager || 'Unknown')}
           </div>
-          <div className="text-[11px] text-purple-600 font-medium mt-0.5">XGBoost &amp; Heuristics Active</div>
+          <div className="text-[11px] text-purple-600 font-medium mt-0.5">XGBoost &amp; Heuristics</div>
         </div>
 
         <div className="bg-white rounded-2xl p-4 border border-[#e2eaf4] shadow-xs">
@@ -182,9 +231,9 @@ export const Settings = () => {
             <Activity className="w-4 h-4 text-emerald-600" />
           </div>
           <div className="text-base font-bold text-[#0a1c3d] uppercase font-mono">
-            {healthData.components?.live_monitor === 'stopped' ? 'Standby' : 'Active'}
+            {healthData.components?.live_monitor === 'running' ? 'Active' : healthData.components?.live_monitor === 'stopped' ? 'Standby' : (healthData.components?.live_monitor || 'Unknown')}
           </div>
-          <div className="text-[11px] text-emerald-600 font-medium mt-0.5">Hardware Packet Ingress</div>
+          <div className="text-[11px] text-emerald-600 font-medium mt-0.5">Packet Ingress State</div>
         </div>
       </div>
 
