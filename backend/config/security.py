@@ -97,36 +97,66 @@ def validate_production_secret(
     return secrets.token_hex(32)
 
 
-async def revoke_jti(jti: Optional[str], ttl_seconds: int = 86400) -> None:
-    """Records a revoked JWT JTI in bounded local cache, Redis, and PostgreSQL (if active)."""
+async def revoke_jti(jti: Optional[str], ttl_seconds: int = 86400) -> bool:
+    """
+    Records a revoked JWT JTI across local cache, Redis, and PostgreSQL (if active).
+    Returns True only when required durable/shared revocation persistence succeeds.
+    Returns False if an active/configured durable revocation store fails to persist.
+    """
     if not jti:
-        return
+        return True
     now = time.time()
     expires_at = now + max(60, ttl_seconds)
-    _REVOKED_JTIS[jti] = expires_at
-    _REVOKED_JTIS.move_to_end(jti)
-    while len(_REVOKED_JTIS) > _MAX_REVOKED_CACHE:
-        _REVOKED_JTIS.popitem(last=False)
 
+    redis_enabled = os.getenv("REDIS_ENABLED", "false").strip().lower() in ("true", "1", "yes")
+    redis_written = False
+    redis_failed = False
     try:
         from backend.database.redis_store import RedisManager
 
         if RedisManager.is_connected() and RedisManager.client is not None:
             await RedisManager.client.set(f"revoked:jti:{jti}", "1", ex=max(60, ttl_seconds))
+            redis_written = True
+        elif redis_enabled and is_production_env():
+            redis_failed = True
     except Exception as redis_err:
-        logger.warning(f"[Security] Could not persist JTI revocation to Redis: {redis_err}")
+        redis_failed = True
+        logger.error(f"[Security] Failed to persist JTI revocation to Redis: {redis_err}")
 
+    pg_active = False
+    pg_written = False
+    pg_failed = False
     try:
         from backend.database.postgres.connection import PostgresManager
 
         if PostgresManager.is_connected():
+            pg_active = True
             from backend.database.collections import idempotency_repo
 
-            await idempotency_repo.create(
-                {"key": f"revoked:jti:{jti}", "tenant_id": "global", "timestamp": now}
-            )
+            try:
+                await idempotency_repo.create(
+                    {"key": f"revoked:jti:{jti}", "tenant_id": "global", "timestamp": now}
+                )
+            except Exception as inner_pg_err:
+                existing = await idempotency_repo.list(filter_query={"key": f"revoked:jti:{jti}"}, limit=1)
+                if not existing:
+                    raise inner_pg_err
+            pg_written = True
     except Exception as pg_err:
-        logger.debug(f"[Security] JTI PostgreSQL persistence note: {pg_err}")
+        pg_failed = True
+        logger.error(f"[Security] Failed to persist JTI revocation to PostgreSQL: {pg_err}")
+
+    # Fail closed if an active authoritative PG store failed, or if required Redis failed without PG durable fallback
+    if pg_active and pg_failed and not redis_written:
+        return False
+    if pg_failed or (redis_failed and not pg_written):
+        return False
+
+    _REVOKED_JTIS[jti] = expires_at
+    _REVOKED_JTIS.move_to_end(jti)
+    while len(_REVOKED_JTIS) > _MAX_REVOKED_CACHE:
+        _REVOKED_JTIS.popitem(last=False)
+    return True
 
 
 async def is_jti_revoked(jti: Optional[str]) -> bool:

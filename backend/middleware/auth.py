@@ -45,25 +45,34 @@ class AuthMiddleware(BaseHTTPMiddleware):
                 from backend.database.collections import sensors_repo
                 key_hash = hashlib.sha256(x_sensor_key.encode("utf-8")).hexdigest()
                 sensors = await sensors_repo.list(filter_query={"api_key_hash": key_hash}, limit=1)
-                if sensors:
-                    s = sensors[0]
-                    if not s.get("is_active", True) or s.get("status") in ("revoked", "deactivated", "disabled", "quarantined"):
-                        return JSONResponse(
-                            status_code=401,
-                            headers={"WWW-Authenticate": "Bearer error=\"invalid_token\""},
-                            content={"error": "Unauthorized", "detail": "Sensor authentication failed: Sensor key has been revoked, deactivated, or quarantined."}
-                        )
-                    request.state.user = {
-                        "sub": s["sensor_id"],
-                        "sensor_id": s["sensor_id"],
-                        "username": s.get("name", "sensor"),
-                        "role": "sensor",
-                        "tenant_id": s.get("tenant_id", "default"),
-                        "software_type": s.get("software_type", "sensor")
-                    }
-                    return await call_next(request)
             except Exception as e:
-                logger.warning(f"Error checking X-Sensor-Key: {e}")
+                logger.error(f"[AuthMiddleware] Error checking X-Sensor-Key: {e}")
+                return JSONResponse(
+                    status_code=503,
+                    content={"error": "ServiceUnavailable", "message": "Sensor authentication store temporarily unavailable."},
+                )
+            if not sensors:
+                return JSONResponse(
+                    status_code=401,
+                    headers={"WWW-Authenticate": "Bearer error=\"invalid_token\""},
+                    content={"error": "Unauthorized", "detail": "Invalid or unauthorized sensor API key."},
+                )
+            s = sensors[0]
+            if not s.get("is_active", True) or s.get("status") in ("revoked", "deactivated", "disabled", "quarantined"):
+                return JSONResponse(
+                    status_code=401,
+                    headers={"WWW-Authenticate": "Bearer error=\"invalid_token\""},
+                    content={"error": "Unauthorized", "detail": "Sensor authentication failed: Sensor key has been revoked, deactivated, or quarantined."}
+                )
+            request.state.user = {
+                "sub": s["sensor_id"],
+                "sensor_id": s["sensor_id"],
+                "username": s.get("name", "sensor"),
+                "role": "sensor",
+                "tenant_id": s.get("tenant_id", "default"),
+                "software_type": s.get("software_type", "sensor")
+            }
+            return await call_next(request)
 
         if not auth_header:
             # Anonymous request — let protected routes enforce auth via dependencies
@@ -195,25 +204,29 @@ class AuthMiddleware(BaseHTTPMiddleware):
                 from backend.database.collections import sensors_repo
                 key_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
                 sensors = await sensors_repo.list(filter_query={"api_key_hash": key_hash}, limit=1)
-                if sensors:
-                    s = sensors[0]
-                    if not s.get("is_active", True) or s.get("status") in ("revoked", "deactivated", "disabled", "quarantined"):
-                        return JSONResponse(
-                            status_code=401,
-                            headers={"WWW-Authenticate": "Bearer error=\"invalid_token\""},
-                            content={"error": "Unauthorized", "detail": "Sensor authentication failed: Sensor key has been revoked, deactivated, or quarantined."}
-                        )
-                    request.state.user = {
-                        "sub": s["sensor_id"],
-                        "sensor_id": s["sensor_id"],
-                        "username": s.get("name", "sensor"),
-                        "role": "sensor",
-                        "tenant_id": s.get("tenant_id", "default"),
-                        "software_type": s.get("software_type", "sensor")
-                    }
-                    return await call_next(request)
             except Exception as se:
-                logger.warning(f"Error checking sensor bearer key: {se}")
+                logger.error(f"[AuthMiddleware] Error checking sensor bearer key: {se}")
+                return JSONResponse(
+                    status_code=503,
+                    content={"error": "ServiceUnavailable", "message": "Sensor authentication store temporarily unavailable."},
+                )
+            if sensors:
+                s = sensors[0]
+                if not s.get("is_active", True) or s.get("status") in ("revoked", "deactivated", "disabled", "quarantined"):
+                    return JSONResponse(
+                        status_code=401,
+                        headers={"WWW-Authenticate": "Bearer error=\"invalid_token\""},
+                        content={"error": "Unauthorized", "detail": "Sensor authentication failed: Sensor key has been revoked, deactivated, or quarantined."}
+                    )
+                request.state.user = {
+                    "sub": s["sensor_id"],
+                    "sensor_id": s["sensor_id"],
+                    "username": s.get("name", "sensor"),
+                    "role": "sensor",
+                    "tenant_id": s.get("tenant_id", "default"),
+                    "software_type": s.get("software_type", "sensor")
+                }
+                return await call_next(request)
 
             return JSONResponse(
                 status_code=401,

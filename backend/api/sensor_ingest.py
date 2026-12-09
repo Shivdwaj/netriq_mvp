@@ -486,31 +486,35 @@ async def _record_replay_hashes(records: List[Dict[str, Any]]) -> None:
             pass
 
 
+async def _release_replay_hashes(reserved_hashes: List[str]) -> None:
+    if not reserved_hashes:
+        return
+    from backend.database.redis_store import RedisManager
+    try:
+        if RedisManager.is_connected() and RedisManager.client is not None:
+            await RedisManager.client.delete(*[f"replay:raw:{h}" for h in reserved_hashes])
+    except Exception:
+        pass
+
+
 async def _validate_and_filter_records(
     records: List[Dict[str, Any]],
     now: float,
     commit_cache: bool = True,
+    reserve_shared: bool = False,
+    reserved_out: Optional[List[str]] = None,
 ) -> List[Dict[str, Any]]:
-    """Enforces bounded/shared replay protection and strict timestamp validation."""
+    """Enforces bounded + atomic Redis NX replay reservation and strict timestamp validation."""
     from backend.database.redis_store import RedisManager
     valid = []
     for rec in records:
         if not isinstance(rec, dict):
             continue
 
-        # Replay check via bounded LRU cache + shared Redis
         rec_hash = _compute_record_hash(rec)
         if rec_hash in _INGEST_REPLAY_CACHE:
             logger.warning("[SensorIngest] Duplicate event hash detected; dropping potential replay.")
             continue
-        try:
-            if RedisManager.is_connected() and RedisManager.client is not None:
-                if await RedisManager.client.get(f"replay:raw:{rec_hash}"):
-                    _INGEST_REPLAY_CACHE.add(rec_hash)
-                    logger.warning("[SensorIngest] Shared Redis replay hash detected; dropping replay.")
-                    continue
-        except Exception:
-            pass
 
         # Strict timestamp freshness check (allow window: past 24 hours to future 5 minutes)
         ts = rec.get("timestamp") if "timestamp" in rec else rec.get("ts")
@@ -530,12 +534,21 @@ async def _validate_and_filter_records(
                 logger.warning(f"[SensorIngest] Malformed event timestamp rejected ({ts}): {ts_err}")
                 continue
 
-        if commit_cache:
-            _INGEST_REPLAY_CACHE.add(rec_hash)
+        # Atomic Redis SET NX EX claim across workers (no TOCTOU get-then-set race)
+        if reserve_shared or commit_cache:
             try:
-                await RedisManager.check_and_set_idempotency(f"replay:raw:{rec_hash}", ttl_seconds=3600)
+                claimed = await RedisManager.check_and_set_idempotency(f"replay:raw:{rec_hash}", ttl_seconds=3600)
+                if claimed is False:
+                    _INGEST_REPLAY_CACHE.add(rec_hash)
+                    logger.warning("[SensorIngest] Shared Redis atomic replay lock rejected duplicate event.")
+                    continue
+                if claimed is True and reserved_out is not None:
+                    reserved_out.append(rec_hash)
             except Exception:
                 pass
+
+        if commit_cache:
+            _INGEST_REPLAY_CACHE.add(rec_hash)
         valid.append(rec)
     return valid
 
@@ -604,13 +617,21 @@ async def _handle_raw_sensor_ingest(
             raise HTTPException(status_code=pie.status_code, detail=str(pie))
 
         now = time.time()
-        filtered_records = await _validate_and_filter_records(records, now, commit_cache=False)
+        reserved_replay_hashes: List[str] = []
+        filtered_records = await _validate_and_filter_records(
+            records,
+            now,
+            commit_cache=False,
+            reserve_shared=True,
+            reserved_out=reserved_replay_hashes,
+        )
         trust_tag = await _evaluate_sensor_trust_telemetry(req, tenant_id, len(filtered_records))
 
         # Autonomous Response Controller (ARC) Telemetry Quarantine Check
         try:
             from backend.self_defense.response_controller import response_controller
             if await response_controller.is_sensor_quarantined(sensor_id, tenant_id):
+                await _release_replay_hashes(reserved_replay_hashes)
                 logger.warning(
                     f"[SensorIngest] Sensor {sensor_id} in tenant {tenant_id} is quarantined by ARC. "
                     f"Holding {len(filtered_records)} records in quarantine without publishing to primary EventBus."
@@ -660,6 +681,7 @@ async def _handle_raw_sensor_ingest(
                 aggregate_type=f"raw_{source_tag}",
             )
         except Exception:
+            await _release_replay_hashes(reserved_replay_hashes)
             # Roll back ephemeral deduplicator entries recorded during this failed attempt
             deduplicator._seen_signatures.clear()
             deduplicator._seen_signatures.update(dedup_snapshot)

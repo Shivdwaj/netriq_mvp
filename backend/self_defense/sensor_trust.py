@@ -172,32 +172,50 @@ class SensorTrustEngine:
         self._trust_cache[cache_key] = score_obj
         return score_obj
 
-    async def _persist_state(self, state: SensorTrustScore) -> None:
-        """Persists the trust score, state version, and volume history into shared storage."""
-        state.state_version = int(getattr(state, "state_version", 0) or 0) + 1
+    async def _persist_state(
+        self, state: SensorTrustScore, expected_version: Optional[int] = None
+    ) -> bool:
+        """Persists trust score, state version (CAS-checked), and volume history into shared storage."""
+        prior_version = int(getattr(state, "state_version", 0) or 0) if expected_version is None else expected_version
+        state.state_version = prior_version + 1
         cache_key = (state.tenant_id, state.sensor_id)
         if cache_key in self._volume_history and not state.volume_history:
             state.volume_history = list(self._volume_history[cache_key])[-20:]
-        self._trust_cache[cache_key] = state
 
         repo = self._get_repo()
         try:
             payload = {
                 "trust_score": state.trust_score,
                 "trust_tier": state.trust_tier.value,
+                "trust_state_version": state.state_version,
                 "trust_state": state.model_dump(),
                 "updated_at": state.updated_at,
             }
             if hasattr(repo, "upsert_trust_state"):
-                await repo.upsert_trust_state(state.sensor_id, state.tenant_id, payload)
+                try:
+                    res = await repo.upsert_trust_state(
+                        state.sensor_id, state.tenant_id, payload, expected_version=expected_version
+                    )
+                except TypeError:
+                    res = await repo.upsert_trust_state(state.sensor_id, state.tenant_id, payload)
+                if res is False:
+                    self._trust_cache.pop(cache_key, None)
+                    return False
             elif hasattr(repo, "collection") and hasattr(repo.collection, "update_one"):
                 await repo.collection.update_one(
                     {"sensor_id": state.sensor_id, "tenant_id": state.tenant_id},
                     {"$set": payload},
                     upsert=True
                 )
+            self._trust_cache[cache_key] = state
+            return True
         except Exception as e:
             logger.error(f"[SensorTrustEngine] Failed to persist trust state for {state.sensor_id}: {e}")
+            if expected_version is not None:
+                self._trust_cache.pop(cache_key, None)
+                return False
+            self._trust_cache[cache_key] = state
+            return True
 
     async def evaluate_heartbeat(
         self,
@@ -216,104 +234,110 @@ class SensorTrustEngine:
         """
         cache_key = (tenant_id, sensor_id)
         async with self._locks[cache_key]:
-            state = await self.get_or_create_trust_score(sensor_id, tenant_id)
+            state = None
+            anomalies: List[SensorAnomalyEvent] = []
+            previous_tier = TrustTier.TRUSTED
             now = get_utc_now_timestamp()
             now_iso = get_utc_now_iso()
-            anomalies: List[SensorAnomalyEvent] = []
-            previous_tier = state.trust_tier
 
-            state.observation_count += 1
+            for attempt in range(5):
+                if attempt > 0:
+                    self._trust_cache.pop(cache_key, None)
+                base_state = await self.get_or_create_trust_score(sensor_id, tenant_id)
+                expected_ver = int(getattr(base_state, "state_version", 0) or 0)
+                state = base_state.model_copy(deep=True)
+                now = get_utc_now_timestamp()
+                now_iso = get_utc_now_iso()
+                anomalies = []
+                previous_tier = state.trust_tier
 
-            # 1. Clock Drift Evaluation
-            if reported_timestamp is not None:
-                drift = abs(now - float(reported_timestamp))
-                if drift > CLOCK_DRIFT_THRESHOLD_SECONDS:
-                    anomalies.append(
-                        SensorAnomalyEvent(
-                            anomaly_type=SensorAnomalyType.CLOCK_DRIFT,
-                            penalty=PENALTY_CLOCK_DRIFT,
-                            description=f"Clock drift detected: {drift:.2f}s exceeds threshold ({CLOCK_DRIFT_THRESHOLD_SECONDS}s)",
-                            details={"drift_seconds": drift, "reported": reported_timestamp, "backend": now},
-                        )
-                    )
+                state.observation_count += 1
 
-            # 2. Heartbeat Regularity & Jitter Evaluation
-            if state.last_heartbeat_timestamp is not None:
-                interval = now - state.last_heartbeat_timestamp
-                state.heartbeat_intervals.append(interval)
-                # Keep rolling window of last 10 intervals
-                if len(state.heartbeat_intervals) > 10:
-                    state.heartbeat_intervals = state.heartbeat_intervals[-10:]
-
-                # Check missed heartbeat (clamp expected floor to 1.0s to avoid sub-millisecond timer jitter)
-                expected_interval = (
-                    max(statistics.mean(state.heartbeat_intervals[:-1]), 1.0)
-                    if len(state.heartbeat_intervals) > 2
-                    else DEFAULT_EXPECTED_INTERVAL_SECONDS
-                )
-                if interval > (expected_interval * MISSED_INTERVAL_MULTIPLIER) or interval > 75.0:
-                    anomalies.append(
-                        SensorAnomalyEvent(
-                            anomaly_type=SensorAnomalyType.MISSED_HEARTBEAT,
-                            penalty=PENALTY_MISSED_HEARTBEAT,
-                            description=f"Missed heartbeat detected: interval {interval:.2f}s exceeds expected ({expected_interval:.2f}s)",
-                            details={"interval_seconds": interval, "expected_interval": expected_interval},
-                        )
-                    )
-
-                # Check jitter (variance) if we have sufficient samples
-                if len(state.heartbeat_intervals) >= 4:
-                    stdev = statistics.stdev(state.heartbeat_intervals)
-                    if stdev > JITTER_STDEV_THRESHOLD:
+                if reported_timestamp is not None:
+                    drift = abs(now - float(reported_timestamp))
+                    if drift > CLOCK_DRIFT_THRESHOLD_SECONDS:
                         anomalies.append(
                             SensorAnomalyEvent(
-                                anomaly_type=SensorAnomalyType.HEARTBEAT_JITTER,
-                                penalty=PENALTY_JITTER,
-                                description=f"Excessive heartbeat jitter: standard deviation {stdev:.2f}s exceeds threshold ({JITTER_STDEV_THRESHOLD}s)",
-                                details={"stdev": stdev, "intervals": state.heartbeat_intervals},
+                                anomaly_type=SensorAnomalyType.CLOCK_DRIFT,
+                                penalty=PENALTY_CLOCK_DRIFT,
+                                description=f"Clock drift detected: {drift:.2f}s exceeds threshold ({CLOCK_DRIFT_THRESHOLD_SECONDS}s)",
+                                details={"drift_seconds": drift, "reported": reported_timestamp, "backend": now},
                             )
                         )
 
-            # 3. Metric Inconsistency Evaluation
-            cpu = float(heartbeat_data.get("cpu_usage_pct", 0.0) or 0.0)
-            mem = float(heartbeat_data.get("memory_usage_mb", 0.0) or 0.0)
-            drops = int(heartbeat_data.get("kernel_drops_count", 0) or 0)
-            packets = int(heartbeat_data.get("packets_processed", 0) or 0)
+                if state.last_heartbeat_timestamp is not None:
+                    interval = now - state.last_heartbeat_timestamp
+                    state.heartbeat_intervals.append(interval)
+                    if len(state.heartbeat_intervals) > 10:
+                        state.heartbeat_intervals = state.heartbeat_intervals[-10:]
 
-            if cpu < 0.0 or cpu > 100.0 or mem < 0.0 or drops < 0 or packets < 0:
-                anomalies.append(
-                    SensorAnomalyEvent(
-                        anomaly_type=SensorAnomalyType.INVALID_REPORT,
-                        penalty=PENALTY_INVALID_REPORT,
-                        description="Inconsistent or impossible telemetry metric values reported",
-                        details={"cpu": cpu, "mem": mem, "drops": drops, "packets": packets},
+                    expected_interval = (
+                        max(statistics.mean(state.heartbeat_intervals[:-1]), 1.0)
+                        if len(state.heartbeat_intervals) > 2
+                        else DEFAULT_EXPECTED_INTERVAL_SECONDS
                     )
-                )
+                    if interval > (expected_interval * MISSED_INTERVAL_MULTIPLIER) or interval > 75.0:
+                        anomalies.append(
+                            SensorAnomalyEvent(
+                                anomaly_type=SensorAnomalyType.MISSED_HEARTBEAT,
+                                penalty=PENALTY_MISSED_HEARTBEAT,
+                                description=f"Missed heartbeat detected: interval {interval:.2f}s exceeds expected ({expected_interval:.2f}s)",
+                                details={"interval_seconds": interval, "expected_interval": expected_interval},
+                            )
+                        )
 
-            # 4. Score Computation: Bounded Penalty vs Gradual Recovery
-            if anomalies:
-                total_penalty = sum(a.penalty for a in anomalies)
-                # Safeguard: cap penalty per single evaluation to prevent single-incident condemnation
-                capped_penalty = min(total_penalty, MAX_SINGLE_HEARTBEAT_PENALTY)
-                new_score = max(0.0, round(state.trust_score - capped_penalty, 4))
-                state.trust_score = new_score
-                state.consecutive_healthy = 0
-                state.recent_anomalies.extend(anomalies)
-                if len(state.recent_anomalies) > 20:
-                    state.recent_anomalies = state.recent_anomalies[-20:]
-            else:
-                state.consecutive_healthy += 1
-                # Gradual recovery
-                new_score = min(1.0, round(state.trust_score + RECOVERY_INCREMENT, 4))
-                state.trust_score = new_score
+                    if len(state.heartbeat_intervals) >= 4:
+                        stdev = statistics.stdev(state.heartbeat_intervals)
+                        if stdev > JITTER_STDEV_THRESHOLD:
+                            anomalies.append(
+                                SensorAnomalyEvent(
+                                    anomaly_type=SensorAnomalyType.HEARTBEAT_JITTER,
+                                    penalty=PENALTY_JITTER,
+                                    description=f"Excessive heartbeat jitter: standard deviation {stdev:.2f}s exceeds threshold ({JITTER_STDEV_THRESHOLD}s)",
+                                    details={"stdev": stdev, "intervals": state.heartbeat_intervals},
+                                )
+                            )
 
-            # 5. State & Tier Update
-            state.trust_tier = self._compute_tier(state.trust_score)
-            state.last_heartbeat_timestamp = now
-            state.updated_at = now
-            state.updated_at_iso = now_iso
-            self._trust_cache[cache_key] = state
+                cpu = float(heartbeat_data.get("cpu_usage_pct", 0.0) or 0.0)
+                mem = float(heartbeat_data.get("memory_usage_mb", 0.0) or 0.0)
+                drops = int(heartbeat_data.get("kernel_drops_count", 0) or 0)
+                packets = int(heartbeat_data.get("packets_processed", 0) or 0)
 
+                if cpu < 0.0 or cpu > 100.0 or mem < 0.0 or drops < 0 or packets < 0:
+                    anomalies.append(
+                        SensorAnomalyEvent(
+                            anomaly_type=SensorAnomalyType.INVALID_REPORT,
+                            penalty=PENALTY_INVALID_REPORT,
+                            description="Inconsistent or impossible telemetry metric values reported",
+                            details={"cpu": cpu, "mem": mem, "drops": drops, "packets": packets},
+                        )
+                    )
+
+                if anomalies:
+                    total_penalty = sum(a.penalty for a in anomalies)
+                    capped_penalty = min(total_penalty, MAX_SINGLE_HEARTBEAT_PENALTY)
+                    new_score = max(0.0, round(state.trust_score - capped_penalty, 4))
+                    state.trust_score = new_score
+                    state.consecutive_healthy = 0
+                    state.recent_anomalies.extend(anomalies)
+                    if len(state.recent_anomalies) > 20:
+                        state.recent_anomalies = state.recent_anomalies[-20:]
+                else:
+                    state.consecutive_healthy += 1
+                    new_score = min(1.0, round(state.trust_score + RECOVERY_INCREMENT, 4))
+                    state.trust_score = new_score
+
+                state.trust_tier = self._compute_tier(state.trust_score)
+                state.last_heartbeat_timestamp = now
+                state.updated_at = now
+                state.updated_at_iso = now_iso
+
+                if await self._persist_state(state, expected_version=expected_ver):
+                    break
+                logger.debug(f"[SensorTrustEngine] CAS version retry {attempt + 1} for {sensor_id}")
+                await asyncio.sleep(0.01 * (attempt + 1))
+
+            assert state is not None
             # 6. Audit Logging on Tier Demotion
             if previous_tier == TrustTier.TRUSTED and state.trust_tier in (TrustTier.SUSPICIOUS, TrustTier.UNTRUSTED):
                 try:
@@ -349,8 +373,6 @@ class SensorTrustEngine:
                 except Exception as arc_err:
                     logger.warning(f"[SensorTrustEngine] Could not notify ARC on trust collapse: {arc_err}")
 
-            # 8. Persist to storage
-            await self._persist_state(state)
             return state
 
     async def record_telemetry_batch(
@@ -362,47 +384,55 @@ class SensorTrustEngine:
         """
         cache_key = (tenant_id, sensor_id)
         async with self._locks[cache_key]:
-            state = await self.get_or_create_trust_score(sensor_id, tenant_id)
-            history = list(state.volume_history or self._volume_history.get(cache_key) or [])
-            now = get_utc_now_timestamp()
+            state = None
+            for attempt in range(5):
+                if attempt > 0:
+                    self._trust_cache.pop(cache_key, None)
+                base_state = await self.get_or_create_trust_score(sensor_id, tenant_id)
+                expected_ver = int(getattr(base_state, "state_version", 0) or 0)
+                state = base_state.model_copy(deep=True)
+                history = list(state.volume_history or self._volume_history.get(cache_key) or [])
+                now = get_utc_now_timestamp()
 
-            if len(history) >= 5:
-                mean_vol = statistics.mean(history)
-                # Volume spike: > 4.5x rolling mean
-                if batch_size > (mean_vol * 4.5) and batch_size > 100:
-                    penalty = PENALTY_VOLUME_ANOMALY
-                    state.trust_score = max(0.0, round(state.trust_score - penalty, 4))
-                    state.trust_tier = self._compute_tier(state.trust_score)
-                    state.recent_anomalies.append(
-                        SensorAnomalyEvent(
-                            anomaly_type=SensorAnomalyType.VOLUME_SPIKE,
-                            penalty=penalty,
-                            description=f"Sudden telemetry volume surge: batch_size={batch_size} vs rolling mean={mean_vol:.1f}",
-                            details={"batch_size": batch_size, "mean_volume": mean_vol},
+                if len(history) >= 5:
+                    mean_vol = statistics.mean(history)
+                    if batch_size > (mean_vol * 4.5) and batch_size > 100:
+                        penalty = PENALTY_VOLUME_ANOMALY
+                        state.trust_score = max(0.0, round(state.trust_score - penalty, 4))
+                        state.trust_tier = self._compute_tier(state.trust_score)
+                        state.recent_anomalies.append(
+                            SensorAnomalyEvent(
+                                anomaly_type=SensorAnomalyType.VOLUME_SPIKE,
+                                penalty=penalty,
+                                description=f"Sudden telemetry volume surge: batch_size={batch_size} vs rolling mean={mean_vol:.1f}",
+                                details={"batch_size": batch_size, "mean_volume": mean_vol},
+                            )
                         )
-                    )
-                # Volume collapse during active monitoring
-                elif batch_size == 0 and mean_vol > 50:
-                    penalty = PENALTY_VOLUME_ANOMALY
-                    state.trust_score = max(0.0, round(state.trust_score - penalty, 4))
-                    state.trust_tier = self._compute_tier(state.trust_score)
-                    state.recent_anomalies.append(
-                        SensorAnomalyEvent(
-                            anomaly_type=SensorAnomalyType.VOLUME_DROP,
-                            penalty=penalty,
-                            description=f"Sudden telemetry collapse: batch_size=0 vs expected {mean_vol:.1f}",
-                            details={"batch_size": batch_size, "mean_volume": mean_vol},
+                    elif batch_size == 0 and mean_vol > 50:
+                        penalty = PENALTY_VOLUME_ANOMALY
+                        state.trust_score = max(0.0, round(state.trust_score - penalty, 4))
+                        state.trust_tier = self._compute_tier(state.trust_score)
+                        state.recent_anomalies.append(
+                            SensorAnomalyEvent(
+                                anomaly_type=SensorAnomalyType.VOLUME_DROP,
+                                penalty=penalty,
+                                description=f"Sudden telemetry collapse: batch_size=0 vs expected {mean_vol:.1f}",
+                                details={"batch_size": batch_size, "mean_volume": mean_vol},
+                            )
                         )
-                    )
 
-            history.append(batch_size)
-            if len(history) > 20:
-                history = history[-20:]
-            state.volume_history = history
-            state.updated_at = now
-            state.updated_at_iso = get_utc_now_iso()
-            self._volume_history[cache_key] = list(history)
-            await self._persist_state(state)
+                history.append(batch_size)
+                if len(history) > 20:
+                    history = history[-20:]
+                state.volume_history = history
+                state.updated_at = now
+                state.updated_at_iso = get_utc_now_iso()
+                if await self._persist_state(state, expected_version=expected_ver):
+                    self._volume_history[cache_key] = list(history)
+                    break
+                await asyncio.sleep(0.01 * (attempt + 1))
+
+            assert state is not None
 
             if state.trust_score < 0.50:
                 try:
@@ -457,21 +487,29 @@ class SensorTrustEngine:
         """
         cache_key = (tenant_id, sensor_id)
         async with self._locks[cache_key]:
-            state = await self.get_or_create_trust_score(sensor_id, tenant_id)
-            state.trust_score = max(0.0, round(state.trust_score - PENALTY_INVALID_REPORT, 4))
-            state.trust_tier = self._compute_tier(state.trust_score)
-            state.consecutive_healthy = 0
-            state.recent_anomalies.append(
-                SensorAnomalyEvent(
-                    anomaly_type=SensorAnomalyType.INVALID_REPORT,
-                    penalty=PENALTY_INVALID_REPORT,
-                    description=reason,
-                    details=details or {},
+            state = None
+            for attempt in range(5):
+                if attempt > 0:
+                    self._trust_cache.pop(cache_key, None)
+                base_state = await self.get_or_create_trust_score(sensor_id, tenant_id)
+                expected_ver = int(getattr(base_state, "state_version", 0) or 0)
+                state = base_state.model_copy(deep=True)
+                state.trust_score = max(0.0, round(state.trust_score - PENALTY_INVALID_REPORT, 4))
+                state.trust_tier = self._compute_tier(state.trust_score)
+                state.consecutive_healthy = 0
+                state.recent_anomalies.append(
+                    SensorAnomalyEvent(
+                        anomaly_type=SensorAnomalyType.INVALID_REPORT,
+                        penalty=PENALTY_INVALID_REPORT,
+                        description=reason,
+                        details=details or {},
+                    )
                 )
-            )
-            state.updated_at = get_utc_now_timestamp()
-            state.updated_at_iso = get_utc_now_iso()
-            await self._persist_state(state)
+                state.updated_at = get_utc_now_timestamp()
+                state.updated_at_iso = get_utc_now_iso()
+                if await self._persist_state(state, expected_version=expected_ver):
+                    break
+            assert state is not None
             return state
 
 

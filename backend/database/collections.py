@@ -389,16 +389,39 @@ class SensorsRepository(BaseRepository):
         docs = await self.list(filter_query=filter_q, limit=1)
         return docs[0] if docs else None
 
-    async def upsert_trust_state(self, sensor_id: str, tenant_id: str, payload: Dict[str, Any]) -> None:
+    async def upsert_trust_state(
+        self,
+        sensor_id: str,
+        tenant_id: str,
+        payload: Dict[str, Any],
+        expected_version: Optional[int] = None,
+    ) -> bool:
         pg = self._active_pg_delegate()
         if pg is not None:
-            await pg.upsert_trust_state(sensor_id, tenant_id, payload)
-            return
+            return await pg.upsert_trust_state(
+                sensor_id, tenant_id, payload, expected_version=expected_version
+            )
+        if expected_version is not None:
+            existing = await self.collection.find_one({"sensor_id": sensor_id, "tenant_id": tenant_id})
+            if existing is not None:
+                cur_ver = int(
+                    existing.get("trust_state_version")
+                    or ((existing.get("trust_state") or {}).get("state_version"))
+                    or 0
+                )
+                if cur_ver != expected_version:
+                    return False
+                cond_query = {"sensor_id": sensor_id, "tenant_id": tenant_id}
+                if "trust_state_version" in existing:
+                    cond_query["trust_state_version"] = expected_version
+                res = await self.collection.update_one(cond_query, {"$set": payload}, upsert=False)
+                return getattr(res, "matched_count", 1) > 0
         await self.collection.update_one(
             {"sensor_id": sensor_id, "tenant_id": tenant_id},
             {"$set": payload},
             upsert=True,
         )
+        return True
 
     async def update_sensor_fields(
         self,

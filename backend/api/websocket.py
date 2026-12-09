@@ -18,6 +18,7 @@ router = APIRouter(tags=["websocket"])
 
 # Configurable limits
 MAX_PREAUTH_PER_IP = int(os.getenv("WS_MAX_PREAUTH_PER_IP", "5"))
+PREAUTH_LEASE_SECONDS = int(os.getenv("WS_PREAUTH_LEASE_SECONDS", "30"))
 MAX_PAYLOAD_BYTES = int(os.getenv("WS_MAX_PAYLOAD_BYTES", "65536"))  # 64 KB
 SESSION_CHECK_INTERVAL_SECONDS = 60
 
@@ -25,16 +26,39 @@ SESSION_CHECK_INTERVAL_SECONDS = 60
 _preauth_connections: Dict[str, int] = {}
 _preauth_lock = asyncio.Lock()
 
+_ACQUIRE_PREAUTH_LUA = """
+local current = redis.call('INCR', KEYS[1])
+redis.call('EXPIRE', KEYS[1], tonumber(ARGV[2]))
+if current > tonumber(ARGV[1]) then
+    redis.call('DECR', KEYS[1])
+    return 0
+end
+return 1
+"""
+
+_RELEASE_PREAUTH_LUA = """
+local val = redis.call('DECR', KEYS[1])
+if val <= 0 then
+    redis.call('DEL', KEYS[1])
+end
+return val
+"""
+
 
 async def _acquire_preauth_slot(client_ip: str) -> bool:
-    """Limits concurrent unauthenticated WebSocket connections per IP across workers via Redis when available."""
+    """Limits concurrent unauthenticated WebSocket connections per IP atomically via Redis Lua lease."""
     try:
         from backend.database.redis_store import RedisManager
 
         if RedisManager.is_connected() and RedisManager.client is not None:
             rkey = f"ws:preauth:{client_ip}"
+            if hasattr(RedisManager.client, "eval"):
+                res = await RedisManager.client.eval(
+                    _ACQUIRE_PREAUTH_LUA, 1, rkey, MAX_PREAUTH_PER_IP, PREAUTH_LEASE_SECONDS
+                )
+                return bool(int(res or 0) == 1)
             count = int(await RedisManager.client.incr(rkey))
-            await RedisManager.client.expire(rkey, 15)
+            await RedisManager.client.expire(rkey, PREAUTH_LEASE_SECONDS)
             if count > MAX_PREAUTH_PER_IP:
                 await RedisManager.client.decr(rkey)
                 return False
@@ -51,12 +75,15 @@ async def _acquire_preauth_slot(client_ip: str) -> bool:
 
 
 async def _release_preauth_slot(client_ip: str):
-    """Releases the unauthenticated connection slot for the IP."""
+    """Releases a single pre-auth connection lease atomically."""
     try:
         from backend.database.redis_store import RedisManager
 
         if RedisManager.is_connected() and RedisManager.client is not None:
             rkey = f"ws:preauth:{client_ip}"
+            if hasattr(RedisManager.client, "eval"):
+                await RedisManager.client.eval(_RELEASE_PREAUTH_LUA, 1, rkey)
+                return
             val = int(await RedisManager.client.decr(rkey))
             if val <= 0:
                 await RedisManager.client.delete(rkey)
@@ -93,6 +120,7 @@ async def websocket_endpoint(websocket: WebSocket):
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
         return
 
+    slot_released = False
     await websocket.accept()
     default_qtok = "false" if is_production_env() else "true"
     allow_query_token = os.getenv("NETRIQ_ALLOW_WS_QUERY_TOKEN", default_qtok).strip().lower() in ("true", "1", "yes")
@@ -189,8 +217,10 @@ async def websocket_endpoint(websocket: WebSocket):
             return
 
     finally:
-        # Release pre-auth slot once authenticated or rejected
-        await _release_preauth_slot(client_ip)
+        # Release pre-auth slot exactly once when handshake finishes or aborts
+        if not slot_released:
+            slot_released = True
+            await _release_preauth_slot(client_ip)
 
     # Register with the canonical role-aware and tenant-isolated ConnectionManager
     await manager.connect(user_id, role, websocket, tenant_id=tenant_id)

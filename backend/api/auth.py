@@ -246,7 +246,12 @@ async def logout(request: Request, refresh_req: RefreshRequest):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Not authenticated.")
     
     success = await auth_service.logout(user_id, access_jti=user.get("jti"))
-    return MessageResponse(message="Logged out successfully.", success=success)
+    if not success:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Global session revocation persistence failed; retry logout.",
+        )
+    return MessageResponse(message="Logged out successfully.", success=True)
 
 @router.post("/register", response_model=MessageResponse, dependencies=[Depends(require_permission(Capabilities.MANAGE_USERS))])
 async def register(request: RegisterRequest, req: Request):

@@ -374,3 +374,391 @@ async def test_phase2_and_phase3_hardening_invariants(tmp_path: Path, monkeypatc
     assert k_a != k_b
 
     await PostgresManager.close()
+
+
+@pytest.mark.asyncio
+async def test_sensor_key_middleware_db_failure_fails_closed_across_routes(monkeypatch):
+    DatabaseManager.db = InMemoryDatabase()
+    await PostgresManager.close()
+    monkeypatch.setenv("ENVIRONMENT", "development")
+
+    async def _sensors_boom(*_args, **_kwargs):
+        raise RuntimeError("PostgreSQL sensors table unreachable")
+
+    monkeypatch.setattr(sensors_repo, "list", _sensors_boom)
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        # Both X-Sensor-Key and Bearer <sensor_key> must return 503 across multiple routes
+        for route, method, body in (
+            ("/api/v1/sensors/suricata/eve", "post", {"event_type": "alert", "src_ip": "1.1.1.1"}),
+            ("/api/v1/sensors/config", "get", None),
+            ("/api/v1/events/batch", "post", {"sensor_id": "s1", "batch_id": "b1", "events": []}),
+        ):
+            r_hdr = await client.request(method, route, json=body, headers={"X-Sensor-Key": "ntrq_test_123"})
+            assert r_hdr.status_code == 503
+
+            r_bearer = await client.request(
+                method, route, json=body, headers={"Authorization": "Bearer ntrq_test_123"}
+            )
+            assert r_bearer.status_code == 503
+
+
+@pytest.mark.asyncio
+async def test_sensor_trust_atomic_cas_concurrent_workers(tmp_path: Path):
+    db_file = tmp_path / "trust_cas.db"
+    await PostgresManager.close()
+    await PostgresManager.connect(f"sqlite+aiosqlite:///{db_file.as_posix()}")
+    await PostgresManager.create_all_tables()
+
+    await sensors_repo.create(
+        {
+            "sensor_id": "sen-cas-01",
+            "tenant_id": "tenant-cas",
+            "status": "active",
+            "is_active": True,
+        }
+    )
+
+    worker_a = SensorTrustEngine(sensors_repository=sensors_repo)
+    worker_b = SensorTrustEngine(sensors_repository=sensors_repo)
+
+    # First exercise conditional CAS conflict explicitly
+    ok1 = await worker_a._persist_state(
+        await worker_a.get_or_create_trust_score("sen-cas-01", "tenant-cas"), expected_version=0
+    )
+    assert ok1 is True
+    # Stale expected_version=0 must be rejected (returns False)
+    stale_ok = await worker_b._persist_state(
+        await worker_b.get_or_create_trust_score("sen-cas-01", "tenant-cas"), expected_version=0
+    )
+    assert stale_ok is False
+
+    # Now launch genuinely concurrent updates across two separate worker instances
+    await asyncio.gather(
+        worker_a.record_telemetry_batch("sen-cas-01", "tenant-cas", 50),
+        worker_b.record_telemetry_batch("sen-cas-01", "tenant-cas", 60),
+    )
+
+    final_state = await SensorTrustEngine(sensors_repository=sensors_repo).get_or_create_trust_score(
+        "sen-cas-01", "tenant-cas"
+    )
+    assert final_state.state_version >= 3
+    assert set(final_state.volume_history[-2:]) == {50, 60}
+
+    await PostgresManager.close()
+
+
+@pytest.mark.asyncio
+async def test_atomic_redis_replay_nx_reservation_and_release_on_failure(monkeypatch):
+    DatabaseManager.db = InMemoryDatabase()
+    await PostgresManager.close()
+    monkeypatch.setenv("ENVIRONMENT", "development")
+    monkeypatch.setenv("NETRIQ_PIPELINE_STRICT_INTEGRITY", "false")
+
+    from backend.api import sensor_ingest as sensor_ingest_api
+    from backend.database.collections import events_repo
+
+    sensor_ingest_api._INGEST_REPLAY_CACHE.clear()
+
+    # Fake atomic Redis store supporting SET NX EX & DELETE
+    redis_kv = {}
+
+    class _FakeAtomicRedis:
+        async def set(self, key, val, nx=False, ex=None):
+            if nx and key in redis_kv:
+                return False
+            redis_kv[key] = val
+            return True
+
+        async def delete(self, *keys):
+            for k in keys:
+                redis_kv.pop(k, None)
+
+        async def ping(self):
+            return True
+
+    orig_client = RedisManager.client
+    orig_enabled = RedisManager._enabled
+    RedisManager.client = _FakeAtomicRedis()
+    RedisManager._enabled = True
+    try:
+        reg = await central_management_service.register_software_sensor(
+            SensorRegistrationReq(
+                tenant_id="tenant-nx",
+                name="nx-probe",
+                software_type=SensorSoftwareType.SURICATA,
+                software_version="7.0.2",
+                hostname="nx-box",
+            )
+        )
+        payload = {"event_type": "alert", "src_ip": "10.0.5.1", "dest_ip": "10.0.5.2"}
+
+        # Two simultaneous identical submissions -> atomic SET NX allows one ingest and drops duplicate
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            r1, r2 = await asyncio.gather(
+                client.post("/api/v1/sensors/suricata/eve", json=payload, headers={"X-Sensor-Key": reg.api_key}),
+                client.post("/api/v1/sensors/suricata/eve", json=payload, headers={"X-Sensor-Key": reg.api_key}),
+            )
+            ingested_counts = sorted([r1.json()["events_ingested"], r2.json()["events_ingested"]])
+            assert ingested_counts == [0, 1]
+
+            # Failed downstream persistence releases the Redis NX reservation so retry succeeds
+            sensor_ingest_api._INGEST_REPLAY_CACHE.clear()
+            fail_payload = {"event_type": "alert", "src_ip": "10.0.6.1", "dest_ip": "10.0.6.2"}
+
+            async def _boom(_doc):
+                raise RuntimeError("ClickHouse down")
+
+            monkeypatch.setattr(events_repo, "create", _boom)
+            r_err = await client.post(
+                "/api/v1/sensors/suricata/eve", json=fail_payload, headers={"X-Sensor-Key": reg.api_key}
+            )
+            assert r_err.status_code == 503
+            assert not any(k.startswith("replay:raw:") and "10.0.6.1" in str(redis_kv) for k in [])
+            # Verify reservation key count is only for the first succeeded payload
+            assert len([k for k in redis_kv if k.startswith("replay:raw:")]) == 1
+
+            monkeypatch.undo()
+            monkeypatch.setenv("ENVIRONMENT", "development")
+            monkeypatch.setenv("NETRIQ_PIPELINE_STRICT_INTEGRITY", "false")
+            r_retry = await client.post(
+                "/api/v1/sensors/suricata/eve", json=fail_payload, headers={"X-Sensor-Key": reg.api_key}
+            )
+            assert r_retry.status_code == 200
+            assert r_retry.json()["events_ingested"] == 1
+    finally:
+        RedisManager.client = orig_client
+        RedisManager._enabled = orig_enabled
+
+
+@pytest.mark.asyncio
+async def test_jti_revocation_durable_failure_returns_503_on_logout(tmp_path: Path, monkeypatch):
+    db_file = tmp_path / "jti_fail.db"
+    await PostgresManager.close()
+    await PostgresManager.connect(f"sqlite+aiosqlite:///{db_file.as_posix()}")
+    await PostgresManager.create_all_tables()
+    monkeypatch.setenv("ENVIRONMENT", "development")
+
+    svc = AuthService()
+    await svc.register_user("seed", "logout.fail@acme.io", "LogoutPass#2026!", Role.ANALYST, tenant_id="t-lo")
+    login_res = await svc.login("logout.fail@acme.io", "LogoutPass#2026!")
+
+    async def _pg_idem_boom(*_args, **_kwargs):
+        raise RuntimeError("PostgreSQL idempotency write error")
+
+    monkeypatch.setattr(idempotency_repo, "create", _pg_idem_boom)
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        r_fail = await client.post(
+            "/api/v1/auth/logout",
+            json={"refresh_token": login_res["refresh_token"]},
+            headers={"Authorization": f"Bearer {login_res['access_token']}"},
+        )
+        assert r_fail.status_code == 503
+
+        # Recover PG idempotency persistence -> logout succeeds and second worker sees revoked JTI
+        monkeypatch.undo()
+        monkeypatch.setenv("ENVIRONMENT", "development")
+        r_ok = await client.post(
+            "/api/v1/auth/logout",
+            json={"refresh_token": login_res["refresh_token"]},
+            headers={"Authorization": f"Bearer {login_res['access_token']}"},
+        )
+        assert r_ok.status_code == 200
+        assert r_ok.json()["success"] is True
+
+        _REVOKED_JTIS.clear()
+        from backend.auth.jwt_handler import decode_token
+        jti = decode_token(login_res["access_token"])["jti"]
+        assert await is_jti_revoked(jti) is True
+
+    await PostgresManager.close()
+
+
+@pytest.mark.asyncio
+async def test_websocket_preauth_lua_lease_and_single_release(monkeypatch):
+    from backend.api import websocket as ws_api
+
+    lua_calls = []
+
+    class _FakeLuaRedis:
+        def __init__(self):
+            self.counts = {}
+
+        async def eval(self, script, numkeys, key, *args):
+            lua_calls.append((script, key, args))
+            if "INCR" in script:
+                max_cap = int(args[0])
+                cur = self.counts.get(key, 0) + 1
+                self.counts[key] = cur
+                if cur > max_cap:
+                    self.counts[key] = cur - 1
+                    return 0
+                return 1
+            if "DECR" in script:
+                cur = self.counts.get(key, 0) - 1
+                if cur <= 0:
+                    self.counts.pop(key, None)
+                    return 0
+                self.counts[key] = cur
+                return cur
+            return 0
+
+    fake_redis = _FakeLuaRedis()
+    orig_client = RedisManager.client
+    orig_enabled = RedisManager._enabled
+    RedisManager.client = fake_redis
+    RedisManager._enabled = True
+    monkeypatch.setattr(ws_api, "MAX_PREAUTH_PER_IP", 2)
+    try:
+        assert ws_api.PREAUTH_LEASE_SECONDS >= 30
+        assert await ws_api._acquire_preauth_slot("203.0.113.10") is True
+        assert await ws_api._acquire_preauth_slot("203.0.113.10") is True
+        assert await ws_api._acquire_preauth_slot("203.0.113.10") is False
+        assert fake_redis.counts["ws:preauth:203.0.113.10"] == 2
+
+        await ws_api._release_preauth_slot("203.0.113.10")
+        assert fake_redis.counts["ws:preauth:203.0.113.10"] == 1
+        assert await ws_api._acquire_preauth_slot("203.0.113.10") is True
+        await ws_api._release_preauth_slot("203.0.113.10")
+        await ws_api._release_preauth_slot("203.0.113.10")
+        assert "ws:preauth:203.0.113.10" not in fake_redis.counts
+        assert len(lua_calls) >= 6
+    finally:
+        RedisManager.client = orig_client
+        RedisManager._enabled = orig_enabled
+
+
+@pytest.mark.asyncio
+async def test_refresh_sequential_replay_revokes_family_atomically(tmp_path: Path, monkeypatch):
+    db_file = tmp_path / "refresh_seq.db"
+    await PostgresManager.close()
+    await PostgresManager.connect(f"sqlite+aiosqlite:///{db_file.as_posix()}")
+    await PostgresManager.create_all_tables()
+    monkeypatch.setenv("ENVIRONMENT", "development")
+
+    svc = AuthService()
+    uid = await svc.register_user("seed", "seq.rep@acme.io", "SeqReplayPass#2026!", Role.ANALYST, tenant_id="t-seq")
+    login_res = await svc.login("seq.rep@acme.io", "SeqReplayPass#2026!")
+    r1 = login_res["refresh_token"]
+
+    # Legitimate sequential rotation succeeds
+    rot = await svc.refresh_token(r1)
+    r2 = rot["refresh_token"]
+    assert r2 != r1
+
+    # Replaying old R1 triggers single-TX atomic family revocation (token_version bumped, R2 invalidated)
+    with pytest.raises(InvalidTokenError):
+        await svc.refresh_token(r1)
+
+    with pytest.raises(InvalidTokenError):
+        await svc.refresh_token(r2)
+
+    u_doc = await users_repo.get(uid)
+    assert int(u_doc.get("token_version", 0)) >= 1
+    assert u_doc.get("active_refresh_token_hash") is None
+
+    await PostgresManager.close()
+
+
+@pytest.mark.asyncio
+async def test_durable_ingest_eventbus_crash_restart_outbox_recovery(tmp_path: Path, monkeypatch):
+    from sqlalchemy import select
+    from backend.api import events as events_api
+    from backend.database.postgres.models import OutboxEventModel
+    from backend.self_defense.outbox_worker import ARCOutboxWorker
+
+    db_file = tmp_path / "outbox_ingest_recover.db"
+    db_url = f"sqlite+aiosqlite:///{db_file.as_posix()}"
+    await PostgresManager.close()
+    await PostgresManager.connect(db_url)
+    await PostgresManager.create_all_tables()
+
+    events_api._IDEMPOTENCY_CACHE.clear()
+    monkeypatch.setenv("ENVIRONMENT", "development")
+    monkeypatch.setenv("NETRIQ_PIPELINE_STRICT_INTEGRITY", "true")
+    monkeypatch.setenv("NETRIQ_PIPELINE_MASTER_SECRET", "outbox-recovery-master-secret-32c!!")
+
+    sensor = await central_management_service.register_software_sensor(
+        SensorRegistrationReq(
+            tenant_id="tenant-ob-rec",
+            name="ob-probe",
+            software_type=SensorSoftwareType.SURICATA,
+            software_version="7.0.2",
+            hostname="ob-host",
+        )
+    )
+
+    delivered_ids = []
+    subscriber_broken = True
+
+    async def _sub(ev):
+        if subscriber_broken:
+            raise RuntimeError("Correlator crash during ingest")
+        delivered_ids.append(ev.event_id)
+
+    event_bus.subscribe(_sub)
+    try:
+        batch_payload = {
+            "sensor_id": sensor.sensor_id,
+            "batch_id": "ob-rec-batch-1",
+            "events": [
+                {
+                    "event_id": "ob-rec-evt-1",
+                    "source_ip": "10.90.0.1",
+                    "destination_ip": "10.90.0.2",
+                    "protocol": "TCP",
+                }
+            ],
+        }
+        raw_body = json.dumps(batch_payload).encode("utf-8")
+        ts = str(time.time())
+        sig = pipeline_guard.sign_payload(raw_body, 1, ts, "tenant-ob-rec", sensor.sensor_id)
+
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            r = await client.post(
+                "/api/v1/events/batch",
+                content=raw_body,
+                headers={
+                    "X-Sensor-Key": sensor.api_key,
+                    "X-Sensor-Signature": sig,
+                    "X-Sensor-Sequence": "1",
+                    "X-Sensor-Timestamp": ts,
+                    "Content-Type": "application/json",
+                },
+            )
+            assert r.status_code == 200
+
+        # Outbox row must remain pending because EventBus subscriber failed
+        async with PostgresManager.session() as sess:
+            rows = (await sess.execute(select(OutboxEventModel))).scalars().all()
+            assert len(rows) == 1
+            assert rows[0].event_type == "EVENT_BUS_PUBLISH"
+            assert rows[0].status == "pending"
+
+        # Simulate API crash & restart against the same PostgreSQL DB
+        await PostgresManager.close()
+        await PostgresManager.connect(db_url)
+        subscriber_broken = False
+
+        fresh_worker = ARCOutboxWorker()
+        res1 = await fresh_worker.run_once()
+        assert len(res1["dispatched"]) == 1
+        assert delivered_ids == ["ob-rec-evt-1"]
+
+        async with PostgresManager.session() as sess:
+            rows_after = (await sess.execute(select(OutboxEventModel))).scalars().all()
+            assert len(rows_after) == 1
+            assert rows_after[0].status == "dispatched"
+
+        # Repeating worker pass must process 0 duplicates
+        res2 = await fresh_worker.run_once()
+        assert res2["dispatched"] == []
+        assert delivered_ids == ["ob-rec-evt-1"]
+    finally:
+        event_bus.unsubscribe(_sub)
+        await PostgresManager.close()

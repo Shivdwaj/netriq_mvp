@@ -8,6 +8,7 @@ Domain-specific PostgreSQL async repositories preserving:
 - Incident lifecycle & behavioral baseline persistence
 """
 
+import asyncio
 import time
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
@@ -29,6 +30,10 @@ from backend.database.postgres.models import (
     SensorModel,
 )
 from backend.database.postgres.repositories.base import PostgresBaseRepository
+
+
+logger = None
+_SQLITE_TRUST_LOCK = asyncio.Lock()
 
 
 class PostgresOrganizationsRepository(PostgresBaseRepository):
@@ -57,26 +62,48 @@ class PostgresSensorsRepository(PostgresBaseRepository):
             row = (await sess.execute(stmt.limit(1))).scalar_one_or_none()
             return self._to_dict(row) if row else None
 
-    async def upsert_trust_state(self, sensor_id: str, tenant_id: str, payload: Dict[str, Any]) -> None:
-        async with PostgresManager.session() as sess:
-            stmt = select(SensorModel).where(
-                SensorModel.sensor_id == sensor_id,
-                SensorModel.tenant_id == tenant_id,
-            )
-            obj = (await sess.execute(stmt)).scalar_one_or_none()
-            if obj is None:
-                split = self._split_payload({"sensor_id": sensor_id, "tenant_id": tenant_id, **payload})
-                split.setdefault("id", uuid.uuid4().hex)
-                sess.add(SensorModel(**split))
-            else:
-                for k, v in payload.items():
-                    if k in self._column_names:
-                        setattr(obj, k, v)
-                    else:
-                        extra = dict(obj.extra_metadata or {})
-                        extra[k] = v
-                        obj.extra_metadata = extra
-            await sess.commit()
+    async def upsert_trust_state(
+        self,
+        sensor_id: str,
+        tenant_id: str,
+        payload: Dict[str, Any],
+        expected_version: Optional[int] = None,
+    ) -> bool:
+        async def _execute_locked_cas() -> bool:
+            async with PostgresManager.session() as sess:
+                stmt = select(SensorModel).where(
+                    SensorModel.sensor_id == sensor_id,
+                    SensorModel.tenant_id == tenant_id,
+                ).with_for_update()
+                obj = (await sess.execute(stmt)).scalar_one_or_none()
+                if obj is None:
+                    if expected_version is not None and expected_version != 0:
+                        await sess.rollback()
+                        return False
+                    split = self._split_payload({"sensor_id": sensor_id, "tenant_id": tenant_id, **payload})
+                    split.setdefault("id", uuid.uuid4().hex)
+                    sess.add(SensorModel(**split))
+                else:
+                    if expected_version is not None:
+                        cur_ver = int(((obj.trust_state or {}).get("state_version")) or 0)
+                        if cur_ver != expected_version:
+                            await sess.rollback()
+                            return False
+                    for k, v in payload.items():
+                        if k in self._column_names:
+                            setattr(obj, k, v)
+                        else:
+                            extra = dict(obj.extra_metadata or {})
+                            extra[k] = v
+                            obj.extra_metadata = extra
+                await sess.commit()
+                return True
+
+        # PostgreSQL enforces SELECT ... FOR UPDATE at the server; SQLite strips FOR UPDATE on deferred TXs
+        if PostgresManager._dialect_name == "sqlite":
+            async with _SQLITE_TRUST_LOCK:
+                return await _execute_locked_cas()
+        return await _execute_locked_cas()
 
     async def update_sensor_fields(
         self,

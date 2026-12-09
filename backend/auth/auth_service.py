@@ -272,7 +272,7 @@ class AuthService:
             new_hash = self._hash_token(new_refresh_token)
 
             if PostgresManager.is_connected():
-                from sqlalchemy import update
+                from sqlalchemy import select, update
                 from backend.database.postgres.models import UserModel
 
                 async with PostgresManager.session() as sess:
@@ -288,18 +288,19 @@ class AuthService:
                         )
                     )
                     if (cas_res.rowcount or 0) != 1:
-                        next_tv = token_version + 1
-                        await sess.execute(
-                            update(UserModel)
-                            .where(UserModel.id == user_id)
-                            .values(
-                                active_refresh_token_hash=None,
-                                updated_at=time.time(),
+                        obj = (
+                            await sess.execute(
+                                select(UserModel).where(UserModel.id == user_id).with_for_update()
                             )
-                        )
+                        ).scalar_one_or_none()
+                        if obj is not None:
+                            meta = dict(obj.extra_metadata or {})
+                            meta["token_version"] = int(meta.get("token_version", token_version)) + 1
+                            obj.active_refresh_token_hash = None
+                            obj.extra_metadata = meta
+                            obj.updated_at = time.time()
                         await sess.commit()
-                        await users_repo.update(user_id, {"active_refresh_token_hash": None, "token_version": next_tv})
-                        logger.critical(f"Token rotation CAS conflict for user {user_id}. Revoking sessions.")
+                        logger.critical(f"Token rotation CAS conflict for user {user_id}. Atomically revoked sessions.")
                         raise InvalidTokenError("Compromised refresh token detected. Please login again.")
                     await sess.commit()
             else:
@@ -320,13 +321,19 @@ class AuthService:
         }
 
     async def logout(self, user_id: str, access_jti: Optional[str] = None) -> bool:
-        """Invalidates both active refresh token and all issued access tokens immediately."""
+        """
+        Invalidates both active refresh token and all issued access tokens immediately.
+        Returns False if durable JTI revocation or session version update fails.
+        """
         try:
+            if access_jti:
+                jti_ok = await revoke_jti(access_jti)
+                if not jti_ok:
+                    logger.error(f"[AuthService] Global JTI revocation failed during logout for {user_id}.")
+                    return False
             user = await users_repo.get(user_id)
             next_tv = (int(user.get("token_version", 0)) + 1) if user else 1
             await users_repo.update(user_id, {"active_refresh_token_hash": None, "token_version": next_tv})
-            if access_jti:
-                await revoke_jti(access_jti)
             logger.info(f"User logged out successfully: {user_id}")
             return True
         except Exception as e:
