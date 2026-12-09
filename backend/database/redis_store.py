@@ -126,17 +126,50 @@ class RedisManager:
             logger.debug(f"[RedisManager] incr_window degraded: {exc}")
             return None
 
+    _RELEASE_IF_OWNER_LUA = """
+    if redis.call('GET', KEYS[1]) == ARGV[1] then
+        return redis.call('DEL', KEYS[1])
+    end
+    return 0
+    """
+
     @classmethod
-    async def check_and_set_idempotency(cls, key: str, ttl_seconds: int = 86400) -> Optional[bool]:
+    async def check_and_set_idempotency(
+        cls,
+        key: str,
+        ttl_seconds: int = 86400,
+        value: str = "1",
+        raise_on_error: bool = False,
+    ) -> Optional[bool]:
         """
-        Atomically claims an idempotency/replay key in Redis (SET NX EX).
+        Atomically claims an idempotency/replay key in Redis (SET NX EX) with an owner value.
         Returns True if newly claimed, False if already seen, or None if Redis is offline.
         """
         if cls.client is None:
             return None
         try:
-            claimed = await cls.client.set(key, "1", nx=True, ex=int(ttl_seconds))
+            claimed = await cls.client.set(key, value, nx=True, ex=int(ttl_seconds))
             return bool(claimed)
         except Exception as exc:
             logger.debug(f"[RedisManager] check_and_set_idempotency degraded: {exc}")
+            if raise_on_error:
+                raise
             return None
+
+    @classmethod
+    async def release_if_owner(cls, key: str, owner_token: str) -> bool:
+        """
+        Atomically releases a Redis key via Lua ONLY if its stored value matches owner_token.
+        Prevents an expired slow request from deleting another request's newer reservation.
+        """
+        if cls.client is None or not owner_token:
+            return False
+        if not hasattr(cls.client, "eval"):
+            logger.error("[RedisManager] Refusing non-atomic replay release without Lua eval support.")
+            return False
+        try:
+            res = await cls.client.eval(cls._RELEASE_IF_OWNER_LUA, 1, key, owner_token)
+            return bool(int(res or 0) == 1)
+        except Exception as exc:
+            logger.warning(f"[RedisManager] release_if_owner failed for {key}: {exc}")
+            return False

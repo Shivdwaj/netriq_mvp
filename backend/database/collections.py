@@ -414,13 +414,22 @@ class SensorsRepository(BaseRepository):
                 cond_query = {"sensor_id": sensor_id, "tenant_id": tenant_id}
                 if "trust_state_version" in existing:
                     cond_query["trust_state_version"] = expected_version
-                res = await self.collection.update_one(cond_query, {"$set": payload}, upsert=False)
-                return getattr(res, "matched_count", 1) > 0
-        await self.collection.update_one(
-            {"sensor_id": sensor_id, "tenant_id": tenant_id},
-            {"$set": payload},
-            upsert=True,
-        )
+                try:
+                    res = await self.collection.update_one(cond_query, {"$set": payload}, upsert=False)
+                except TypeError:
+                    res = await self.collection.update_one(cond_query, {"$set": payload})
+                return getattr(res, "matched_count", 1) > 0 if res is not True else True
+        try:
+            await self.collection.update_one(
+                {"sensor_id": sensor_id, "tenant_id": tenant_id},
+                {"$set": payload},
+                upsert=True,
+            )
+        except TypeError:
+            await self.collection.update_one(
+                {"sensor_id": sensor_id, "tenant_id": tenant_id},
+                {"$set": payload},
+            )
         return True
 
     async def update_sensor_fields(

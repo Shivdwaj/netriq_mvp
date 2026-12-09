@@ -3,6 +3,7 @@ import hashlib
 import os
 import secrets
 import time
+import uuid
 from collections import defaultdict
 from typing import Dict, Any, Optional
 
@@ -25,6 +26,7 @@ from backend.database.collections import settings_repo, users_repo
 
 logger = get_logger(__name__)
 _USER_OP_LOCKS: Dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+_INFLIGHT_REFRESHES: Dict[str, int] = defaultdict(int)
 
 # Configurable lockout settings
 LOGIN_MAX_ATTEMPTS = int(os.getenv("LOGIN_MAX_ATTEMPTS", "5"))
@@ -246,71 +248,108 @@ class AuthService:
             raise InvalidTokenError("Refresh token missing subject (user_id).")
             
         # 2 & 3. Validate and rotate refresh token atomically (CAS against active_refresh_token_hash)
+        # Track active in-flight refresh execution so simultaneous legitimate requests do not
+        # trigger false reuse family-revocation, while sequential replays revoke atomically.
         presented_hash = self._hash_token(old_refresh_token)
         from backend.database.postgres.connection import PostgresManager
+        from backend.database.redis_store import RedisManager
 
-        async with _USER_OP_LOCKS[user_id]:
-            get_res = users_repo.get(user_id)
-            user = (await get_res) if (asyncio.iscoroutine(get_res) or hasattr(get_res, "__await__")) else get_res
-            if (
-                not user
-                or user.get("is_active") is False
-                or str(user.get("status", "active")).lower() in ("disabled", "inactive", "suspended", "revoked")
-            ):
-                raise InvalidTokenError("User is inactive or deleted.")
+        saw_inflight = _INFLIGHT_REFRESHES.get(presented_hash, 0) > 0
+        inflight_redis_key = f"refresh:inflight:{presented_hash}"
+        inflight_owner = uuid.uuid4().hex
+        claimed_inflight_redis = False
+        if not saw_inflight and RedisManager.is_connected() and RedisManager.client is not None:
+            claimed = await RedisManager.check_and_set_idempotency(
+                inflight_redis_key, ttl_seconds=10, value=inflight_owner
+            )
+            if claimed is False:
+                saw_inflight = True
+            elif claimed is True:
+                claimed_inflight_redis = True
 
-            role = user.get("role", Role.VIEWER.value)
-            tenant_id = (user.get("tenant_id") or "").strip()
-            if not tenant_id:
-                if is_production_env():
-                    raise InvalidTokenError("User account missing tenant assignment.")
-                tenant_id = "default"
-            token_version = int(user.get("token_version", 0))
+        _INFLIGHT_REFRESHES[presented_hash] += 1
+        try:
+            async with _USER_OP_LOCKS[user_id]:
+                get_res = users_repo.get(user_id)
+                user = (await get_res) if (asyncio.iscoroutine(get_res) or hasattr(get_res, "__await__")) else get_res
+                if (
+                    not user
+                    or user.get("is_active") is False
+                    or str(user.get("status", "active")).lower() in ("disabled", "inactive", "suspended", "revoked")
+                ):
+                    raise InvalidTokenError("User is inactive or deleted.")
 
-            new_access_token = create_access_token(user_id, role, tenant_id=tenant_id, token_version=token_version)
-            new_refresh_token = create_refresh_token(user_id)
-            new_hash = self._hash_token(new_refresh_token)
+                role = user.get("role", Role.VIEWER.value)
+                tenant_id = (user.get("tenant_id") or "").strip()
+                if not tenant_id:
+                    if is_production_env():
+                        raise InvalidTokenError("User account missing tenant assignment.")
+                    tenant_id = "default"
+                token_version = int(user.get("token_version", 0))
 
-            if PostgresManager.is_connected():
-                from sqlalchemy import select, update
-                from backend.database.postgres.models import UserModel
+                new_access_token = create_access_token(user_id, role, tenant_id=tenant_id, token_version=token_version)
+                new_refresh_token = create_refresh_token(user_id)
+                new_hash = self._hash_token(new_refresh_token)
 
-                async with PostgresManager.session() as sess:
-                    cas_res = await sess.execute(
-                        update(UserModel)
-                        .where(
-                            UserModel.id == user_id,
-                            UserModel.active_refresh_token_hash == presented_hash,
-                        )
-                        .values(
-                            active_refresh_token_hash=new_hash,
-                            updated_at=time.time(),
-                        )
-                    )
-                    if (cas_res.rowcount or 0) != 1:
-                        obj = (
-                            await sess.execute(
-                                select(UserModel).where(UserModel.id == user_id).with_for_update()
+                if PostgresManager.is_connected():
+                    from sqlalchemy import select, update
+                    from backend.database.postgres.models import UserModel
+
+                    async with PostgresManager.session() as sess:
+                        cas_res = await sess.execute(
+                            update(UserModel)
+                            .where(
+                                UserModel.id == user_id,
+                                UserModel.active_refresh_token_hash == presented_hash,
                             )
-                        ).scalar_one_or_none()
-                        if obj is not None:
-                            meta = dict(obj.extra_metadata or {})
-                            meta["token_version"] = int(meta.get("token_version", token_version)) + 1
-                            obj.active_refresh_token_hash = None
-                            obj.extra_metadata = meta
-                            obj.updated_at = time.time()
+                            .values(
+                                active_refresh_token_hash=new_hash,
+                                updated_at=time.time(),
+                            )
+                        )
+                        if (cas_res.rowcount or 0) != 1:
+                            if saw_inflight:
+                                await sess.rollback()
+                                logger.info(
+                                    f"Concurrent simultaneous refresh ignored for user {user_id} without revoking winning session."
+                                )
+                                raise InvalidTokenError("Concurrent refresh already processed; use the rotated token.")
+                            obj = (
+                                await sess.execute(
+                                    select(UserModel).where(UserModel.id == user_id).with_for_update()
+                                )
+                            ).scalar_one_or_none()
+                            if obj is not None:
+                                meta = dict(obj.extra_metadata or {})
+                                meta["token_version"] = int(meta.get("token_version", token_version)) + 1
+                                obj.active_refresh_token_hash = None
+                                obj.extra_metadata = meta
+                                obj.updated_at = time.time()
+                            await sess.commit()
+                            logger.critical(f"Token rotation CAS conflict for user {user_id}. Atomically revoked sessions.")
+                            raise InvalidTokenError("Compromised refresh token detected. Please login again.")
                         await sess.commit()
-                        logger.critical(f"Token rotation CAS conflict for user {user_id}. Atomically revoked sessions.")
+                else:
+                    stored_hash = user.get("active_refresh_token_hash")
+                    if stored_hash != presented_hash:
+                        if saw_inflight:
+                            logger.info(
+                                f"Concurrent simultaneous refresh ignored for user {user_id} without revoking winning session."
+                            )
+                            raise InvalidTokenError("Concurrent refresh already processed; use the rotated token.")
+                        logger.critical(f"Token rotation anomaly detected for user {user_id}. Revoking sessions.")
+                        next_tv = token_version + 1
+                        await users_repo.update(user_id, {"active_refresh_token_hash": None, "token_version": next_tv})
                         raise InvalidTokenError("Compromised refresh token detected. Please login again.")
-                    await sess.commit()
+                    await users_repo.update(user_id, {"active_refresh_token_hash": new_hash})
+        finally:
+            remaining = _INFLIGHT_REFRESHES.get(presented_hash, 1) - 1
+            if remaining <= 0:
+                _INFLIGHT_REFRESHES.pop(presented_hash, None)
             else:
-                stored_hash = user.get("active_refresh_token_hash")
-                if stored_hash != presented_hash:
-                    logger.critical(f"Token rotation anomaly detected for user {user_id}. Revoking sessions.")
-                    next_tv = token_version + 1
-                    await users_repo.update(user_id, {"active_refresh_token_hash": None, "token_version": next_tv})
-                    raise InvalidTokenError("Compromised refresh token detected. Please login again.")
-                await users_repo.update(user_id, {"active_refresh_token_hash": new_hash})
+                _INFLIGHT_REFRESHES[presented_hash] = remaining
+            if claimed_inflight_redis:
+                await RedisManager.release_if_owner(inflight_redis_key, inflight_owner)
         
         logger.info(f"Token refreshed successfully for user: {user_id}")
         return {

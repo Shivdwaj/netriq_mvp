@@ -13,6 +13,7 @@ import os
 import secrets
 import time
 from collections import OrderedDict
+from enum import Enum
 from typing import Any, Optional
 
 from backend.utils.logger import get_logger
@@ -159,29 +160,51 @@ async def revoke_jti(jti: Optional[str], ttl_seconds: int = 86400) -> bool:
     return True
 
 
-async def is_jti_revoked(jti: Optional[str]) -> bool:
-    """Checks whether an access/refresh JWT JTI has been explicitly revoked across stores."""
+class RevocationStatus(str, Enum):
+    REVOKED = "revoked"
+    NOT_REVOKED = "not_revoked"
+    UNAVAILABLE = "unavailable"
+
+
+class RevocationVerificationError(RuntimeError):
+    """Raised when JTI revocation verification cannot be completed due to store unavailability."""
+    pass
+
+
+async def check_jti_revocation(jti: Optional[str]) -> RevocationStatus:
+    """
+    Verifies whether an access/refresh JWT JTI has been revoked across Redis and PostgreSQL.
+    Distinguishes explicitly between REVOKED, NOT_REVOKED, and UNAVAILABLE so partial
+    or total revocation-store outages never fail open as NOT_REVOKED.
+    """
     if not jti:
-        return False
+        return RevocationStatus.NOT_REVOKED
     now = time.time()
     exp = _REVOKED_JTIS.get(jti)
     if exp is not None:
         if exp > now:
-            return True
+            return RevocationStatus.REVOKED
         _REVOKED_JTIS.pop(jti, None)
 
+    redis_enabled = os.getenv("REDIS_ENABLED", "false").strip().lower() in ("true", "1", "yes")
     redis_checked = False
+    redis_failed = False
     try:
         from backend.database.redis_store import RedisManager
 
         if RedisManager.is_connected() and RedisManager.client is not None:
-            redis_checked = True
             if await RedisManager.client.get(f"revoked:jti:{jti}"):
                 _REVOKED_JTIS[jti] = now + 3600
-                return True
+                return RevocationStatus.REVOKED
+            redis_checked = True
+        elif redis_enabled and is_production_env():
+            redis_failed = True
     except Exception as redis_err:
-        logger.warning(f"[Security] Redis JTI revocation check failed: {redis_err}")
+        redis_failed = True
+        logger.error(f"[Security] Redis JTI revocation check failed: {redis_err}")
 
+    pg_checked = False
+    pg_failed = False
     try:
         from backend.database.postgres.connection import PostgresManager
 
@@ -191,18 +214,40 @@ async def is_jti_revoked(jti: Optional[str]) -> bool:
             rows = await idempotency_repo.list(filter_query={"key": f"revoked:jti:{jti}"}, limit=1)
             if rows:
                 _REVOKED_JTIS[jti] = now + 3600
-                return True
-            return False
+                return RevocationStatus.REVOKED
+            pg_checked = True
+        elif is_production_env() and bool(os.getenv("DATABASE_URL", "").strip()):
+            pg_failed = True
     except Exception as pg_err:
+        pg_failed = True
         logger.error(f"[Security] PostgreSQL JTI revocation check failed: {pg_err}")
-        if is_production_env() and not redis_checked:
-            return True
 
-    if is_production_env() and not redis_checked:
-        redis_expected = os.getenv("REDIS_ENABLED", "false").strip().lower() in ("true", "1", "yes")
-        if redis_expected:
-            logger.error("[Security] Neither Redis nor PostgreSQL available for JTI revocation verification; failing closed.")
-            return True
+    if pg_failed or redis_failed:
+        logger.error(
+            f"[Security] JTI revocation verification incomplete "
+            f"(redis_checked={redis_checked}, redis_failed={redis_failed}, "
+            f"pg_checked={pg_checked}, pg_failed={pg_failed}); failing closed."
+        )
+        return RevocationStatus.UNAVAILABLE
+
+    if is_production_env() and not redis_checked and not pg_checked:
+        if redis_enabled or bool(os.getenv("DATABASE_URL", "").strip()):
+            logger.error("[Security] Neither Redis nor PostgreSQL verified JTI revocation in production; failing closed.")
+            return RevocationStatus.UNAVAILABLE
+
+    return RevocationStatus.NOT_REVOKED
+
+
+async def is_jti_revoked(jti: Optional[str]) -> bool:
+    """
+    Boolean wrapper over check_jti_revocation().
+    Raises RevocationVerificationError when revocation status cannot be reliably verified.
+    """
+    status_res = await check_jti_revocation(jti)
+    if status_res == RevocationStatus.REVOKED:
+        return True
+    if status_res == RevocationStatus.UNAVAILABLE:
+        raise RevocationVerificationError("Token revocation verification store is unavailable.")
     return False
 
 

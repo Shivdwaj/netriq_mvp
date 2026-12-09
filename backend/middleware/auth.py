@@ -5,7 +5,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse
 from backend.auth.jwt_handler import verify_token
 from backend.auth.exceptions import TokenExpiredError, InvalidTokenError
-from backend.config.security import is_jti_revoked, is_production_env
+from backend.config.security import RevocationStatus, check_jti_revocation, is_production_env
 from backend.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -97,11 +97,17 @@ class AuthMiddleware(BaseHTTPMiddleware):
 
         try:
             payload = verify_token(token, expected_type="access")
-            if await is_jti_revoked(payload.get("jti")):
+            rev_status = await check_jti_revocation(payload.get("jti"))
+            if rev_status == RevocationStatus.REVOKED:
                 return JSONResponse(
                     status_code=401,
                     headers={"WWW-Authenticate": "Bearer error=\"invalid_token\""},
                     content={"error": "InvalidTokenError", "message": "Access token has been revoked."},
+                )
+            if rev_status == RevocationStatus.UNAVAILABLE:
+                return JSONResponse(
+                    status_code=503,
+                    content={"error": "ServiceUnavailable", "message": "Token revocation verification store temporarily unavailable."},
                 )
 
             sub = payload.get("sub")

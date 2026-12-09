@@ -19,6 +19,7 @@ from typing import Dict, Any, Optional, List, Tuple
 from collections import defaultdict
 
 from backend.utils.logger import get_logger
+from backend.config.security import is_production_env
 from backend.self_defense.schemas import (
     TrustTier,
     SensorAnomalyType,
@@ -29,6 +30,11 @@ from backend.self_defense.schemas import (
 )
 
 logger = get_logger(__name__)
+
+
+class TrustPersistenceError(RuntimeError):
+    """Raised when authoritative sensor trust state cannot be read or persisted safely."""
+    pass
 
 # Penalties and thresholds
 PENALTY_CLOCK_DRIFT = 0.10
@@ -116,13 +122,18 @@ class SensorTrustEngine:
         else:
             return TrustTier.UNTRUSTED
 
-    async def get_or_create_trust_score(self, sensor_id: str, tenant_id: str) -> SensorTrustScore:
+    async def get_or_create_trust_score(
+        self, sensor_id: str, tenant_id: str, *, fail_on_db_error: Optional[bool] = None
+    ) -> SensorTrustScore:
         """
         Retrieves the authoritative trust score for a sensor directly from shared persistence
         before updating the read-through local cache so multiple API workers stay consistent.
+        Fails closed (TrustPersistenceError) on database outages when production mode or
+        authoritative verification is required.
         """
         cache_key = (tenant_id, sensor_id)
         repo = self._get_repo()
+        should_fail_closed = is_production_env() if fail_on_db_error is None else bool(fail_on_db_error)
         try:
             docs = await repo.list(filter_query={"sensor_id": sensor_id, "tenant_id": tenant_id}, limit=1)
             if not docs and tenant_id == "global":
@@ -153,7 +164,12 @@ class SensorTrustEngine:
                 self._trust_cache[cache_key] = score_obj
                 return score_obj
         except Exception as e:
-            logger.warning(f"[SensorTrustEngine] Could not read persisted trust state for {sensor_id}: {e}")
+            logger.error(f"[SensorTrustEngine] Could not read persisted trust state for {sensor_id}: {e}")
+            if should_fail_closed:
+                self._trust_cache.pop(cache_key, None)
+                raise TrustPersistenceError(
+                    f"Authoritative trust state read failed for {sensor_id} (tenant={tenant_id}): {e}"
+                ) from e
             if cache_key in self._trust_cache:
                 return self._trust_cache[cache_key]
 
@@ -173,13 +189,17 @@ class SensorTrustEngine:
         return score_obj
 
     async def _persist_state(
-        self, state: SensorTrustScore, expected_version: Optional[int] = None
+        self,
+        state: SensorTrustScore,
+        expected_version: Optional[int] = None,
+        *,
+        preserve_volume_history: bool = True,
     ) -> bool:
         """Persists trust score, state version (CAS-checked), and volume history into shared storage."""
         prior_version = int(getattr(state, "state_version", 0) or 0) if expected_version is None else expected_version
         state.state_version = prior_version + 1
         cache_key = (state.tenant_id, state.sensor_id)
-        if cache_key in self._volume_history and not state.volume_history:
+        if preserve_volume_history and cache_key in self._volume_history and not state.volume_history:
             state.volume_history = list(self._volume_history[cache_key])[-20:]
 
         repo = self._get_repo()
@@ -211,11 +231,8 @@ class SensorTrustEngine:
             return True
         except Exception as e:
             logger.error(f"[SensorTrustEngine] Failed to persist trust state for {state.sensor_id}: {e}")
-            if expected_version is not None:
-                self._trust_cache.pop(cache_key, None)
-                return False
-            self._trust_cache[cache_key] = state
-            return True
+            self._trust_cache.pop(cache_key, None)
+            return False
 
     async def evaluate_heartbeat(
         self,
@@ -235,6 +252,7 @@ class SensorTrustEngine:
         cache_key = (tenant_id, sensor_id)
         async with self._locks[cache_key]:
             state = None
+            persisted = False
             anomalies: List[SensorAnomalyEvent] = []
             previous_tier = TrustTier.TRUSTED
             now = get_utc_now_timestamp()
@@ -243,7 +261,7 @@ class SensorTrustEngine:
             for attempt in range(5):
                 if attempt > 0:
                     self._trust_cache.pop(cache_key, None)
-                base_state = await self.get_or_create_trust_score(sensor_id, tenant_id)
+                base_state = await self.get_or_create_trust_score(sensor_id, tenant_id, fail_on_db_error=True)
                 expected_ver = int(getattr(base_state, "state_version", 0) or 0)
                 state = base_state.model_copy(deep=True)
                 now = get_utc_now_timestamp()
@@ -333,11 +351,16 @@ class SensorTrustEngine:
                 state.updated_at_iso = now_iso
 
                 if await self._persist_state(state, expected_version=expected_ver):
+                    persisted = True
                     break
                 logger.debug(f"[SensorTrustEngine] CAS version retry {attempt + 1} for {sensor_id}")
                 await asyncio.sleep(0.01 * (attempt + 1))
 
-            assert state is not None
+            if not persisted or state is None:
+                self._trust_cache.pop(cache_key, None)
+                raise TrustPersistenceError(
+                    f"Failed to persist sensor trust heartbeat update for {sensor_id} (tenant={tenant_id}) after 5 CAS attempts."
+                )
             # 6. Audit Logging on Tier Demotion
             if previous_tier == TrustTier.TRUSTED and state.trust_tier in (TrustTier.SUSPICIOUS, TrustTier.UNTRUSTED):
                 try:
@@ -385,10 +408,11 @@ class SensorTrustEngine:
         cache_key = (tenant_id, sensor_id)
         async with self._locks[cache_key]:
             state = None
+            persisted = False
             for attempt in range(5):
                 if attempt > 0:
                     self._trust_cache.pop(cache_key, None)
-                base_state = await self.get_or_create_trust_score(sensor_id, tenant_id)
+                base_state = await self.get_or_create_trust_score(sensor_id, tenant_id, fail_on_db_error=True)
                 expected_ver = int(getattr(base_state, "state_version", 0) or 0)
                 state = base_state.model_copy(deep=True)
                 history = list(state.volume_history or self._volume_history.get(cache_key) or [])
@@ -429,10 +453,15 @@ class SensorTrustEngine:
                 state.updated_at_iso = get_utc_now_iso()
                 if await self._persist_state(state, expected_version=expected_ver):
                     self._volume_history[cache_key] = list(history)
+                    persisted = True
                     break
                 await asyncio.sleep(0.01 * (attempt + 1))
 
-            assert state is not None
+            if not persisted or state is None:
+                self._trust_cache.pop(cache_key, None)
+                raise TrustPersistenceError(
+                    f"Failed to persist sensor telemetry trust update for {sensor_id} (tenant={tenant_id}) after 5 CAS attempts."
+                )
 
             if state.trust_score < 0.50:
                 try:
@@ -467,15 +496,50 @@ class SensorTrustEngine:
         )
         self._volume_history[cache_key] = []
 
-    async def persist_reset_sensor_trust(self, sensor_id: str, tenant_id: str, new_score: float = 1.0) -> None:
-        """Resets both local cached and persisted database trust state upon authorized recovery."""
+    async def persist_reset_sensor_trust(self, sensor_id: str, tenant_id: str, new_score: float = 1.0) -> SensorTrustScore:
+        """
+        Resets both local cached and persisted database trust state upon authorized recovery.
+        Enforces version-checked CAS persistence and raises TrustPersistenceError if committing fails.
+        """
         cache_key = (tenant_id, sensor_id)
         async with self._locks[cache_key]:
-            prior = await self.get_or_create_trust_score(sensor_id, tenant_id)
-            prior_ver = int(getattr(prior, "state_version", 0) or 0)
-            self.reset_sensor_trust(sensor_id, tenant_id, new_score=new_score)
-            self._trust_cache[cache_key].state_version = prior_ver
-            await self._persist_state(self._trust_cache[cache_key])
+            persisted = False
+            reset_state: Optional[SensorTrustScore] = None
+            for attempt in range(5):
+                if attempt > 0:
+                    self._trust_cache.pop(cache_key, None)
+                prior = await self.get_or_create_trust_score(sensor_id, tenant_id, fail_on_db_error=True)
+                prior_ver = int(getattr(prior, "state_version", 0) or 0)
+                reset_state = SensorTrustScore(
+                    sensor_id=sensor_id,
+                    tenant_id=tenant_id,
+                    trust_score=new_score,
+                    trust_tier=self._compute_tier(new_score),
+                    observation_count=0,
+                    consecutive_healthy=0,
+                    volume_history=[],
+                    recent_anomalies=[],
+                    state_version=prior_ver,
+                    updated_at=get_utc_now_timestamp(),
+                    updated_at_iso=get_utc_now_iso(),
+                )
+                if await self._persist_state(
+                    reset_state,
+                    expected_version=prior_ver,
+                    preserve_volume_history=False,
+                ):
+                    self._trust_cache[cache_key] = reset_state
+                    self._volume_history[cache_key] = []
+                    persisted = True
+                    break
+                await asyncio.sleep(0.01 * (attempt + 1))
+
+            if not persisted or reset_state is None:
+                self._trust_cache.pop(cache_key, None)
+                raise TrustPersistenceError(
+                    f"Failed to persist sensor trust reset for {sensor_id} (tenant={tenant_id}) after 5 CAS attempts."
+                )
+            return reset_state
 
 
     async def record_invalid_report(
@@ -488,10 +552,11 @@ class SensorTrustEngine:
         cache_key = (tenant_id, sensor_id)
         async with self._locks[cache_key]:
             state = None
+            persisted = False
             for attempt in range(5):
                 if attempt > 0:
                     self._trust_cache.pop(cache_key, None)
-                base_state = await self.get_or_create_trust_score(sensor_id, tenant_id)
+                base_state = await self.get_or_create_trust_score(sensor_id, tenant_id, fail_on_db_error=True)
                 expected_ver = int(getattr(base_state, "state_version", 0) or 0)
                 state = base_state.model_copy(deep=True)
                 state.trust_score = max(0.0, round(state.trust_score - PENALTY_INVALID_REPORT, 4))
@@ -508,8 +573,15 @@ class SensorTrustEngine:
                 state.updated_at = get_utc_now_timestamp()
                 state.updated_at_iso = get_utc_now_iso()
                 if await self._persist_state(state, expected_version=expected_ver):
+                    persisted = True
                     break
-            assert state is not None
+                await asyncio.sleep(0.01 * (attempt + 1))
+
+            if not persisted or state is None:
+                self._trust_cache.pop(cache_key, None)
+                raise TrustPersistenceError(
+                    f"Failed to persist invalid-report trust penalty for {sensor_id} (tenant={tenant_id}) after 5 CAS attempts."
+                )
             return state
 
 

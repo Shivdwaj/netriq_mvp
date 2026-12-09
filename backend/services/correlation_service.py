@@ -101,10 +101,55 @@ class CorrelationEngine:
         self.config = config or intelligence_config
         self.window_seconds = window_seconds or self.config.window_seconds
         self._trackers: MultiTenantTrackerMap = MultiTenantTrackerMap()
+        self._processed_event_ids: collections.OrderedDict = collections.OrderedDict()
         self.enricher = ContextEnricher(self.config, threat_intel_feed)
         self.behaviour_analyzer = BehaviourAnalyzer(self.config)
         self.risk_engine = RiskEngine(self.config)
         self.explainer = IncidentExplainer()
+
+    async def _is_event_already_processed(self, event: NormalizedSecurityEvent) -> bool:
+        """Durable idempotency guard preventing duplicate correlation side effects on redelivered outbox events."""
+        eid = getattr(event, "event_id", None)
+        if not eid:
+            return False
+        tid = getattr(event, "tenant_id", None) or "default"
+        cache_key = f"{tid}:{eid}"
+        try:
+            from backend.database.postgres.connection import PostgresManager
+            if PostgresManager.is_connected():
+                if cache_key in self._processed_event_ids:
+                    return True
+                from backend.database.collections import idempotency_repo
+                rows = await idempotency_repo.list(
+                    filter_query={"key": f"corr:evt:{cache_key}", "tenant_id": tid},
+                    limit=1,
+                )
+                if rows:
+                    self._processed_event_ids[cache_key] = time.time()
+                    return True
+        except Exception:
+            pass
+        return False
+
+    async def _mark_event_processed(self, event: NormalizedSecurityEvent) -> None:
+        eid = getattr(event, "event_id", None)
+        if not eid:
+            return
+        tid = getattr(event, "tenant_id", None) or "default"
+        cache_key = f"{tid}:{eid}"
+        self._processed_event_ids[cache_key] = time.time()
+        self._processed_event_ids.move_to_end(cache_key)
+        while len(self._processed_event_ids) > 10000:
+            self._processed_event_ids.popitem(last=False)
+        try:
+            from backend.database.postgres.connection import PostgresManager
+            if PostgresManager.is_connected():
+                from backend.database.collections import idempotency_repo
+                await idempotency_repo.create(
+                    {"key": f"corr:evt:{cache_key}", "tenant_id": tid, "timestamp": time.time()}
+                )
+        except Exception:
+            pass
 
     def _make_composite_key(self, tenant_id: Optional[str], device_key: str) -> str:
         tid = tenant_id or "default"
@@ -201,10 +246,13 @@ class CorrelationEngine:
             logger.error(f"[CorrelationEngine] Error processing detection finding: {e}", exc_info=True)
 
     async def process_event(self, event: NormalizedSecurityEvent):
-        """Asynchronous callback subscribed to the SecurityEventBus."""
+        """Asynchronous callback subscribed to the SecurityEventBus (idempotent on duplicate event_id)."""
         try:
             device_key = (event.device.ip if event.device else None) or event.source_ip or "unknown"
             if device_key == "unknown" or device_key == "127.0.0.1":
+                return
+
+            if await self._is_event_already_processed(event):
                 return
 
             # 0. Dispatch to Layer 3 Detection Engines (Signature, Rule, Behaviour)
@@ -214,6 +262,7 @@ class CorrelationEngine:
                 if findings:
                     for finding in findings:
                         await self.process_detection(finding, event)
+                    await self._mark_event_processed(event)
                     # Handled with high fidelity by Layer 3 detection engines; skip redundant raw flow duplication
                     return
             except Exception as det_err:
@@ -302,6 +351,7 @@ class CorrelationEngine:
                 tracker.prune(now)
                 # Step 4, 5, 6, 7: Correlate, Attack Chain, Severity, and Investigation Steps
                 await self._evaluate_and_synthesize_incident(tracker, event)
+            await self._mark_event_processed(event)
 
         except Exception as e:
             logger.error(f"[CorrelationEngine] Error in correlation pipeline: {e}", exc_info=True)

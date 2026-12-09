@@ -1,14 +1,16 @@
-from typing import List, Dict, Any, Union, Optional
+from typing import List, Dict, Any, Union, Optional, Tuple
 import os
 import hashlib
 import time
 import json
+import uuid
 from datetime import datetime
 from fastapi import APIRouter, Depends, HTTPException, Request, Header, status
 from pydantic import BaseModel
 
 from backend.auth.roles import Capabilities, Role, get_request_role
 from backend.auth.permissions import require_permission
+from backend.config.security import is_production_env
 from backend.utils.logger import get_logger
 from backend.adapters import suricata_adapter, zeek_adapter
 from backend.api.events import _BoundedIdempotencyCache, ingest_normalized_events_durable
@@ -301,10 +303,14 @@ async def report_sensor_heartbeat(
             detail=f"Cross-tenant access prohibited: Sensor belongs to tenant '{sensor_tenant}'."
         )
 
+    from backend.self_defense.sensor_trust import TrustPersistenceError
+
     try:
         return await central_management_service.record_sensor_heartbeat(body)
     except PermissionError as perm_err:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(perm_err))
+    except TrustPersistenceError as trust_err:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(trust_err))
     except HTTPException:
         raise
     except ValueError as val_err:
@@ -486,13 +492,14 @@ async def _record_replay_hashes(records: List[Dict[str, Any]]) -> None:
             pass
 
 
-async def _release_replay_hashes(reserved_hashes: List[str]) -> None:
-    if not reserved_hashes:
+async def _release_replay_hashes(reserved_items: List[Tuple[str, str]]) -> None:
+    if not reserved_items:
         return
     from backend.database.redis_store import RedisManager
     try:
         if RedisManager.is_connected() and RedisManager.client is not None:
-            await RedisManager.client.delete(*[f"replay:raw:{h}" for h in reserved_hashes])
+            for rec_hash, owner_token in reserved_items:
+                await RedisManager.release_if_owner(f"replay:raw:{rec_hash}", owner_token)
     except Exception:
         pass
 
@@ -502,10 +509,20 @@ async def _validate_and_filter_records(
     now: float,
     commit_cache: bool = True,
     reserve_shared: bool = False,
-    reserved_out: Optional[List[str]] = None,
+    reserved_out: Optional[List[Tuple[str, str]]] = None,
 ) -> List[Dict[str, Any]]:
-    """Enforces bounded + atomic Redis NX replay reservation and strict timestamp validation."""
+    """Enforces bounded + atomic Redis SET NX EX replay reservation with owner tokens and strict production fail-closed behavior."""
     from backend.database.redis_store import RedisManager
+
+    require_shared_replay = reserve_shared and (
+        os.getenv("NETRIQ_REQUIRE_SHARED_REPLAY", "false").strip().lower() in ("true", "1", "yes")
+    )
+    if require_shared_replay and (not RedisManager.is_connected() or RedisManager.client is None):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Shared replay protection store is unavailable.",
+        )
+
     valid = []
     for rec in records:
         if not isinstance(rec, dict):
@@ -534,18 +551,32 @@ async def _validate_and_filter_records(
                 logger.warning(f"[SensorIngest] Malformed event timestamp rejected ({ts}): {ts_err}")
                 continue
 
-        # Atomic Redis SET NX EX claim across workers (no TOCTOU get-then-set race)
-        if reserve_shared or commit_cache:
+        # Atomic Redis SET NX EX claim across workers with unique per-request owner token
+        if (reserve_shared or commit_cache) and RedisManager.is_connected() and RedisManager.client is not None:
+            owner_token = uuid.uuid4().hex
             try:
-                claimed = await RedisManager.check_and_set_idempotency(f"replay:raw:{rec_hash}", ttl_seconds=3600)
-                if claimed is False:
-                    _INGEST_REPLAY_CACHE.add(rec_hash)
-                    logger.warning("[SensorIngest] Shared Redis atomic replay lock rejected duplicate event.")
-                    continue
-                if claimed is True and reserved_out is not None:
-                    reserved_out.append(rec_hash)
-            except Exception:
-                pass
+                claimed = await RedisManager.check_and_set_idempotency(
+                    f"replay:raw:{rec_hash}",
+                    ttl_seconds=3600,
+                    value=owner_token,
+                    raise_on_error=True,
+                )
+            except Exception as redis_err:
+                if reserved_out:
+                    await _release_replay_hashes(reserved_out)
+                    reserved_out.clear()
+                logger.error(f"[SensorIngest] Shared Redis replay reservation failed: {redis_err}")
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Shared replay protection store temporarily unavailable.",
+                ) from redis_err
+
+            if claimed is False:
+                _INGEST_REPLAY_CACHE.add(rec_hash)
+                logger.warning("[SensorIngest] Shared Redis atomic replay lock rejected duplicate event.")
+                continue
+            if claimed is True and reserved_out is not None:
+                reserved_out.append((rec_hash, owner_token))
 
         if commit_cache:
             _INGEST_REPLAY_CACHE.add(rec_hash)
@@ -554,6 +585,8 @@ async def _validate_and_filter_records(
 
 async def _evaluate_sensor_trust_telemetry(req: Request, tenant_id: str, count: int) -> Optional[str]:
     """Evaluates telemetry volume in SensorTrustEngine and returns trust tier tag if suspicious or untrusted."""
+    from backend.self_defense.sensor_trust import TrustPersistenceError
+
     try:
         auth_user = getattr(req.state, "user", None)
         if isinstance(auth_user, dict):
@@ -563,6 +596,8 @@ async def _evaluate_sensor_trust_telemetry(req: Request, tenant_id: str, count: 
                 t_score = await sensor_trust_engine.record_telemetry_batch(sensor_id, tenant_id, count)
                 if t_score.trust_tier.value in ("suspicious", "untrusted"):
                     return t_score.trust_tier.value
+    except TrustPersistenceError:
+        raise
     except Exception as e:
         logger.warning(f"[SensorIngest] Could not track telemetry in SensorTrustEngine: {e}")
     return None
@@ -617,7 +652,7 @@ async def _handle_raw_sensor_ingest(
             raise HTTPException(status_code=pie.status_code, detail=str(pie))
 
         now = time.time()
-        reserved_replay_hashes: List[str] = []
+        reserved_replay_hashes: List[Tuple[str, str]] = []
         filtered_records = await _validate_and_filter_records(
             records,
             now,
@@ -625,7 +660,16 @@ async def _handle_raw_sensor_ingest(
             reserve_shared=True,
             reserved_out=reserved_replay_hashes,
         )
-        trust_tag = await _evaluate_sensor_trust_telemetry(req, tenant_id, len(filtered_records))
+        from backend.self_defense.sensor_trust import TrustPersistenceError
+
+        try:
+            trust_tag = await _evaluate_sensor_trust_telemetry(req, tenant_id, len(filtered_records))
+        except TrustPersistenceError as tpe:
+            await _release_replay_hashes(reserved_replay_hashes)
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=str(tpe),
+            ) from tpe
 
         # Autonomous Response Controller (ARC) Telemetry Quarantine Check
         try:

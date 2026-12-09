@@ -193,7 +193,11 @@ class SensorRecoveryManager:
                 else:
                     ste.reset_sensor_trust(sensor_id, tenant_id, new_score=recovery_request.reset_trust_score)
             except Exception as se:
-                logger.warning(f"[SensorRecovery] Could not reset trust score for {sensor_id}: {se}")
+                logger.error(f"[SensorRecovery] Failed to commit trust score reset for {sensor_id}: {se}")
+                raise RecoveryError(
+                    f"Trust score reset persistence failed during recovery ({se}).",
+                    status_code=503,
+                ) from se
 
         # 7. Clear containment cache only after successful audit and DB commit
         self.containment_manager.clear_containment_cache(sensor_id, tenant_id)

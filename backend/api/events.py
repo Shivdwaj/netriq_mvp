@@ -520,13 +520,37 @@ async def ingest_event_batch(
     role = get_request_role(req)
     sensor_id = payload.sensor_id
 
-    # Bind submitted payload.sensor_id strictly to authenticated sensor identity
+    # Bind submitted payload.sensor_id strictly to authenticated sensor identity and live DB state
     if role == Role.SENSOR:
         auth_sensor_id = auth_user.get("sensor_id") or auth_user.get("sub")
         if not auth_sensor_id or sensor_id != auth_sensor_id:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=f"Sensor identity mismatch: authenticated '{auth_sensor_id}' cannot submit events as '{sensor_id}'.",
+            )
+        try:
+            s_recs = await sensors_repo.list(filter_query={"sensor_id": sensor_id, "tenant_id": tenant_id}, limit=1)
+        except Exception as db_err:
+            logger.error(f"[EventsAPI] Sensor verification lookup failed for {sensor_id}: {db_err}")
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Sensor verification store temporarily unavailable.",
+            ) from db_err
+        if not s_recs:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Sensor authentication failed: Registered sensor record not found.",
+            )
+        s_doc = s_recs[0]
+        if not s_doc.get("is_active", True) or s_doc.get("status") in (
+            "revoked",
+            "deactivated",
+            "disabled",
+            "quarantined",
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Sensor authentication failed: Sensor has been revoked, deactivated, or quarantined.",
             )
     elif role != Role.ADMIN:
         sensors = await sensors_repo.list(filter_query={"sensor_id": sensor_id, "tenant_id": tenant_id}, limit=1)
