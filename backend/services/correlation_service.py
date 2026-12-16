@@ -1,6 +1,7 @@
 import time
+import uuid
 import collections
-from typing import Dict, List, Any, Optional, Set
+from typing import Dict, List, Any, Optional, Set, Tuple
 
 from backend.utils.logger import get_logger
 from backend.pipeline.schemas import NormalizedSecurityEvent, EventType
@@ -83,6 +84,10 @@ class MultiTenantTrackerMap(dict):
         return any(k.endswith(f"/device:{key}") or k == key for k in self.keys())
 
 
+_CORR_CLAIM_LEASE_SECONDS = 30.0
+_CORR_COMPLETED_TIMESTAMP = 9999999999.0
+
+
 class CorrelationEngine:
     """
     Structured NetrIQ Intelligence & Correlation Engine.
@@ -107,49 +112,116 @@ class CorrelationEngine:
         self.risk_engine = RiskEngine(self.config)
         self.explainer = IncidentExplainer()
 
-    async def _is_event_already_processed(self, event: NormalizedSecurityEvent) -> bool:
-        """Durable idempotency guard preventing duplicate correlation side effects on redelivered outbox events."""
+    async def _try_claim_event(self, event: NormalizedSecurityEvent) -> Tuple[bool, Optional[str]]:
+        """
+        Atomically claims (tenant_id, event_id) across workers in PostgreSQL via unique key insert
+        (with stale-lease reclaim for crashed workers).
+        Returns (True, claim_token) to process, or (False, None) if already claimed/completed.
+        """
         eid = getattr(event, "event_id", None)
         if not eid:
-            return False
+            return True, None
         tid = getattr(event, "tenant_id", None) or "default"
-        cache_key = f"{tid}:{eid}"
-        try:
-            from backend.database.postgres.connection import PostgresManager
-            if PostgresManager.is_connected():
-                if cache_key in self._processed_event_ids:
-                    return True
-                from backend.database.collections import idempotency_repo
-                rows = await idempotency_repo.list(
-                    filter_query={"key": f"corr:evt:{cache_key}", "tenant_id": tid},
-                    limit=1,
-                )
-                if rows:
-                    self._processed_event_ids[cache_key] = time.time()
-                    return True
-        except Exception:
-            pass
-        return False
+        claim_key = f"corr:evt:{tid}:{eid}"
 
-    async def _mark_event_processed(self, event: NormalizedSecurityEvent) -> None:
+        from backend.database.postgres.connection import PostgresManager
+        if not PostgresManager.is_connected():
+            return True, None
+
+        from sqlalchemy import update
+        from sqlalchemy.exc import IntegrityError
+        from backend.database.postgres.models import IdempotencyRecordModel
+
+        now = time.time()
+        lease_until = now + _CORR_CLAIM_LEASE_SECONDS
+        claim_token = uuid.uuid4().hex
+
+        async with PostgresManager.session() as sess:
+            sess.add(
+                IdempotencyRecordModel(
+                    id=claim_token,
+                    key=claim_key,
+                    tenant_id=tid,
+                    timestamp=lease_until,
+                    created_at=now,
+                )
+            )
+            try:
+                await sess.commit()
+                return True, claim_token
+            except IntegrityError:
+                await sess.rollback()
+                reclaim = await sess.execute(
+                    update(IdempotencyRecordModel)
+                    .where(
+                        IdempotencyRecordModel.key == claim_key,
+                        IdempotencyRecordModel.timestamp < now,
+                    )
+                    .values(id=claim_token, timestamp=lease_until, created_at=now)
+                )
+                await sess.commit()
+                if (reclaim.rowcount or 0) == 1:
+                    logger.warning(f"[CorrelationEngine] Reclaimed abandoned stale claim for {claim_key}.")
+                    return True, claim_token
+                return False, None
+
+    async def _complete_event_claim(self, event: NormalizedSecurityEvent, claim_token: Optional[str]) -> None:
+        """Marks an active PostgreSQL claim permanently completed; raises on persistence failure."""
         eid = getattr(event, "event_id", None)
         if not eid:
             return
         tid = getattr(event, "tenant_id", None) or "default"
         cache_key = f"{tid}:{eid}"
+
+        from backend.database.postgres.connection import PostgresManager
+        if PostgresManager.is_connected() and claim_token:
+            from sqlalchemy import update
+            from backend.database.postgres.models import IdempotencyRecordModel
+
+            async with PostgresManager.session() as sess:
+                res = await sess.execute(
+                    update(IdempotencyRecordModel)
+                    .where(
+                        IdempotencyRecordModel.key == f"corr:evt:{cache_key}",
+                        IdempotencyRecordModel.id == claim_token,
+                    )
+                    .values(timestamp=_CORR_COMPLETED_TIMESTAMP)
+                )
+                await sess.commit()
+                if (res.rowcount or 0) != 1:
+                    raise RuntimeError(f"Failed to finalize durable correlation claim for {cache_key}")
+
         self._processed_event_ids[cache_key] = time.time()
         self._processed_event_ids.move_to_end(cache_key)
         while len(self._processed_event_ids) > 10000:
             self._processed_event_ids.popitem(last=False)
+
+    async def _release_event_claim(self, event: NormalizedSecurityEvent, claim_token: Optional[str]) -> None:
+        """Releases an incomplete PostgreSQL claim on processing failure so retries can proceed."""
+        if not claim_token:
+            return
+        eid = getattr(event, "event_id", None)
+        if not eid:
+            return
+        tid = getattr(event, "tenant_id", None) or "default"
+        claim_key = f"corr:evt:{tid}:{eid}"
         try:
             from backend.database.postgres.connection import PostgresManager
             if PostgresManager.is_connected():
-                from backend.database.collections import idempotency_repo
-                await idempotency_repo.create(
-                    {"key": f"corr:evt:{cache_key}", "tenant_id": tid, "timestamp": time.time()}
-                )
-        except Exception:
-            pass
+                from sqlalchemy import delete
+                from backend.database.postgres.models import IdempotencyRecordModel
+
+                async with PostgresManager.session() as sess:
+                    await sess.execute(
+                        delete(IdempotencyRecordModel).where(
+                            IdempotencyRecordModel.key == claim_key,
+                            IdempotencyRecordModel.id == claim_token,
+                            IdempotencyRecordModel.timestamp < _CORR_COMPLETED_TIMESTAMP,
+                        )
+                    )
+                    await sess.commit()
+        except Exception as rel_err:
+            logger.warning(f"[CorrelationEngine] Could not release failed claim {claim_key}: {rel_err}")
 
     def _make_composite_key(self, tenant_id: Optional[str], device_key: str) -> str:
         tid = tenant_id or "default"
@@ -246,13 +318,16 @@ class CorrelationEngine:
             logger.error(f"[CorrelationEngine] Error processing detection finding: {e}", exc_info=True)
 
     async def process_event(self, event: NormalizedSecurityEvent):
-        """Asynchronous callback subscribed to the SecurityEventBus (idempotent on duplicate event_id)."""
+        """Asynchronous callback subscribed to the SecurityEventBus (atomic cross-worker claim)."""
+        claim_token: Optional[str] = None
+        claimed = False
         try:
             device_key = (event.device.ip if event.device else None) or event.source_ip or "unknown"
             if device_key == "unknown" or device_key == "127.0.0.1":
                 return
 
-            if await self._is_event_already_processed(event):
+            claimed, claim_token = await self._try_claim_event(event)
+            if not claimed:
                 return
 
             # 0. Dispatch to Layer 3 Detection Engines (Signature, Rule, Behaviour)
@@ -262,7 +337,7 @@ class CorrelationEngine:
                 if findings:
                     for finding in findings:
                         await self.process_detection(finding, event)
-                    await self._mark_event_processed(event)
+                    await self._complete_event_claim(event, claim_token)
                     # Handled with high fidelity by Layer 3 detection engines; skip redundant raw flow duplication
                     return
             except Exception as det_err:
@@ -351,9 +426,11 @@ class CorrelationEngine:
                 tracker.prune(now)
                 # Step 4, 5, 6, 7: Correlate, Attack Chain, Severity, and Investigation Steps
                 await self._evaluate_and_synthesize_incident(tracker, event)
-            await self._mark_event_processed(event)
+            await self._complete_event_claim(event, claim_token)
 
         except Exception as e:
+            if claimed and claim_token:
+                await self._release_event_claim(event, claim_token)
             logger.error(f"[CorrelationEngine] Error in correlation pipeline: {e}", exc_info=True)
 
     async def _evaluate_and_synthesize_incident(self, tracker: DeviceActivityTracker, latest_event: NormalizedSecurityEvent):

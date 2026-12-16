@@ -87,6 +87,14 @@ async def _acquire_preauth_lease(client_ip: str) -> Optional[str]:
             logger.error(f"[WebSocket] Pre-auth Lua lease acquisition failed: {err}")
             return None
 
+    require_shared = (
+        os.getenv("WS_REQUIRE_SHARED_LIMIT", "false").strip().lower() in ("true", "1", "yes")
+        or (is_production_env() and getattr(RedisManager, "_enabled", False))
+    )
+    if require_shared:
+        logger.error("[WebSocket] Failing closed: Redis unavailable while shared pre-auth rate limiting is required.")
+        return None
+
     async with _preauth_lock:
         leases = _preauth_leases[client_ip]
         expired = [cid for cid, exp in leases.items() if exp <= now]
@@ -161,18 +169,19 @@ async def websocket_endpoint(websocket: WebSocket):
         return
 
     slot_released = False
-    await websocket.accept()
-    default_qtok = "false" if is_production_env() else "true"
-    allow_query_token = os.getenv("NETRIQ_ALLOW_WS_QUERY_TOKEN", default_qtok).strip().lower() in ("true", "1", "yes")
-    token = websocket.query_params.get("token") if allow_query_token else None
-    if not allow_query_token and websocket.query_params.get("token"):
-        logger.warning("[WebSocket] Query-string JWT rejected; send token in auth handshake frame.")
-        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
-        return
     user_id = None
     role = None
 
     try:
+        await websocket.accept()
+        default_qtok = "false" if is_production_env() else "true"
+        allow_query_token = os.getenv("NETRIQ_ALLOW_WS_QUERY_TOKEN", default_qtok).strip().lower() in ("true", "1", "yes")
+        token = websocket.query_params.get("token") if allow_query_token else None
+        if not allow_query_token and websocket.query_params.get("token"):
+            logger.warning("[WebSocket] Query-string JWT rejected; send token in auth handshake frame.")
+            await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+            return
+
         if not token:
             # Wait for auth handshake message with a strict 5.0-second timeout
             try:

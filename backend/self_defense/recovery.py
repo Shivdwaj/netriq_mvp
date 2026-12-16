@@ -117,6 +117,19 @@ class SensorRecoveryManager:
         now = get_utc_now_timestamp()
         repo = self._get_repo()
 
+        # Snapshot pre-recovery sensor state so trust reset failure can deterministically roll back reactivation
+        prev_status = "quarantined"
+        prev_is_active = False
+        prev_api_key_hash: Optional[str] = None
+        try:
+            prev_docs = await repo.list(filter_query={"sensor_id": sensor_id, "tenant_id": tenant_id}, limit=1)
+            if prev_docs:
+                prev_status = str(prev_docs[0].get("status") or "quarantined")
+                prev_is_active = bool(prev_docs[0].get("is_active", False))
+                prev_api_key_hash = prev_docs[0].get("api_key_hash")
+        except Exception as snap_err:
+            logger.warning(f"[SensorRecovery] Could not snapshot pre-recovery state for {sensor_id}: {snap_err}")
+
         # 4. Fail-Closed Audit Commit FIRST (Transaction Step 1)
         # Never touch the database or clear containment cache unless audit record is durably sealed!
         try:
@@ -143,6 +156,22 @@ class SensorRecoveryManager:
                 status_code=503
             )
 
+        async def _apply_sensor_update(fields: Dict[str, Any]) -> None:
+            if hasattr(repo, "update_sensor_fields"):
+                updated = await repo.update_sensor_fields(sensor_id, fields, tenant_id=tenant_id)
+                if updated is False:
+                    raise RuntimeError(f"Sensor record '{sensor_id}' was not updated.")
+            elif hasattr(repo, "collection") and hasattr(repo.collection, "update_one"):
+                await repo.collection.update_one(
+                    {"sensor_id": sensor_id, "tenant_id": tenant_id},
+                    {"$set": fields}
+                )
+            elif hasattr(repo, "update"):
+                await repo.update(
+                    {"sensor_id": sensor_id, "tenant_id": tenant_id},
+                    fields
+                )
+
         # 5. Database Update (Transaction Step 2)
         update_doc: Dict[str, Any] = {
             "status": "active",
@@ -155,18 +184,7 @@ class SensorRecoveryManager:
             update_doc["api_key_hash"] = recovery_request.new_api_key_hash
 
         try:
-            if hasattr(repo, "update_sensor_fields"):
-                await repo.update_sensor_fields(sensor_id, update_doc, tenant_id=tenant_id)
-            elif hasattr(repo, "collection") and hasattr(repo.collection, "update_one"):
-                await repo.collection.update_one(
-                    {"sensor_id": sensor_id, "tenant_id": tenant_id},
-                    {"$set": update_doc}
-                )
-            elif hasattr(repo, "update"):
-                await repo.update(
-                    {"sensor_id": sensor_id, "tenant_id": tenant_id},
-                    update_doc
-                )
+            await _apply_sensor_update(update_doc)
         except Exception as e:
             logger.critical(f"[SensorRecovery] DB update failed during recovery for {sensor_id}: {e}. Enforcing rollback.")
             # Record recovery aborted in audit ledger
@@ -193,9 +211,67 @@ class SensorRecoveryManager:
                 else:
                     ste.reset_sensor_trust(sensor_id, tenant_id, new_score=recovery_request.reset_trust_score)
             except Exception as se:
-                logger.error(f"[SensorRecovery] Failed to commit trust score reset for {sensor_id}: {se}")
+                logger.error(
+                    f"[SensorRecovery] Failed to commit trust score reset for {sensor_id}: {se}. "
+                    f"Rolling back sensor activation to status='{prev_status}', is_active={prev_is_active}."
+                )
+                rollback_fields: Dict[str, Any] = {
+                    "status": prev_status,
+                    "is_active": prev_is_active,
+                    "updated_at": get_utc_now_timestamp(),
+                }
+                if prev_api_key_hash is not None:
+                    rollback_fields["api_key_hash"] = prev_api_key_hash
+                rollback_verified = False
+                try:
+                    await _apply_sensor_update(rollback_fields)
+                    check_docs = await repo.list(filter_query={"sensor_id": sensor_id, "tenant_id": tenant_id}, limit=1)
+                    if check_docs and check_docs[0].get("status") == prev_status and bool(check_docs[0].get("is_active", True)) == prev_is_active:
+                        rollback_verified = True
+                except Exception as rb_err:
+                    logger.critical(
+                        f"[SensorRecovery] CRITICAL: Sensor deactivation rollback failed for {sensor_id} after trust reset failure: {rb_err}"
+                    )
+
+                if rollback_verified:
+                    try:
+                        await self._audit.append_entry(
+                            action="CONTAINMENT_RECOVERY_ROLLED_BACK",
+                            resource_type="sensor",
+                            resource_id=sensor_id,
+                            actor={"approver_id": approver_id},
+                            tenant_id=tenant_id,
+                            details={
+                                "reason": f"Trust score reset failed ({se})",
+                                "restored_status": prev_status,
+                                "restored_is_active": prev_is_active,
+                            },
+                            status="COMPENSATED",
+                        )
+                    except Exception:
+                        pass
+                    raise RecoveryError(
+                        f"Trust score reset persistence failed during recovery ({se}); sensor remains contained ({prev_status}).",
+                        status_code=503,
+                    ) from se
+
+                try:
+                    await self._audit.append_entry(
+                        action="CONTAINMENT_RECOVERY_ROLLBACK_FAILED",
+                        resource_type="sensor",
+                        resource_id=sensor_id,
+                        actor={"approver_id": approver_id},
+                        tenant_id=tenant_id,
+                        details={
+                            "reason": f"Trust score reset failed ({se}) and activation rollback could not be verified",
+                            "expected_status": prev_status,
+                        },
+                        status="CRITICAL_FAILURE",
+                    )
+                except Exception:
+                    pass
                 raise RecoveryError(
-                    f"Trust score reset persistence failed during recovery ({se}).",
+                    f"CRITICAL: Trust score reset failed ({se}) AND sensor deactivation rollback could not be verified.",
                     status_code=503,
                 ) from se
 

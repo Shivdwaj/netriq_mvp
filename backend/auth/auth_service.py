@@ -326,7 +326,10 @@ class AuthService:
                                 obj.extra_metadata = meta
                                 obj.updated_at = time.time()
                             await sess.commit()
-                            logger.critical(f"Token rotation CAS conflict for user {user_id}. Atomically revoked sessions.")
+                            logger.critical(
+                                f"Token rotation CAS conflict for user {user_id}. Strict replay revocation applied "
+                                f"(distributed Redis in-flight coordinator active={bool(RedisManager.is_connected() and RedisManager.client is not None)})."
+                            )
                             raise InvalidTokenError("Compromised refresh token detected. Please login again.")
                         await sess.commit()
                 else:

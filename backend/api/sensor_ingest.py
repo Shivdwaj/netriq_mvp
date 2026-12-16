@@ -662,74 +662,77 @@ async def _handle_raw_sensor_ingest(
         )
         from backend.self_defense.sensor_trust import TrustPersistenceError
 
+        durable_committed = False
         try:
-            trust_tag = await _evaluate_sensor_trust_telemetry(req, tenant_id, len(filtered_records))
-        except TrustPersistenceError as tpe:
-            await _release_replay_hashes(reserved_replay_hashes)
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail=str(tpe),
-            ) from tpe
+            try:
+                trust_tag = await _evaluate_sensor_trust_telemetry(req, tenant_id, len(filtered_records))
+            except TrustPersistenceError as tpe:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail=str(tpe),
+                ) from tpe
 
-        # Autonomous Response Controller (ARC) Telemetry Quarantine Check
-        try:
-            from backend.self_defense.response_controller import response_controller
-            if await response_controller.is_sensor_quarantined(sensor_id, tenant_id):
-                await _release_replay_hashes(reserved_replay_hashes)
-                logger.warning(
-                    f"[SensorIngest] Sensor {sensor_id} in tenant {tenant_id} is quarantined by ARC. "
-                    f"Holding {len(filtered_records)} records in quarantine without publishing to primary EventBus."
-                )
-                return IngestResponse(
-                    status="quarantined",
-                    events_ingested=len(filtered_records),
-                    events_published=0,
-                )
-        except Exception as q_err:
-            logger.debug(f"[SensorIngest] Quarantine check note: {q_err}")
+            # Autonomous Response Controller (ARC) Telemetry Quarantine Check
+            try:
+                from backend.self_defense.response_controller import response_controller
+                if await response_controller.is_sensor_quarantined(sensor_id, tenant_id):
+                    logger.warning(
+                        f"[SensorIngest] Sensor {sensor_id} in tenant {tenant_id} is quarantined by ARC. "
+                        f"Holding {len(filtered_records)} records in quarantine without publishing to primary EventBus."
+                    )
+                    return IngestResponse(
+                        status="quarantined",
+                        events_ingested=len(filtered_records),
+                        events_published=0,
+                    )
+            except Exception as q_err:
+                logger.debug(f"[SensorIngest] Quarantine check note: {q_err}")
 
-        effective_idem_key = req.headers.get("X-Idempotency-Key") or (
-            f"raw:{source_tag}:seq:{verdict.sequence_number}"
-            if verdict.sequence_number > 0
-            else f"raw:{source_tag}:{hashlib.sha256(raw_body).hexdigest()[:24]}"
-        )
-
-        # Snapshot adapter deduplicator state so failed persistence (503) can be cleanly retried
-        dedup_snapshot = dict(deduplicator._seen_signatures)
-        normalized_events = []
-        for idx, rec in enumerate(filtered_records):
-            event = adapter.transform(rec)
-            if event is not None:
-                event.tenant_id = tenant_id
-                event.sensor_id = sensor_id
-                if rec.get("event_id"):
-                    event.event_id = str(rec["event_id"])
-                else:
-                    rec_canonical = json.dumps(rec, sort_keys=True, default=str)
-                    det_hash = hashlib.sha256(
-                        f"{tenant_id}:{sensor_id}:{effective_idem_key}:{idx}:{rec_canonical}".encode("utf-8")
-                    ).hexdigest()[:24]
-                    event.event_id = f"{source_tag}-{det_hash}"
-                if trust_tag and hasattr(event, "evidence") and isinstance(event.evidence, dict):
-                    event.evidence["sensor_trust_tier"] = trust_tag
-                normalized_events.append(event)
-
-        try:
-            ingest_res = await ingest_normalized_events_durable(
-                tenant_id=tenant_id,
-                sensor_id=sensor_id,
-                batch_id=effective_idem_key,
-                effective_idem_key=effective_idem_key,
-                verdict=verdict,
-                events=normalized_events,
-                aggregate_type=f"raw_{source_tag}",
+            effective_idem_key = req.headers.get("X-Idempotency-Key") or (
+                f"raw:{source_tag}:seq:{verdict.sequence_number}"
+                if verdict.sequence_number > 0
+                else f"raw:{source_tag}:{hashlib.sha256(raw_body).hexdigest()[:24]}"
             )
-        except Exception:
-            await _release_replay_hashes(reserved_replay_hashes)
-            # Roll back ephemeral deduplicator entries recorded during this failed attempt
-            deduplicator._seen_signatures.clear()
-            deduplicator._seen_signatures.update(dedup_snapshot)
-            raise
+
+            # Snapshot adapter deduplicator state so failed persistence (503) can be cleanly retried
+            dedup_snapshot = dict(deduplicator._seen_signatures)
+            normalized_events = []
+            try:
+                for idx, rec in enumerate(filtered_records):
+                    event = adapter.transform(rec)
+                    if event is not None:
+                        event.tenant_id = tenant_id
+                        event.sensor_id = sensor_id
+                        if rec.get("event_id"):
+                            event.event_id = str(rec["event_id"])
+                        else:
+                            rec_canonical = json.dumps(rec, sort_keys=True, default=str)
+                            det_hash = hashlib.sha256(
+                                f"{tenant_id}:{sensor_id}:{effective_idem_key}:{idx}:{rec_canonical}".encode("utf-8")
+                            ).hexdigest()[:24]
+                            event.event_id = f"{source_tag}-{det_hash}"
+                        if trust_tag and hasattr(event, "evidence") and isinstance(event.evidence, dict):
+                            event.evidence["sensor_trust_tier"] = trust_tag
+                        normalized_events.append(event)
+
+                ingest_res = await ingest_normalized_events_durable(
+                    tenant_id=tenant_id,
+                    sensor_id=sensor_id,
+                    batch_id=effective_idem_key,
+                    effective_idem_key=effective_idem_key,
+                    verdict=verdict,
+                    events=normalized_events,
+                    aggregate_type=f"raw_{source_tag}",
+                )
+                durable_committed = True
+            except Exception:
+                # Roll back ephemeral deduplicator entries recorded during this failed attempt
+                deduplicator._seen_signatures.clear()
+                deduplicator._seen_signatures.update(dedup_snapshot)
+                raise
+        finally:
+            if not durable_committed:
+                await _release_replay_hashes(reserved_replay_hashes)
 
         await _record_replay_hashes(filtered_records)
 

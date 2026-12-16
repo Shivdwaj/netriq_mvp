@@ -943,20 +943,60 @@ async def test_sensor_trust_reset_persistence_failure_raises_and_retries(tmp_pat
     async def _always_false(*_args, **_kwargs):
         return False
 
-    monkeypatch.setattr(sensors_repo, "upsert_trust_state", _always_false)
-    with pytest.raises(RecoveryError) as rec_exc:
-        await recovery_mgr.restore_sensor(
-            RecoveryRequest(
-                sensor_id="sen-rst-01",
-                tenant_id="tenant-rst",
-                approver_id="admin-2",
-                requester_id="admin-1",
-                new_api_key_hash="newhash123",
-                validation_notes="test reset fail",
+    try:
+        monkeypatch.setattr(sensors_repo, "upsert_trust_state", _always_false)
+        with pytest.raises(RecoveryError) as rec_exc:
+            await recovery_mgr.restore_sensor(
+                RecoveryRequest(
+                    sensor_id="sen-rst-01",
+                    tenant_id="tenant-rst",
+                    approver_id="admin-2",
+                    requester_id="admin-1",
+                    new_api_key_hash="newhash123",
+                    validation_notes="test reset fail",
+                )
             )
-        )
-    assert rec_exc.value.status_code == 503
-    assert ("tenant-rst", "sen-rst-01") not in ste._trust_cache
+        assert rec_exc.value.status_code == 503
+        assert ("tenant-rst", "sen-rst-01") not in ste._trust_cache
+
+        # Crucial: failed trust reset MUST roll back DB sensor activation to quarantined/inactive
+        sensor_after_rb = (await sensors_repo.list({"sensor_id": "sen-rst-01", "tenant_id": "tenant-rst"}, limit=1))[0]
+        assert sensor_after_rb["status"] == "quarantined"
+        assert sensor_after_rb["is_active"] is False
+        audits = await audit_logs_repo.list({"tenant_id": "tenant-rst", "resource_id": "sen-rst-01"}, limit=20)
+        assert any(a.get("action") == "CONTAINMENT_RECOVERY_ROLLED_BACK" and a.get("status") == "COMPENSATED" for a in audits)
+
+        # Also test rollback verification failure raises critical error
+        orig_update_fields = sensors_repo.update_sensor_fields
+        update_calls = 0
+
+        async def _fail_second_update(sid, updates, tenant_id=None):
+            nonlocal update_calls
+            update_calls += 1
+            if update_calls >= 2:
+                raise RuntimeError("Rollback write outage")
+            return await orig_update_fields(sid, updates, tenant_id=tenant_id)
+
+        monkeypatch.setattr(sensors_repo, "update_sensor_fields", _fail_second_update)
+        with pytest.raises(RecoveryError) as crit_exc:
+            await recovery_mgr.restore_sensor(
+                RecoveryRequest(
+                    sensor_id="sen-rst-01",
+                    tenant_id="tenant-rst",
+                    approver_id="admin-2",
+                    requester_id="admin-1",
+                    new_api_key_hash="newhash456",
+                    validation_notes="test rollback fail",
+                )
+            )
+        assert crit_exc.value.status_code == 503
+        assert "CRITICAL" in str(crit_exc.value)
+        audits_after = await audit_logs_repo.list({"tenant_id": "tenant-rst", "resource_id": "sen-rst-01"}, limit=20)
+        assert any(a.get("action") == "CONTAINMENT_RECOVERY_ROLLBACK_FAILED" for a in audits_after)
+    finally:
+        monkeypatch.undo()
+        sensors_repo.__dict__.pop("upsert_trust_state", None)
+        sensors_repo.__dict__.pop("update_sensor_fields", None)
 
 
 @pytest.mark.asyncio
@@ -1216,3 +1256,250 @@ async def test_sensor_key_revoked_between_middleware_and_route_execution(monkeyp
             headers={"X-Sensor-Key": reg.api_key},
         )
         assert r_batch.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_correlation_atomic_claim_concurrent_workers_and_abandoned_recovery(tmp_path: Path, monkeypatch):
+    from backend.pipeline.schemas import NormalizedSecurityEvent
+    from backend.services.correlation_service import CorrelationEngine
+    from backend.database.collections import incidents_repo
+    from backend.database.postgres.models import IdempotencyRecordModel
+
+    db_file = tmp_path / "corr_atomic_claim.db"
+    await PostgresManager.close()
+    await PostgresManager.connect(f"sqlite+aiosqlite:///{db_file.as_posix()}")
+    await PostgresManager.create_all_tables()
+    monkeypatch.setenv("ENVIRONMENT", "development")
+
+    worker_a = CorrelationEngine()
+    worker_b = CorrelationEngine()
+
+    ev_lat = NormalizedSecurityEvent(
+        event_id="evt-atomic-1",
+        tenant_id="tenant-corr-atom",
+        sensor_id="sen-1",
+        source_ip="10.77.0.5",
+        destination_ip="10.77.0.10",
+        destination_port=445,
+        protocol="TCP",
+        event_type="connection",
+        detection_source="zeek",
+        severity="HIGH",
+    )
+    ev_cj = NormalizedSecurityEvent(
+        event_id="evt-atomic-2",
+        tenant_id="tenant-corr-atom",
+        sensor_id="sen-1",
+        source_ip="10.77.0.5",
+        destination_ip="10.77.0.11",
+        destination_port=3306,
+        protocol="TCP",
+        event_type="connection",
+        detection_source="zeek",
+        severity="HIGH",
+    )
+
+    # First seed lateral attempt cleanly via worker_a
+    await worker_a.process_event(ev_lat)
+
+    # Race worker_a and worker_b simultaneously on the exact same ev_cj -> strictly ONE claims & synthesizes incident
+    await asyncio.gather(
+        worker_a.process_event(ev_cj),
+        worker_b.process_event(ev_cj),
+    )
+
+    incs = await incidents_repo.list({"tenant_id": "tenant-corr-atom"}, limit=10)
+    assert len(incs) == 1
+    assert incs[0]["event_count"] == 2
+
+    # Simulate crashed worker leaving an expired stale lease for evt-abandoned-3
+    async with PostgresManager.session() as sess:
+        sess.add(
+            IdempotencyRecordModel(
+                id="dead-worker-claim",
+                key="corr:evt:tenant-corr-atom:evt-abandoned-3",
+                tenant_id="tenant-corr-atom",
+                timestamp=time.time() - 5.0,
+                created_at=time.time() - 35.0,
+            )
+        )
+        await sess.commit()
+
+    ev_abandoned = NormalizedSecurityEvent(
+        event_id="evt-abandoned-3",
+        tenant_id="tenant-corr-atom",
+        sensor_id="sen-1",
+        source_ip="10.77.0.5",
+        destination_ip="10.77.0.12",
+        destination_port=3389,
+        protocol="TCP",
+        event_type="connection",
+        detection_source="zeek",
+        severity="HIGH",
+    )
+    await worker_b.process_event(ev_abandoned)
+    incs_after = await incidents_repo.list({"tenant_id": "tenant-corr-atom"}, limit=10)
+    assert len(incs_after) == 1
+    assert incs_after[0]["event_count"] == 3
+    await PostgresManager.close()
+
+
+@pytest.mark.asyncio
+async def test_websocket_query_token_early_exit_releases_lease_and_prod_shared_required(monkeypatch):
+    from fastapi.testclient import TestClient
+    from backend.api import websocket as ws_api
+
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.setenv("NETRIQ_ALLOW_WS_QUERY_TOKEN", "false")
+    monkeypatch.setenv("WS_REQUIRE_SHARED_LIMIT", "false")
+    ws_api._preauth_leases.clear()
+
+    # Early query-string rejection inside try/finally MUST still release pre-auth lease
+    tc = TestClient(app)
+    with tc.websocket_connect("/api/v1/stream?token=leaked-query-jwt") as ws_early:
+        msg = ws_early.receive()
+        assert msg["type"] == "websocket.close"
+        assert msg["code"] == 1008
+    assert len(ws_api._preauth_leases) == 0
+
+    # When WS_REQUIRE_SHARED_LIMIT=true (or prod with Redis enabled) and Redis is disconnected, fail closed
+    orig_client = RedisManager.client
+    orig_enabled = RedisManager._enabled
+    RedisManager.client = None
+    RedisManager._enabled = False
+    monkeypatch.setenv("WS_REQUIRE_SHARED_LIMIT", "true")
+    try:
+        assert await ws_api._acquire_preauth_lease("203.0.113.55") is None
+        RedisManager._enabled = True
+        monkeypatch.setenv("WS_REQUIRE_SHARED_LIMIT", "false")
+        assert await ws_api._acquire_preauth_lease("203.0.113.55") is None
+    finally:
+        RedisManager.client = orig_client
+        RedisManager._enabled = orig_enabled
+
+
+@pytest.mark.asyncio
+async def test_replay_reservation_released_on_adapter_transform_exception(monkeypatch):
+    DatabaseManager.db = InMemoryDatabase()
+    await PostgresManager.close()
+    monkeypatch.setenv("ENVIRONMENT", "development")
+    monkeypatch.setenv("NETRIQ_PIPELINE_STRICT_INTEGRITY", "false")
+
+    from backend.api import sensor_ingest as sensor_ingest_api
+    from backend.adapters import suricata_adapter
+
+    sensor_ingest_api._INGEST_REPLAY_CACHE.clear()
+    redis_kv = {}
+
+    class _OwnerRedis:
+        async def set(self, key, val, nx=False, ex=None):
+            if nx and key in redis_kv:
+                return False
+            redis_kv[key] = val
+            return True
+
+        async def eval(self, script, numkeys, key, owner_token):
+            if redis_kv.get(key) == owner_token:
+                redis_kv.pop(key, None)
+                return 1
+            return 0
+
+        async def ping(self):
+            return True
+
+    orig_client = RedisManager.client
+    orig_enabled = RedisManager._enabled
+    RedisManager.client = _OwnerRedis()
+    RedisManager._enabled = True
+    try:
+        reg = await central_management_service.register_software_sensor(
+            SensorRegistrationReq(
+                tenant_id="tenant-adapter-err",
+                name="adp-probe",
+                software_type=SensorSoftwareType.SURICATA,
+                software_version="7.0.2",
+                hostname="adp-host",
+            )
+        )
+        payload = {"event_type": "alert", "src_ip": "10.0.12.1", "dest_ip": "10.0.12.2"}
+
+        def _transform_boom(_rec):
+            raise RuntimeError("Adapter transform failure")
+
+        monkeypatch.setattr(suricata_adapter, "transform", _transform_boom)
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            r_err = await client.post(
+                "/api/v1/sensors/suricata/eve",
+                json=payload,
+                headers={"X-Sensor-Key": reg.api_key},
+            )
+            assert r_err.status_code == 500
+            # Reservation MUST have been cleaned up on transform failure
+            assert not any(k.startswith("replay:raw:") for k in redis_kv)
+
+            # Retry after adapter recovers succeeds immediately
+            monkeypatch.undo()
+            monkeypatch.setenv("ENVIRONMENT", "development")
+            monkeypatch.setenv("NETRIQ_PIPELINE_STRICT_INTEGRITY", "false")
+            r_ok = await client.post(
+                "/api/v1/sensors/suricata/eve",
+                json=payload,
+                headers={"X-Sensor-Key": reg.api_key},
+            )
+            assert r_ok.status_code == 200
+            assert r_ok.json()["events_ingested"] == 1
+    finally:
+        RedisManager.client = orig_client
+        RedisManager._enabled = orig_enabled
+
+
+@pytest.mark.asyncio
+async def test_cross_worker_refresh_concurrency_with_redis_disconnected(tmp_path: Path, monkeypatch):
+    from backend.auth import auth_service as auth_mod
+
+    db_file = tmp_path / "cross_worker_refresh.db"
+    await PostgresManager.close()
+    await PostgresManager.connect(f"sqlite+aiosqlite:///{db_file.as_posix()}")
+    await PostgresManager.create_all_tables()
+    monkeypatch.setenv("ENVIRONMENT", "development")
+
+    orig_client = RedisManager.client
+    orig_enabled = RedisManager._enabled
+    RedisManager.client = None
+    RedisManager._enabled = False
+
+    try:
+        svc_a = AuthService()
+        svc_b = AuthService()
+        uid = await svc_a.register_user(
+            "seed", "xworker@acme.io", "CrossWorker#2026!", Role.ANALYST, tenant_id="t-xw"
+        )
+        login_res = await svc_a.login("xworker@acme.io", "CrossWorker#2026!")
+        r1 = login_res["refresh_token"]
+
+        # Simulate two independent worker processes: worker B clears local _INFLIGHT_REFRESHES before calling
+        async def _worker_b_refresh():
+            auth_mod._INFLIGHT_REFRESHES.clear()
+            return await svc_b.refresh_token(r1)
+
+        out_a, out_b = await asyncio.gather(
+            svc_a.refresh_token(r1),
+            _worker_b_refresh(),
+            return_exceptions=True,
+        )
+        wins = [r for r in (out_a, out_b) if isinstance(r, dict) and "refresh_token" in r]
+        errs = [r for r in (out_a, out_b) if isinstance(r, InvalidTokenError)]
+        assert len(wins) == 1
+        assert len(errs) == 1
+
+        # Under explicit strict cross-worker replay revocation without Redis, losing worker revokes family cleanly
+        with pytest.raises(InvalidTokenError):
+            await svc_a.refresh_token(wins[0]["refresh_token"])
+        u_doc = await users_repo.get(uid)
+        assert u_doc.get("active_refresh_token_hash") is None
+        assert int(u_doc.get("token_version", 0)) >= 1
+    finally:
+        RedisManager.client = orig_client
+        RedisManager._enabled = orig_enabled
+        await PostgresManager.close()
