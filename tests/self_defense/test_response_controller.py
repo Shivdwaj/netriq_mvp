@@ -116,21 +116,30 @@ async def test_trust_collapse_triggers_staged_autonomous_containment(mock_db, al
         sensors_repository=sensors_repo,
     )
 
-    # 2. Trigger trust collapse signal (score = 0.42 < 0.50)
+    # 2. Trigger trust collapse signal (score = 0.42 < 0.50) with short test observation window
     record = await controller.handle_trust_collapse(
         sensor_id="sensor-edge-01",
         tenant_id="tenant-acme",
         trust_score=0.42,
         reason="Repeated missed heartbeats and telemetry volume collapse",
+        observation_period_seconds=0.05,
     )
 
-    # 3. Assertions on containment record
+    # Stage 1 executes immediately (quarantined ONLY); Stage 2 waits for observation window
     assert record.sensor_id == "sensor-edge-01"
     assert record.tenant_id == "tenant-acme"
-    assert record.status == ContainmentStatus.REVOKED
-    assert record.stage == ContainmentStage.STAGE_2_REVOKE
+    assert record.status == ContainmentStatus.QUARANTINED
+    assert record.stage == ContainmentStage.STAGE_1_QUARANTINE
     assert record.quarantined_at is not None
-    assert record.revoked_at is not None
+    assert record.revoked_at is None
+
+    # After observation window passes, fresh evaluation escalates to Stage 2 REVOKED
+    await asyncio.sleep(0.15)
+    record_after = await controller.containment_manager.get_containment_record("sensor-edge-01", "tenant-acme")
+    assert record_after is not None
+    assert record_after.status == ContainmentStatus.REVOKED
+    assert record_after.stage == ContainmentStage.STAGE_2_REVOKE
+    assert record_after.revoked_at is not None
 
     # 4. Assert sensor record in database was updated to revoked and inactive
     docs = await sensors_repo.list({"sensor_id": "sensor-edge-01", "tenant_id": "tenant-acme"})
@@ -139,7 +148,7 @@ async def test_trust_collapse_triggers_staged_autonomous_containment(mock_db, al
     assert docs[0]["status"] == "revoked"
 
     # 5. Assert out-of-band critical alert was dispatched
-    assert len(alert_sink.alerts) == 1
+    assert len(alert_sink.alerts) >= 1
     alert = alert_sink.alerts[0]
     assert alert.category == AlertCategory.CONTAINMENT_TRIGGERED
     assert alert.severity == AlertSeverity.CRITICAL
@@ -193,17 +202,31 @@ async def test_containment_idempotency_prevents_duplicate_destruction(mock_db, a
         sensors_repository=sensors_repo,
     )
 
-    # Initial containment
-    rec1 = await controller.handle_trust_collapse("sensor-repeat-01", "tenant-alpha", 0.35)
-    assert rec1.status == ContainmentStatus.REVOKED
+    # Initial containment -> Stage 1 quarantined; Stage 2 scheduled
+    rec1 = await controller.handle_trust_collapse(
+        "sensor-repeat-01",
+        "tenant-alpha",
+        0.35,
+        observation_period_seconds=0.05,
+    )
+    assert rec1.status == ContainmentStatus.QUARANTINED
     assert len(alert_sink.alerts) == 1
 
-    # Second signal (duplicate trigger)
-    rec2 = await controller.handle_trust_collapse("sensor-repeat-01", "tenant-alpha", 0.20)
+    # Second concurrent/duplicate signal while Stage 1 is quarantined -> idempotent bypass (no duplicate Stage 2 or alert)
+    rec2 = await controller.handle_trust_collapse(
+        "sensor-repeat-01",
+        "tenant-alpha",
+        0.20,
+        observation_period_seconds=0.05,
+    )
     assert rec2.record_id == rec1.record_id
-    assert rec2.status == ContainmentStatus.REVOKED
-    # Out-of-band alert was NOT redundantly duplicated
+    assert rec2.status == ContainmentStatus.QUARANTINED
     assert len(alert_sink.alerts) == 1
+
+    # Allow scheduled observation window to finish cleanly (transitions to REVOKED once)
+    await asyncio.sleep(0.15)
+    rec_final = await controller.containment_manager.get_containment_record("sensor-repeat-01", "tenant-alpha")
+    assert rec_final.status == ContainmentStatus.REVOKED
 
 
 # ==============================================================================
@@ -254,6 +277,13 @@ async def test_multi_tenant_isolation_in_sensor_containment(mock_db, alert_sink,
 async def test_quarantined_telemetry_isolation_without_eventbus_bleed(mock_db):
     """When a sensor is in quarantined state, its events are held in quarantine (events_published=0)."""
     from backend.self_defense.response_controller import response_controller
+
+    await sensors_repo.create({
+        "sensor_id": "sensor-quarantine-test",
+        "tenant_id": "default",
+        "is_active": True,
+        "status": "active",
+    })
 
     # Put sensor into quarantine
     await response_controller.containment_manager.execute_staged_containment(
@@ -496,8 +526,14 @@ async def test_all_containment_and_recovery_operations_have_sealed_audit_proof(m
         "api_key_hash": "old_hash",
     })
 
-    # 1. Execute containment
-    await controller.handle_trust_collapse("sensor-audit-proof", "tenant-audit", 0.40)
+    # 1. Execute containment (Stage 1 immediate, Stage 2 after observation)
+    await controller.handle_trust_collapse(
+        "sensor-audit-proof",
+        "tenant-audit",
+        0.40,
+        observation_period_seconds=0.05,
+    )
+    await asyncio.sleep(0.15)
 
     # 2. Execute recovery
     new_hash = hashlib.sha256(b"new_valid_key").hexdigest()

@@ -76,6 +76,9 @@ class SensorContainmentManager:
         
         # In-memory containment records: (tenant_id, sensor_id) -> ContainmentRecord
         self._containment_store: Dict[Tuple[str, str], ContainmentRecord] = {}
+        # Deduplicated delayed Stage 2 tasks: (tenant_id, sensor_id) -> (epoch_id, Task)
+        self._pending_stage2_tasks: Dict[Tuple[str, str], Tuple[str, asyncio.Task]] = {}
+        self._cancelled_epochs: Dict[Tuple[str, str], Set[str]] = defaultdict(set)
 
     def _get_repo(self):
         if self._repo is not None:
@@ -92,7 +95,8 @@ class SensorContainmentManager:
     async def is_sensor_contained(self, sensor_id: str, tenant_id: str) -> bool:
         """
         Returns True if the sensor is currently in QUARANTINED or REVOKED state.
-        Checks in-memory cache first, then database persistence.
+        Checks in-memory cache first, then database persistence strictly scoped by (tenant_id, sensor_id).
+        Fails closed (raises ContainmentStorageError) if database verification fails.
         """
         key = (tenant_id, sensor_id)
         if key in self._containment_store:
@@ -100,31 +104,32 @@ class SensorContainmentManager:
             if record.status in (ContainmentStatus.QUARANTINED, ContainmentStatus.REVOKED):
                 return True
 
-        # Check database persistence
+        # Check database persistence (strict tenant isolation; fail-closed on outage)
         repo = self._get_repo()
         try:
             filter_q = {"sensor_id": sensor_id, "tenant_id": tenant_id}
             docs = await repo.list(filter_query=filter_q, limit=1)
-            if not docs and tenant_id == "global":
-                docs = await repo.list(filter_query={"sensor_id": sensor_id}, limit=1)
-
-            if docs:
-                s = docs[0]
-                is_active = s.get("is_active", True)
-                status = s.get("status", "active")
-                if not is_active or status in ("quarantined", "revoked", "deactivated", "disabled"):
-                    rec = ContainmentRecord(
-                        tenant_id=tenant_id,
-                        sensor_id=sensor_id,
-                        status=ContainmentStatus.REVOKED if status == "revoked" else ContainmentStatus.QUARANTINED,
-                        stage=ContainmentStage.STAGE_2_REVOKE if status == "revoked" else ContainmentStage.STAGE_1_QUARANTINE,
-                        triggered_by="PERSISTED_DATABASE_STATE",
-                        trigger_reason=f"Persisted status: {status}, is_active: {is_active}",
-                    )
-                    self._containment_store[key] = rec
-                    return True
         except Exception as e:
-            logger.warning(f"[SensorContainment] Failed to verify DB containment for {sensor_id}: {e}")
+            logger.critical(f"[SensorContainment] FAIL-CLOSED: Failed to verify DB containment for {sensor_id} (tenant={tenant_id}): {e}")
+            raise ContainmentStorageError(
+                f"Containment verification store unavailable for sensor {sensor_id} (tenant={tenant_id}): {e}"
+            ) from e
+
+        if docs:
+            s = docs[0]
+            is_active = s.get("is_active", True)
+            status = s.get("status", "active")
+            if not is_active or status in ("quarantined", "revoked", "deactivated", "disabled"):
+                rec = ContainmentRecord(
+                    tenant_id=tenant_id,
+                    sensor_id=sensor_id,
+                    status=ContainmentStatus.REVOKED if status == "revoked" else ContainmentStatus.QUARANTINED,
+                    stage=ContainmentStage.STAGE_2_REVOKE if status == "revoked" else ContainmentStage.STAGE_1_QUARANTINE,
+                    triggered_by="PERSISTED_DATABASE_STATE",
+                    trigger_reason=f"Persisted status: {status}, is_active: {is_active}",
+                )
+                self._containment_store[key] = rec
+                return True
 
         return False
 
@@ -355,11 +360,12 @@ class SensorContainmentManager:
 
             now = get_utc_now_timestamp()
 
-            # 1. Force disconnect active WebSocket sessions
+            # 1. Force disconnect active WebSocket sessions scoped by (tenant_id, sensor_id)
             try:
                 from backend.websocket.manager import manager as ws_manager
                 await ws_manager.force_disconnect_user(
                     user_id=sensor_id,
+                    tenant_id=tenant_id,
                     reason=f"Sensor quarantined: {trigger_reason}"
                 )
             except Exception as ws_err:
@@ -387,7 +393,7 @@ class SensorContainmentManager:
                         {"sensor_id": sensor_id, "tenant_id": tenant_id},
                         {"$set": stage1_updates}
                     )
-                    update_success = res.modified_count > 0 or getattr(res, "matched_count", 0) > 0 or hasattr(repo.collection, "_docs")
+                    update_success = res.modified_count > 0 or getattr(res, "matched_count", 0) > 0
                 elif hasattr(repo, "update"):
                     update_success = await repo.update(
                         {"sensor_id": sensor_id, "tenant_id": tenant_id},
@@ -505,20 +511,30 @@ class SensorContainmentManager:
         confirmation_reason: str = "Trust collapse confirmed upon post-quarantine re-evaluation",
         details: Optional[Dict[str, Any]] = None,
         bypass_trust_recheck: bool = False,
+        expected_epoch: Optional[str] = None,
     ) -> ContainmentRecord:
         """
         Executes Stage 2 (Credential Revocation) guarded by an explicit Confirmation Gate:
-        
+
         Confirmation Conditions:
-        1. Sensor must currently be in STAGE_1_QUARANTINE.
-        2. Trust score must be confirmed below 0.50 (if trust recovered >= 0.50, revocation is aborted).
-        3. Database status is updated to "revoked", is_active=False (Fail-Closed).
+        1. Sensor must currently be in STAGE_1_QUARANTINE (and match expected_epoch if scheduled).
+        2. Fresh trust evaluation must remain below 0.50 (if trust recovered >= 0.50, revocation is aborted).
+        3. Database status update to "revoked", is_active=False must match and modify the tenant-scoped record.
         4. Sealed audit record is written (Fail-Closed).
         """
         key = (tenant_id, sensor_id)
         details = details or {}
 
         async with self._locks[key]:
+            if expected_epoch and expected_epoch in self._cancelled_epochs.get(key, set()):
+                logger.info(f"[SensorContainment] Scheduled Stage 2 aborted: epoch '{expected_epoch}' invalidated by recovery for {sensor_id}.")
+                return ContainmentRecord(
+                    tenant_id=tenant_id,
+                    sensor_id=sensor_id,
+                    status=ContainmentStatus.ACTIVE,
+                    stage=ContainmentStage.STAGE_1_QUARANTINE,
+                )
+
             # 1. State check
             current = self._containment_store.get(key)
             if not current and not await self.is_sensor_contained(sensor_id, tenant_id):
@@ -527,21 +543,71 @@ class SensorContainmentManager:
                     "Cannot escalate to Stage 2 revocation without Stage 1 quarantine.",
                     status_code=400
                 )
+            current = self._containment_store.get(key)
+            if expected_epoch:
+                current_epoch = (current.details or {}).get("transition_id") if (current and isinstance(current.details, dict)) else None
+                if not current or current.status != ContainmentStatus.QUARANTINED or current_epoch != expected_epoch:
+                    logger.info(
+                        f"[SensorContainment] Stale scheduled Stage 2 ignored for {sensor_id} "
+                        f"(expected_epoch={expected_epoch}, current_epoch={current_epoch})."
+                    )
+                    return current or ContainmentRecord(
+                        tenant_id=tenant_id,
+                        sensor_id=sensor_id,
+                        status=ContainmentStatus.ACTIVE,
+                        stage=ContainmentStage.STAGE_1_QUARANTINE,
+                    )
             if current and current.status == ContainmentStatus.REVOKED:
                 logger.info(f"[SensorContainment] Sensor {sensor_id} is already in REVOKED state. Idempotent return.")
                 return current
 
-            # 2. Confirmation Gate: Re-verify trust score
+            repo = self._get_repo()
+
+            # Verify persisted DB state hasn't been recovered externally before escalating
+            if expected_epoch:
+                try:
+                    db_check = await repo.list(filter_query={"sensor_id": sensor_id, "tenant_id": tenant_id}, limit=1)
+                except Exception as db_err:
+                    raise ContainmentStorageError(f"Database state verification failed before Stage 2 for {sensor_id}: {db_err}") from db_err
+                if not db_check or (db_check[0].get("is_active", True) and db_check[0].get("status", "active") == "active"):
+                    logger.info(f"[SensorContainment] Scheduled Stage 2 aborted: sensor {sensor_id} is active in DB.")
+                    self._containment_store.pop(key, None)
+                    return ContainmentRecord(
+                        tenant_id=tenant_id,
+                        sensor_id=sensor_id,
+                        status=ContainmentStatus.ACTIVE,
+                        stage=ContainmentStage.STAGE_1_QUARANTINE,
+                    )
+
+            # 2. Confirmation Gate: Fresh trust evaluation against authoritative store/cache
             if not bypass_trust_recheck:
                 ste = self._get_ste()
                 current_score = None
-                if ste and (tenant_id, sensor_id) in getattr(ste, "_trust_cache", {}):
-                    current_score = ste._trust_cache[(tenant_id, sensor_id)].trust_score
+                if ste:
+                    try:
+                        s_docs = await repo.list(filter_query={"sensor_id": sensor_id, "tenant_id": tenant_id}, limit=1)
+                    except Exception as err:
+                        raise ContainmentStorageError(f"Trust re-evaluation DB check failed for {sensor_id}: {err}") from err
+                    cached_obj = getattr(ste, "_trust_cache", {}).get(key)
+                    db_raw_state = s_docs[0].get("trust_state") if (s_docs and isinstance(s_docs[0].get("trust_state"), dict)) else None
+                    if db_raw_state is not None:
+                        db_ver = int(db_raw_state.get("state_version", 0) or 0)
+                        cached_ver = int(getattr(cached_obj, "state_version", -1) or 0) if cached_obj is not None else -1
+                        if cached_obj is None or db_ver > cached_ver:
+                            current_score = float(db_raw_state.get("trust_score", 1.0))
+                        else:
+                            current_score = cached_obj.trust_score
+                    elif cached_obj is not None:
+                        current_score = cached_obj.trust_score
+                    elif s_docs and "trust_score" in s_docs[0] and s_docs[0]["trust_score"] is not None:
+                        current_score = float(s_docs[0]["trust_score"])
+                    elif current and current.trust_score is not None:
+                        current_score = current.trust_score
+                    else:
+                        score_obj = await ste.get_or_create_trust_score(sensor_id, tenant_id)
+                        current_score = score_obj.trust_score
                 elif current and current.trust_score is not None:
                     current_score = current.trust_score
-                elif ste:
-                    score_obj = await ste.get_or_create_trust_score(sensor_id, tenant_id)
-                    current_score = score_obj.trust_score
 
                 if current_score is not None and current_score >= 0.50:
                     logger.warning(
@@ -558,40 +624,59 @@ class SensorContainmentManager:
 
             now_stage2 = get_utc_now_timestamp()
 
-            # Ensure any lingering WebSocket session is terminated
+            # Ensure any lingering WebSocket session for this tenant/sensor is terminated
             try:
                 from backend.websocket.manager import manager as ws_manager
                 await ws_manager.force_disconnect_user(
                     user_id=sensor_id,
+                    tenant_id=tenant_id,
                     reason=f"Sensor credentials revoked: {confirmation_reason}"
                 )
             except Exception as ws_err:
                 logger.debug(f"[SensorContainment] WS eviction note: {ws_err}")
 
-            # 3. Database Update for Revocation (Fail-Closed)
-            repo = self._get_repo()
+            # 3. Database Update for Revocation (Fail-Closed + verified update count)
             stage2_updates = {
                 "status": "revoked",
                 "is_active": False,
                 "revoked_at": now_stage2,
                 "revocation_reason": confirmation_reason,
             }
+            update_success = False
             try:
                 if hasattr(repo, "update_sensor_fields"):
-                    await repo.update_sensor_fields(sensor_id, stage2_updates, tenant_id=tenant_id)
+                    update_success = bool(
+                        await repo.update_sensor_fields(sensor_id, stage2_updates, tenant_id=tenant_id)
+                    )
                 elif hasattr(repo, "collection") and hasattr(repo.collection, "update_one"):
-                    await repo.collection.update_one(
+                    res = await repo.collection.update_one(
                         {"sensor_id": sensor_id, "tenant_id": tenant_id},
                         {"$set": stage2_updates}
                     )
-                elif hasattr(repo, "update"):
-                    await repo.update(
-                        {"sensor_id": sensor_id, "tenant_id": tenant_id},
-                        stage2_updates,
+                    update_success = (
+                        getattr(res, "matched_count", 0) > 0
+                        or getattr(res, "modified_count", 0) > 0
                     )
+                elif hasattr(repo, "update"):
+                    update_success = bool(
+                        await repo.update(
+                            {"sensor_id": sensor_id, "tenant_id": tenant_id},
+                            stage2_updates,
+                        )
+                    )
+                else:
+                    update_success = False
             except Exception as dbe:
                 logger.critical(f"[SensorContainment] FAIL-CLOSED: DB revocation update failed for {sensor_id}: {dbe}")
                 raise ContainmentStorageError(f"Database revocation update failed for sensor {sensor_id}: {dbe}")
+
+            if not update_success:
+                logger.critical(
+                    f"[SensorContainment] FAIL-CLOSED: Stage 2 revocation did not match/update sensor {sensor_id} (tenant={tenant_id}) in DB."
+                )
+                raise ContainmentStorageError(
+                    f"Database revocation update did not match sensor {sensor_id} (tenant={tenant_id})."
+                )
 
             # 4. Sealed Audit Append (Fail-Closed)
             try:
@@ -692,8 +777,85 @@ class SensorContainmentManager:
             return record
 
     # --------------------------------------------------------------------------
-    # Staged Autonomous Containment Pipeline (Option B)
+    # Staged Autonomous Containment Pipeline (Option B: Delayed Stage 2)
     # --------------------------------------------------------------------------
+
+    @staticmethod
+    def get_observation_period_seconds(override: Optional[float] = None) -> float:
+        raw = override if override is not None else float(os.getenv("ARC_STAGE2_OBSERVATION_SECONDS", "30.0"))
+        return max(0.01, float(raw))
+
+    def cancel_scheduled_revocation(self, sensor_id: str, tenant_id: str) -> bool:
+        """Cancels any pending delayed Stage 2 escalation and invalidates its epoch."""
+        key = (tenant_id, sensor_id)
+        rec = self._containment_store.get(key)
+        if rec and isinstance(rec.details, dict) and rec.details.get("transition_id"):
+            self._cancelled_epochs[key].add(str(rec.details["transition_id"]))
+        entry = self._pending_stage2_tasks.pop(key, None)
+        if entry:
+            epoch_id, task = entry
+            self._cancelled_epochs[key].add(epoch_id)
+            if not task.done():
+                task.cancel()
+            return True
+        return False
+
+    def cancel_all_scheduled_revocations(self) -> None:
+        for key in list(self._pending_stage2_tasks.keys()):
+            epoch_id, task = self._pending_stage2_tasks.pop(key)
+            self._cancelled_epochs[key].add(epoch_id)
+            if not task.done():
+                task.cancel()
+
+    def schedule_delayed_revocation(
+        self,
+        *,
+        sensor_id: str,
+        tenant_id: str,
+        epoch_id: str,
+        confirmation_reason: str,
+        details: Optional[Dict[str, Any]] = None,
+        observation_period_seconds: Optional[float] = None,
+        on_stage2_escalated: Optional[Any] = None,
+    ) -> bool:
+        """
+        Schedules a single deduplicated delayed Stage 2 evaluation task for (tenant_id, sensor_id).
+        Returns True if a new task was scheduled, or False if one is already pending.
+        """
+        key = (tenant_id, sensor_id)
+        existing = self._pending_stage2_tasks.get(key)
+        if existing and not existing[1].done():
+            return False
+
+        delay = self.get_observation_period_seconds(observation_period_seconds)
+
+        async def _delayed_eval():
+            try:
+                await asyncio.sleep(delay)
+                rec = await self.confirm_and_escalate_revocation(
+                    sensor_id=sensor_id,
+                    tenant_id=tenant_id,
+                    confirmation_reason=confirmation_reason,
+                    details=details,
+                    bypass_trust_recheck=False,
+                    expected_epoch=epoch_id,
+                )
+                if rec.status == ContainmentStatus.REVOKED and on_stage2_escalated is not None:
+                    res = on_stage2_escalated(rec)
+                    if asyncio.iscoroutine(res):
+                        await res
+            except asyncio.CancelledError:
+                logger.debug(f"[SensorContainment] Delayed Stage 2 task cancelled for {sensor_id} (tenant={tenant_id}).")
+            except Exception as err:
+                logger.error(f"[SensorContainment] Delayed Stage 2 confirmation error for {sensor_id}: {err}")
+            finally:
+                cur = self._pending_stage2_tasks.get(key)
+                if cur and cur[0] == epoch_id:
+                    self._pending_stage2_tasks.pop(key, None)
+
+        task = asyncio.create_task(_delayed_eval())
+        self._pending_stage2_tasks[key] = (epoch_id, task)
+        return True
 
     async def execute_staged_containment(
         self,
@@ -703,15 +865,15 @@ class SensorContainmentManager:
         triggered_by: str = "STE_TRUST_COLLAPSE",
         trigger_reason: str = "Trust score collapsed below 0.50",
         details: Optional[Dict[str, Any]] = None,
-        confirm_revocation: bool = True,
+        observation_period_seconds: Optional[float] = None,
+        on_stage2_escalated: Optional[Any] = None,
     ) -> ContainmentRecord:
         """
-        Executes Option B:
-        1. Immediately executes Stage 1 (Quarantine Telemetry & Drop Sessions).
-        2. Evaluates Confirmation Gate: If confirm_revocation is True and trust score remains
-           collapsed, escalates to Stage 2 (Credential Revocation).
+        Executes Staged Containment (Option B):
+        1. Immediately executes Stage 1 ONLY (Quarantine Telemetry & Evict Active Sessions).
+        2. Schedules a single deduplicated delayed Stage 2 confirmation evaluation after the
+           configured observation window using a fresh trust assessment.
         """
-        # Step 1: Immediate Quarantine
         record = await self.quarantine_sensor(
             sensor_id=sensor_id,
             tenant_id=tenant_id,
@@ -721,20 +883,24 @@ class SensorContainmentManager:
             details=details,
         )
 
-        # Step 2: Confirmation Gate & Escalation
-        if confirm_revocation:
-            record = await self.confirm_and_escalate_revocation(
-                sensor_id=sensor_id,
-                tenant_id=tenant_id,
-                confirmation_reason=f"Confirmation gate passed: {trigger_reason}",
-                details=details,
-                bypass_trust_recheck=False,
-            )
+        if record.status == ContainmentStatus.QUARANTINED:
+            epoch_id = str((record.details or {}).get("transition_id") or record.record_id)
+            if (tenant_id, sensor_id) not in self._cancelled_epochs or epoch_id not in self._cancelled_epochs[(tenant_id, sensor_id)]:
+                self.schedule_delayed_revocation(
+                    sensor_id=sensor_id,
+                    tenant_id=tenant_id,
+                    epoch_id=epoch_id,
+                    confirmation_reason=f"Confirmation gate passed after observation: {trigger_reason}",
+                    details=record.details,
+                    observation_period_seconds=observation_period_seconds,
+                    on_stage2_escalated=on_stage2_escalated,
+                )
 
         return record
 
     def clear_containment_cache(self, sensor_id: str, tenant_id: str) -> None:
-        """Removes sensor from local containment cache upon verified recovery."""
+        """Removes sensor from local containment cache upon verified recovery and invalidates scheduled Stage 2."""
+        self.cancel_scheduled_revocation(sensor_id, tenant_id)
         key = (tenant_id, sensor_id)
         if key in self._containment_store:
             del self._containment_store[key]

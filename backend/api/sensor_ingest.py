@@ -65,6 +65,13 @@ async def require_sensor_identity(req: Request) -> Dict[str, Any]:
             ) from e
         if sensors:
             s = sensors[0]
+            sensor_tenant = str(s.get("tenant_id") or "default").strip()
+            header_tenant = req.headers.get("X-Tenant-ID")
+            if header_tenant and header_tenant.strip() != sensor_tenant:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Forbidden: Sensor tenant identity mismatch.",
+                )
             if not s.get("is_active", True) or s.get("status") in (
                 "revoked",
                 "deactivated",
@@ -80,7 +87,7 @@ async def require_sensor_identity(req: Request) -> Dict[str, Any]:
                 "sensor_id": s["sensor_id"],
                 "username": s.get("name", "sensor"),
                 "role": "sensor",
-                "tenant_id": s.get("tenant_id", "default"),
+                "tenant_id": sensor_tenant,
                 "software_type": s.get("software_type", "sensor"),
             }
             req.state.user = auth_user
@@ -105,10 +112,23 @@ async def require_sensor_identity(req: Request) -> Dict[str, Any]:
             detail="Sensor authentication failed: Missing sensor identity.",
         )
 
+    auth_tenant = str(auth_user.get("tenant_id") or "default").strip()
     try:
-        s_recs = await sensors_repo.list(filter_query={"sensor_id": sensor_id}, limit=1)
+        s_recs = await sensors_repo.list(
+            filter_query={"sensor_id": sensor_id, "tenant_id": auth_tenant},
+            limit=1,
+        )
+        if not s_recs:
+            cross_recs = await sensors_repo.list(filter_query={"sensor_id": sensor_id}, limit=1)
+            if cross_recs:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Forbidden: Sensor tenant identity mismatch.",
+                )
+    except HTTPException:
+        raise
     except Exception as e:
-        logger.error(f"Error checking sensor record for {sensor_id}: {e}")
+        logger.error(f"Error checking sensor record for {sensor_id} (tenant={auth_tenant}): {e}")
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Sensor verification store temporarily unavailable.",
@@ -672,7 +692,7 @@ async def _handle_raw_sensor_ingest(
                     detail=str(tpe),
                 ) from tpe
 
-            # Autonomous Response Controller (ARC) Telemetry Quarantine Check
+            # Autonomous Response Controller (ARC) Telemetry Quarantine Check (fail closed on store error)
             try:
                 from backend.self_defense.response_controller import response_controller
                 if await response_controller.is_sensor_quarantined(sensor_id, tenant_id):
@@ -686,7 +706,11 @@ async def _handle_raw_sensor_ingest(
                         events_published=0,
                     )
             except Exception as q_err:
-                logger.debug(f"[SensorIngest] Quarantine check note: {q_err}")
+                logger.error(f"[SensorIngest] FAIL-CLOSED: Quarantine check failed for {sensor_id}: {q_err}")
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Sensor containment verification temporarily unavailable.",
+                ) from q_err
 
             effective_idem_key = req.headers.get("X-Idempotency-Key") or (
                 f"raw:{source_tag}:seq:{verdict.sequence_number}"

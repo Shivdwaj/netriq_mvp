@@ -73,13 +73,14 @@ async def test_stage6_arc_to_background_outbox_worker_end_to_end(tmp_path: Path)
             trust_score=0.22,
             reason="Stage 6 E2E trust collapse",
             details={"target_ip": "10.20.30.40", "target_mac": "AA:BB:CC:DD:EE:01"},
+            observation_period_seconds=0.05,
         )
-        assert rec.status.value == "revoked"
+        assert rec.status.value == "quarantined"
 
-        # Wait for live background loop to claim & dispatch both Stage 1 and Stage 2 commands
+        # Wait for delayed Stage 2 confirmation + background outbox worker to claim & dispatch both events
         for _ in range(40):
-            pending = await outbox_repo._active_pg_delegate().list({"tenant_id": "t-s6", "status": "pending"}, limit=10)
-            if not pending and worker._dispatched_total >= 2:
+            dispatched_chk = await outbox_repo._active_pg_delegate().list({"tenant_id": "t-s6", "status": "dispatched"}, limit=10)
+            if len(dispatched_chk) >= 2:
                 break
             await asyncio.sleep(0.05)
 

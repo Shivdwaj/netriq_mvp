@@ -58,6 +58,13 @@ class AuthMiddleware(BaseHTTPMiddleware):
                     content={"error": "Unauthorized", "detail": "Invalid or unauthorized sensor API key."},
                 )
             s = sensors[0]
+            sensor_tenant = str(s.get("tenant_id") or "default").strip()
+            header_tenant = request.headers.get("X-Tenant-ID")
+            if header_tenant and header_tenant.strip() != sensor_tenant:
+                return JSONResponse(
+                    status_code=403,
+                    content={"error": "Forbidden", "detail": "Forbidden: Sensor tenant identity mismatch."},
+                )
             if not s.get("is_active", True) or s.get("status") in ("revoked", "deactivated", "disabled", "quarantined"):
                 return JSONResponse(
                     status_code=401,
@@ -69,7 +76,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
                 "sensor_id": s["sensor_id"],
                 "username": s.get("name", "sensor"),
                 "role": "sensor",
-                "tenant_id": s.get("tenant_id", "default"),
+                "tenant_id": sensor_tenant,
                 "software_type": s.get("software_type", "sensor")
             }
             return await call_next(request)
@@ -129,8 +136,17 @@ class AuthMiddleware(BaseHTTPMiddleware):
             token_role = payload.get("role")
             if sub and token_role in ("sensor", "sensor_ingest"):
                 from backend.database.collections import sensors_repo
+                token_tenant = str(payload.get("tenant_id") or "").strip()
                 try:
-                    s_recs = await sensors_repo.list(filter_query={"sensor_id": sub}, limit=1)
+                    query = {"sensor_id": sub, "tenant_id": token_tenant} if token_tenant else {"sensor_id": sub}
+                    s_recs = await sensors_repo.list(filter_query=query, limit=1)
+                    if not s_recs and token_tenant:
+                        cross_recs = await sensors_repo.list(filter_query={"sensor_id": sub}, limit=1)
+                        if cross_recs:
+                            return JSONResponse(
+                                status_code=403,
+                                content={"error": "Forbidden", "message": "Sensor token tenant identity mismatch."},
+                            )
                 except Exception as db_err:
                     logger.error(f"[AuthMiddleware] Sensor lookup DB error for {sub}: {db_err}")
                     return JSONResponse(
@@ -233,6 +249,13 @@ class AuthMiddleware(BaseHTTPMiddleware):
                 )
             if sensors:
                 s = sensors[0]
+                sensor_tenant = str(s.get("tenant_id") or "default").strip()
+                header_tenant = request.headers.get("X-Tenant-ID")
+                if header_tenant and header_tenant.strip() != sensor_tenant:
+                    return JSONResponse(
+                        status_code=403,
+                        content={"error": "Forbidden", "detail": "Forbidden: Sensor tenant identity mismatch."},
+                    )
                 if not s.get("is_active", True) or s.get("status") in ("revoked", "deactivated", "disabled", "quarantined"):
                     return JSONResponse(
                         status_code=401,
@@ -244,7 +267,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
                     "sensor_id": s["sensor_id"],
                     "username": s.get("name", "sensor"),
                     "role": "sensor",
-                    "tenant_id": s.get("tenant_id", "default"),
+                    "tenant_id": sensor_tenant,
                     "software_type": s.get("software_type", "sensor")
                 }
                 return await call_next(request)

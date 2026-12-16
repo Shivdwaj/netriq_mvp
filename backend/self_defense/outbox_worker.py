@@ -219,7 +219,11 @@ class ARCOutboxWorker:
         if event_type in ("STAGE_1_QUARANTINE", "STAGE_2_REVOKE"):
             try:
                 from backend.websocket.manager import manager as ws_manager
-                evicted = await ws_manager.force_disconnect_user(user_id=sensor_id, reason=reason)
+                evicted = await ws_manager.force_disconnect_user(
+                    user_id=sensor_id,
+                    tenant_id=tenant_id,
+                    reason=reason,
+                )
                 actions_taken["ws_evicted"] = evicted
             except Exception as ws_err:
                 logger.debug(f"[ARCOutboxWorker] WS eviction note for {sensor_id}: {ws_err}")

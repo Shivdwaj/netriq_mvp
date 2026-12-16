@@ -101,8 +101,14 @@ class SensorRecoveryManager:
         if requester_id and requester_id == approver_id:
             raise RecoveryError("Two-man rule violation: Requester cannot approve their own sensor recovery.", status_code=403)
 
-        # 2. Verify that the sensor is actually contained
-        is_contained = await self.containment_manager.is_sensor_contained(sensor_id, tenant_id)
+        # 2. Verify that the sensor is actually contained (fail closed on storage outage)
+        try:
+            is_contained = await self.containment_manager.is_sensor_contained(sensor_id, tenant_id)
+        except Exception as err:
+            raise RecoveryError(
+                f"Fail-closed mandate: Containment status verification failed for {sensor_id} ({err}).",
+                status_code=503,
+            ) from err
         if not is_contained:
             raise RecoveryError(f"Sensor {sensor_id} in tenant {tenant_id} is not in a contained state.", status_code=400)
 
@@ -142,6 +148,10 @@ class SensorRecoveryManager:
                 f"Fail-closed mandate: Audit storage failed during recovery ({ae}). Sensor remains contained.",
                 status_code=503
             )
+
+        # Cancel any pending scheduled Stage 2 confirmation BEFORE reactivation so a stale timer
+        # cannot revoke this sensor during or after recovery
+        self.containment_manager.cancel_scheduled_revocation(sensor_id, tenant_id)
 
         # Snapshot pre-recovery sensor state fail-closed BEFORE any reactivation mutation
         try:

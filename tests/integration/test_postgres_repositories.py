@@ -8,6 +8,7 @@ CryptographicallySealedAuditLedger, DeviceBehaviorRepository, and ARC
 PostgreSQL repositories (exercised via SQLite aiosqlite in offline CI).
 """
 
+import asyncio
 import hashlib
 import json
 import time
@@ -169,8 +170,17 @@ async def test_audit_ledger_and_arc_outbox_with_postgres(pg_test_db: Path):
         "api_key_hash": old_hash,
     })
 
-    rec = await arc.handle_trust_collapse("sen-arc-01", "tenant-arc", 0.35, reason="PG trust collapse test")
-    assert rec.status == ContainmentStatus.REVOKED
+    rec = await arc.handle_trust_collapse(
+        "sen-arc-01",
+        "tenant-arc",
+        0.35,
+        reason="PG trust collapse test",
+        observation_period_seconds=0.05,
+    )
+    assert rec.status == ContainmentStatus.QUARANTINED
+    await asyncio.sleep(0.15)
+    rec_after = await arc.containment_manager.get_containment_record("sen-arc-01", "tenant-arc")
+    assert rec_after.status == ContainmentStatus.REVOKED
 
     # Outbox should capture both Stage 1 & Stage 2 ARC events
     pending_outbox = await outbox_repo.list_by_tenant("tenant-arc", limit=10)

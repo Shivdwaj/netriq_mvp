@@ -720,6 +720,20 @@ async def test_scenario_6_system_wide_fail_closed_resilience(mock_db, isolated_l
     )
     msm = ManagementSecurityMonitor(audit_ledger=isolated_ledger)
 
+    # Seed active sensor records so DB persistence & rollback match realistic storage semantics
+    await sensors_repo.create({
+        "sensor_id": "sensor-fc-1",
+        "tenant_id": "tenant-fc",
+        "status": "active",
+        "is_active": True,
+    })
+    await sensors_repo.create({
+        "sensor_id": "sensor-fc-2",
+        "tenant_id": "tenant-fc",
+        "status": "active",
+        "is_active": True,
+    })
+
     # 1. Containment fail-closed on audit failure
     with patch.object(isolated_ledger, "append_entry", side_effect=AuditStorageError("Audit DB down")):
         with pytest.raises(ContainmentAuditError):

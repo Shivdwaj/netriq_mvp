@@ -30,7 +30,11 @@ from backend.self_defense.response_policies import (
     TRUST_COLLAPSE_THRESHOLD,
     DEFAULT_CONTAINMENT_MODE,
 )
-from backend.self_defense.containment import SensorContainmentManager
+from backend.self_defense.containment import (
+    SensorContainmentManager,
+    ContainmentAuditError,
+    ContainmentStorageError,
+)
 from backend.self_defense.recovery import SensorRecoveryManager, RecoveryError
 from backend.self_defense.audit_ledger import (
     CryptographicallySealedAuditLedger,
@@ -83,6 +87,7 @@ class AutonomousResponseController:
 
         self._automated_blocks_suspended = False
         self._lock = asyncio.Lock()
+        self._collapse_locks: Dict[Tuple[str, str], asyncio.Lock] = {}
 
     def add_alert_sink(self, sink: AlertSink) -> None:
         """Registers an independent out-of-band alert sink."""
@@ -107,20 +112,18 @@ class AutonomousResponseController:
         trust_score: float,
         reason: str = "Sensor trust score collapsed below 0.50 threshold",
         details: Optional[Dict[str, Any]] = None,
+        observation_period_seconds: Optional[float] = None,
     ) -> ContainmentRecord:
         """
         Coordinates staged autonomous containment for a sensor whose trust has collapsed.
-        Option B (Staged Autonomous Containment):
-        Stage 1: Immediately quarantine incoming telemetry batches and block new authentication.
-        Stage 2: Revoke API key credentials, disconnect sensor, and mark sensor revoked.
-        
-        Guarantees:
-        - Strict tenant isolation (affects only tenant_id, sensor_id).
-        - Idempotency: repeated triggers do not re-execute or corrupt state.
-        - Sealed audit trail.
-        - Out-of-band alert dispatch.
+        Option B (Delayed Staged Autonomous Containment):
+        Stage 1: Immediately quarantine incoming telemetry batches and evict active sessions.
+        Stage 2: Scheduled asynchronously after observation_period_seconds using a fresh
+                 trust evaluation; revokes credentials only if trust remains collapsed.
         """
         details = details or {}
+        scope_key = (tenant_id, sensor_id)
+        collapse_lock = self._collapse_locks.setdefault(scope_key, asyncio.Lock())
 
         # 1. Check if trust score is truly below collapse threshold
         if trust_score >= TRUST_COLLAPSE_THRESHOLD:
@@ -139,50 +142,66 @@ class AutonomousResponseController:
                 trust_score=trust_score,
             )
 
-        # 2. Check if already contained (Idempotency)
-        already_contained = await self.containment_manager.is_sensor_contained(sensor_id, tenant_id)
-        if already_contained:
-            existing_record = await self.containment_manager.get_containment_record(sensor_id, tenant_id)
-            if existing_record:
-                logger.info(
-                    f"[ARC] Sensor {sensor_id} in tenant {tenant_id} is already contained "
-                    f"(Status: {existing_record.status.value}). Idempotent bypass."
+        async with collapse_lock:
+            # 2. Check if already contained (Idempotency)
+            already_contained = await self.containment_manager.is_sensor_contained(sensor_id, tenant_id)
+            if already_contained:
+                existing_record = await self.containment_manager.get_containment_record(sensor_id, tenant_id)
+                if existing_record:
+                    logger.info(
+                        f"[ARC] Sensor {sensor_id} in tenant {tenant_id} is already contained "
+                        f"(Status: {existing_record.status.value}). Idempotent bypass."
+                    )
+                    return existing_record
+
+            async def _on_stage2(revoked_rec: ContainmentRecord) -> None:
+                stage2_alert = SecurityAlert(
+                    severity=AlertSeverity.CRITICAL,
+                    category=AlertCategory.CONTAINMENT_TRIGGERED,
+                    source="arc.sensor_revocation",
+                    message=(
+                        f"Sensor '{sensor_id}' credentials revoked in tenant '{tenant_id}' "
+                        f"after post-quarantine trust confirmation."
+                    ),
+                    details={"sensor_id": sensor_id, "tenant_id": tenant_id, "stage": "STAGE_2"},
                 )
-                return existing_record
+                await self.broadcast_alert(stage2_alert)
 
-        # 3. Execute Staged Containment
-        record = await self.containment_manager.execute_staged_containment(
-            sensor_id=sensor_id,
-            tenant_id=tenant_id,
-            trust_score=trust_score,
-            triggered_by="STE_TRUST_COLLAPSE",
-            trigger_reason=reason,
-            details=details,
-        )
+            # 3. Execute Stage 1 Quarantine ONLY + schedule delayed Stage 2 observation
+            record = await self.containment_manager.execute_staged_containment(
+                sensor_id=sensor_id,
+                tenant_id=tenant_id,
+                trust_score=trust_score,
+                triggered_by="STE_TRUST_COLLAPSE",
+                trigger_reason=reason,
+                details=details,
+                observation_period_seconds=observation_period_seconds,
+                on_stage2_escalated=_on_stage2,
+            )
 
-        # 4. Out-of-band critical alert
-        alert = SecurityAlert(
-            severity=AlertSeverity.CRITICAL,
-            category=AlertCategory.CONTAINMENT_TRIGGERED,
-            source="autonomous_response_controller.sensor_containment",
-            message=(
-                f"Sensor '{sensor_id}' contained autonomously under tenant '{tenant_id}'. "
-                f"Trust score: {trust_score:.2f} (< {TRUST_COLLAPSE_THRESHOLD:.2f}). "
-                f"Telemetry quarantined and credentials revoked."
-            ),
-            details={
-                "sensor_id": sensor_id,
-                "tenant_id": tenant_id,
-                "trust_score": trust_score,
-                "containment_status": record.status.value,
-                "stage": record.stage.value,
-                "reason": reason,
-                **details,
-            },
-        )
-        await self.broadcast_alert(alert)
+            # 4. Out-of-band Stage 1 critical alert
+            alert = SecurityAlert(
+                severity=AlertSeverity.CRITICAL,
+                category=AlertCategory.CONTAINMENT_TRIGGERED,
+                source="autonomous_response_controller.sensor_containment",
+                message=(
+                    f"Sensor '{sensor_id}' quarantined autonomously under tenant '{tenant_id}'. "
+                    f"Trust score: {trust_score:.2f} (< {TRUST_COLLAPSE_THRESHOLD:.2f}). "
+                    f"Stage 2 revocation scheduled pending observation."
+                ),
+                details={
+                    "sensor_id": sensor_id,
+                    "tenant_id": tenant_id,
+                    "trust_score": trust_score,
+                    "containment_status": record.status.value,
+                    "stage": record.stage.value,
+                    "reason": reason,
+                    **details,
+                },
+            )
+            await self.broadcast_alert(alert)
 
-        return record
+            return record
 
     async def quarantine_sensor(
         self,
@@ -276,7 +295,21 @@ class AutonomousResponseController:
                 f"Automated blocks SUSPENDED. Deterministic detection preserved. Source: {source}. Details: {error_message}"
             )
 
-            # Sealed Audit
+            # Broadcast CRITICAL alert regardless of audit store health
+            alert = SecurityAlert(
+                severity=AlertSeverity.CRITICAL,
+                category=AlertCategory.SAFE_MODE_ACTIVATED,
+                source=f"arc.{source}",
+                message=f"Safe Detection Mode activated due to intelligence tampering: {error_message}",
+                details={
+                    "failed_assets": failed_assets,
+                    "automated_blocks_suspended": True,
+                    "safe_mode_active": True,
+                },
+            )
+            await self.broadcast_alert(alert)
+
+            # Sealed Audit: activation ALREADY enforced Safe Mode & suspended blocks; propagate audit failure loudly
             try:
                 await self.audit_ledger.append_entry(
                     action="SAFE_MODE_ACTIVATED",
@@ -291,21 +324,12 @@ class AutonomousResponseController:
                     status="SUCCESS",
                 )
             except Exception as ae:
-                logger.error(f"[ARC] Audit append failed for Safe Mode activation: {ae}")
-
-            # Out-of-band alert
-            alert = SecurityAlert(
-                severity=AlertSeverity.CRITICAL,
-                category=AlertCategory.SAFE_MODE_ACTIVATED,
-                source=f"arc.{source}",
-                message=f"Safe Detection Mode activated due to intelligence tampering: {error_message}",
-                details={
-                    "failed_assets": failed_assets,
-                    "automated_blocks_suspended": True,
-                    "safe_mode_active": True,
-                },
-            )
-            await self.broadcast_alert(alert)
+                logger.critical(
+                    f"[ARC] Audit append failed during Safe Mode activation ({ae}); Safe Mode & block suspension REMAIN ACTIVE."
+                )
+                raise ContainmentAuditError(
+                    f"Safe Mode activated and automated blocks suspended, but sealed audit failed: {ae}"
+                ) from ae
 
             return {
                 "safe_mode_active": True,
@@ -323,7 +347,8 @@ class AutonomousResponseController:
     ) -> Dict[str, Any]:
         """
         Deactivates Safe Mode and restores normal automated responses once models are validated.
-        Requires explicit non-anonymous administrator approval (and rejects self-approval if requester_id supplied).
+        Requires explicit non-anonymous administrator approval, rejects self-approval, and
+        enforces fail-closed sealed audit BEFORE deactivating Safe Mode or resuming blocks.
         """
         clean_approver = (approver_id or "").strip()
         if not clean_approver or clean_approver.lower() in ("anonymous", "unknown", "none"):
@@ -332,14 +357,9 @@ class AutonomousResponseController:
             raise PermissionError("Two-person recovery violation: requester cannot self-approve Safe Mode exit.")
 
         async with self._lock:
-            from backend.self_defense.intelligence_guard import intelligence_guard
-            intelligence_guard.deactivate_safe_mode()
-            self._automated_blocks_suspended = False
-
             now = get_utc_now_timestamp()
-            logger.info(f"[ARC] Safe Mode DEACTIVATED by {clean_approver}. Automated blocks resumed.")
 
-            # Sealed Audit
+            # 1. Fail-Closed Sealed Audit FIRST: NEVER deactivate Safe Mode or resume blocks without durable audit
             try:
                 await self.audit_ledger.append_entry(
                     action="SAFE_MODE_DEACTIVATED",
@@ -354,7 +374,20 @@ class AutonomousResponseController:
                     status="SUCCESS",
                 )
             except Exception as ae:
-                logger.error(f"[ARC] Audit append failed for Safe Mode deactivation: {ae}")
+                logger.critical(
+                    f"[ARC] FAIL-CLOSED: Safe Mode recovery aborted because sealed audit failed ({ae}); "
+                    "Safe Mode and block suspension remain active."
+                )
+                raise ContainmentAuditError(
+                    f"Safe Mode recovery blocked: sealed audit commit failed ({ae})."
+                ) from ae
+
+            # 2. Only deactivate Safe Mode & resume blocks AFTER audit succeeded
+            from backend.self_defense.intelligence_guard import intelligence_guard
+            intelligence_guard.deactivate_safe_mode()
+            self._automated_blocks_suspended = False
+
+            logger.info(f"[ARC] Safe Mode DEACTIVATED by {clean_approver}. Automated blocks resumed.")
 
             # Out-of-band alert
             alert = SecurityAlert(
@@ -388,8 +421,12 @@ class AutonomousResponseController:
         self._automated_blocks_suspended = False
         from backend.self_defense.intelligence_guard import intelligence_guard
         intelligence_guard.deactivate_safe_mode_for_test()
-        if hasattr(self, "containment_manager") and hasattr(self.containment_manager, "_containment_store"):
-            self.containment_manager._containment_store.clear()
+        if hasattr(self, "containment_manager"):
+            self.containment_manager.cancel_all_scheduled_revocations()
+            if hasattr(self.containment_manager, "_containment_store"):
+                self.containment_manager._containment_store.clear()
+            if hasattr(self.containment_manager, "_cancelled_epochs"):
+                self.containment_manager._cancelled_epochs.clear()
 
     # ==========================================================================
     # 3. Authorized Sensor Recovery

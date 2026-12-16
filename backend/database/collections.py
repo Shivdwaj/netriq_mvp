@@ -445,7 +445,7 @@ class SensorsRepository(BaseRepository):
         if tenant_id and tenant_id != "global":
             query["tenant_id"] = tenant_id
         res = await self.collection.update_one(query, {"$set": updates})
-        return getattr(res, "modified_count", 0) > 0 or getattr(res, "matched_count", 0) > 0 or hasattr(self.collection, "_docs")
+        return getattr(res, "modified_count", 0) > 0 or getattr(res, "matched_count", 0) > 0
 
 
 class IncidentsRepository(BaseRepository):
