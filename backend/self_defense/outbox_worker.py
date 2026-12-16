@@ -77,9 +77,12 @@ def validate_production_enforcement_config() -> Dict[str, Any]:
     if is_prod:
         if fw_type == "noop":
             if not allow_noop:
-                issues.append("FIREWALL_ADAPTER_TYPE='noop' (expected 'generic_rest')")
+                issues.append("FIREWALL_ADAPTER_TYPE='noop' (expected 'generic_rest' or 'host_firewall')")
+        elif fw_type == "host_firewall":
+            if os.getenv("NETRIQ_ENABLE_HOST_FIREWALL", "false").strip().lower() not in ("true", "1", "yes"):
+                issues.append("FIREWALL_ADAPTER_TYPE='host_firewall' requires NETRIQ_ENABLE_HOST_FIREWALL=true")
         elif fw_type != "generic_rest":
-            issues.append(f"FIREWALL_ADAPTER_TYPE={fw_type!r} (expected 'generic_rest')")
+            issues.append(f"FIREWALL_ADAPTER_TYPE={fw_type!r} (expected 'generic_rest' or 'host_firewall')")
         else:
             fw_issue = _validate_adapter_endpoint("FIREWALL", fw_url, fw_key, allow_insecure_http)
             if fw_issue:

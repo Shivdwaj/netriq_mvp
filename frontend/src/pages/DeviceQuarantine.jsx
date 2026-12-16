@@ -15,11 +15,15 @@ import {
   RotateCcw,
   RefreshCw,
 } from 'lucide-react';
+import api from '../services/api';
+import { useAuth } from '../context/AuthContext';
 import { incidentService } from '../services/incidents';
 import { predictionService } from '../services/prediction';
 import { responseService } from '../services/response';
 
 export const DeviceQuarantine = () => {
+  const { user } = useAuth();
+  const operatorLabel = user?.email || user?.username || user?.user_id || 'Authenticated Operator';
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState('ALL');
   const [modalAction, setModalAction] = useState(null);
@@ -28,15 +32,20 @@ export const DeviceQuarantine = () => {
 
   const [devices, setDevices] = useState([]);
   const [auditLog, setAuditLog] = useState([]);
+  const [enforcementStatus, setEnforcementStatus] = useState(null);
 
   // Fetch real quarantine candidates and incident logs from PostgreSQL
   const loadData = async () => {
     try {
       setLoading(true);
-      const [incidents, threats] = await Promise.all([
+      const [incidents, threats, healthRes] = await Promise.all([
         incidentService.getIncidents(100),
         predictionService.getRecentThreats(50),
+        api.get('/health').catch(() => null),
       ]);
+      if (healthRes?.data?.components?.enforcement_mode) {
+        setEnforcementStatus(healthRes.data.components.enforcement_mode);
+      }
 
       const candidateMap = {};
       const realLogs = [];
@@ -49,9 +58,9 @@ export const DeviceQuarantine = () => {
           if (asset && isQuar) {
             candidateMap[asset] = {
               id: `DEV-${String(inc.id || idx).slice(-4)}`,
-              hostname: `Host (${asset})`,
+              hostname: inc.hostname || `Host (${asset})`,
               ip: asset,
-              mac: `00:1A:2B:3C:${(idx + 10).toString(16).toUpperCase()}:42`,
+              mac: inc.mac || inc.target_mac || 'Unknown MAC',
               vlan: 'VLAN-99 (Isolated)',
               status: 'QUARANTINED',
               riskScore: 98,
@@ -83,9 +92,9 @@ export const DeviceQuarantine = () => {
             if (isQuar || isSusp) {
               candidateMap[ip] = {
                 id: `DEV-${String(thr.id || idx).slice(-4)}`,
-                hostname: `Host (${ip})`,
+                hostname: thr.hostname || `Host (${ip})`,
                 ip,
-                mac: `00:1A:2B:3C:${(idx + 20).toString(16).toUpperCase()}:11`,
+                mac: thr.mac || thr.target_mac || 'Unknown MAC',
                 vlan: isQuar ? 'VLAN-99 (Isolated)' : 'VLAN-50 (Users)',
                 status: isQuar ? 'QUARANTINED' : 'SUSPICIOUS',
                 riskScore: isQuar ? 96 : (thr.severity === 'CRITICAL' ? 88 : 65),
@@ -133,7 +142,7 @@ export const DeviceQuarantine = () => {
                   status: 'QUARANTINED',
                   vlan: 'VLAN-99 (Isolated)',
                   quarantinedAt: new Date().toLocaleString(),
-                  isolatedBy: 'SOC Analyst (Shivdwaj)',
+                  isolatedBy: operatorLabel,
                 }
               : d
           )
@@ -141,13 +150,15 @@ export const DeviceQuarantine = () => {
 
         setAuditLog((prev) => [
           {
-            id: `AUD-${Math.floor(600 + Math.random() * 400)}`,
+            id: `AUD-${String(device.id || Date.now()).replace(/[^a-zA-Z0-9]/g, '').slice(-6)}`,
             timestamp: new Date().toLocaleString(),
             deviceIp: device.ip,
             deviceName: device.hostname,
             action: 'DEVICE_QUARANTINED',
-            operator: 'SOC Analyst (Shivdwaj)',
-            enforcement: 'VLAN-99 Dynamic Isolation Enforced in PostgreSQL',
+            operator: operatorLabel,
+            enforcement: String(enforcementStatus || '').includes('noop')
+              ? 'Simulated Enforcement (NoOp Mode Active)'
+              : 'VLAN-99 Dynamic Isolation Queued via ARC Outbox',
           },
           ...prev,
         ]);
@@ -174,13 +185,15 @@ export const DeviceQuarantine = () => {
 
         setAuditLog((prev) => [
           {
-            id: `AUD-${Math.floor(600 + Math.random() * 400)}`,
+            id: `AUD-${String(device.id || Date.now()).replace(/[^a-zA-Z0-9]/g, '').slice(-6)}`,
             timestamp: new Date().toLocaleString(),
             deviceIp: device.ip,
             deviceName: device.hostname,
             action: 'DEVICE_RESTORED',
-            operator: 'SOC Analyst (Shivdwaj)',
-            enforcement: 'Access Restored to VLAN-50 with continuous audit logging',
+            operator: operatorLabel,
+            enforcement: String(enforcementStatus || '').includes('noop')
+              ? 'Simulated Restoration (NoOp Mode Active)'
+              : 'Access Restoration Dispatched with Audit Logging',
           },
           ...prev,
         ]);
@@ -245,6 +258,18 @@ export const DeviceQuarantine = () => {
           </div>
         </div>
       </div>
+
+      {/* Enforcement Simulation Warning */}
+      {enforcementStatus && String(enforcementStatus).includes('noop') && (
+        <div role="alert" className="p-3.5 rounded-xl bg-amber-50 border border-amber-300 text-amber-900 text-xs flex items-start gap-2.5 shadow-sm">
+          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600" />
+          <div>
+            <span className="font-bold">Simulation Enforcement Mode Active ({enforcementStatus}): </span>
+            Containment actions are currently logged in PostgreSQL/NoOp adapters rather than a live firewall or SDN controller.
+            Configure <code className="font-mono bg-amber-100 px-1 rounded">FIREWALL_ADAPTER_TYPE=generic_rest</code> or <code className="font-mono bg-amber-100 px-1 rounded">host_firewall</code> and real <code className="font-mono bg-amber-100 px-1 rounded">QUARANTINE_MODE</code> in production.
+          </div>
+        </div>
+      )}
 
       {/* Filter and Search Bar */}
       <div className="bg-white p-4 rounded-xl border border-[#e2e8f0] shadow-sm flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">

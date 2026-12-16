@@ -207,12 +207,18 @@ async def websocket_endpoint(websocket: WebSocket):
                 await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
                 return
 
-            if not auth_msg or auth_msg.get("type") != "auth" or not auth_msg.get("token"):
+            if not auth_msg or auth_msg.get("type") != "auth":
                 logger.warning("WebSocket: missing or malformed auth handshake")
                 await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
                 return
 
-            token = auth_msg["token"]
+            token = auth_msg.get("token") or (
+                websocket.cookies.get("netriq_access_token") if hasattr(websocket, "cookies") else None
+            )
+            if not token:
+                logger.warning("WebSocket: auth handshake missing token and cookie")
+                await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+                return
 
         try:
             payload = verify_token(token, expected_type="access")

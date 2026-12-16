@@ -22,7 +22,7 @@ ALLOWED_HEADERS = [
     "Origin",
 ]
 
-EXPOSED_HEADERS = ["Content-Length", "X-Correlation-ID"]
+EXPOSED_HEADERS = ["Content-Length", "X-Correlation-ID", "X-MFA-Required"]
 
 
 def get_allowed_origins() -> List[str]:

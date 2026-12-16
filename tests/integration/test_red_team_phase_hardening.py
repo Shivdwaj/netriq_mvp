@@ -1788,3 +1788,181 @@ async def test_correlation_claim_lease_renewal_and_ownership_fencing(tmp_path: P
     incs_fenced = await incidents_repo.list({"tenant_id": "tenant-fence"}, limit=10)
     assert incs_fenced == []
     await PostgresManager.close()
+
+
+@pytest.mark.asyncio
+async def test_totp_mfa_and_httponly_cookie_lifecycle(monkeypatch):
+    """Verifies RFC 6238 TOTP MFA enrollment/enforcement and HttpOnly cookie auth + CSRF protection."""
+    from backend.auth.totp import generate_totp_code
+
+    DatabaseManager.db = InMemoryDatabase()
+    await PostgresManager.close()
+    monkeypatch.setenv("ENVIRONMENT", "development")
+
+    auth_svc = AuthService()
+    await auth_svc.register_user(
+        "system",
+        "mfa-operator@example.com",
+        "StrongOperatorPassword!2026",
+        Role.ADMIN,
+        username="mfaop",
+        tenant_id="tenant-mfa",
+    )
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        # 1. Initial login sets HttpOnly cookies (no Authorization header needed afterwards)
+        login_res = await client.post(
+            "/api/v1/auth/login",
+            json={"email": "mfa-operator@example.com", "password": "StrongOperatorPassword!2026"},
+        )
+        assert login_res.status_code == 200
+        assert "netriq_access_token" in login_res.cookies
+        assert "netriq_refresh_token" in login_res.cookies
+
+        # 2. Cookie-authenticated /auth/me works without Bearer header
+        me_res = await client.get("/api/v1/auth/me")
+        assert me_res.status_code == 200
+        assert me_res.json()["mfa_enabled"] is False
+        assert me_res.json()["tenant_id"] == "tenant-mfa"
+
+        # 3. Setup and enable TOTP MFA using cookie auth
+        setup_res = await client.post("/api/v1/auth/mfa/setup")
+        assert setup_res.status_code == 200
+        secret = setup_res.json()["secret"]
+        assert setup_res.json()["otpauth_uri"].startswith("otpauth://totp/")
+
+        bad_enable = await client.post("/api/v1/auth/mfa/enable", json={"code": "000000"})
+        # Accept either 400 or (extremely unlikely 1-in-1M collision) valid match; test real code next
+        if bad_enable.status_code != 200:
+            assert bad_enable.status_code == 400
+
+        valid_code = generate_totp_code(secret)
+        enable_res = await client.post("/api/v1/auth/mfa/enable", json={"code": valid_code})
+        assert enable_res.status_code == 200
+        assert enable_res.json()["success"] is True
+        assert (await client.get("/api/v1/auth/me")).json()["mfa_enabled"] is True
+
+        # 4. Login without mfa_code is challenged with 401 + X-MFA-Required: true
+        challenge_res = await client.post(
+            "/api/v1/auth/login",
+            json={"email": "mfa-operator@example.com", "password": "StrongOperatorPassword!2026"},
+        )
+        assert challenge_res.status_code == 401
+        assert challenge_res.headers.get("x-mfa-required") == "true"
+
+        # 5. Login with valid TOTP succeeds
+        mfa_login_res = await client.post(
+            "/api/v1/auth/login",
+            json={
+                "email": "mfa-operator@example.com",
+                "password": "StrongOperatorPassword!2026",
+                "mfa_code": generate_totp_code(secret),
+            },
+        )
+        assert mfa_login_res.status_code == 200
+        assert mfa_login_res.json()["mfa_enabled"] is True
+
+        # 6. Cross-origin CSRF attempt on cookie-authenticated POST is blocked (403)
+        csrf_res = await client.post(
+            "/api/v1/auth/mfa/disable",
+            json={"password": "StrongOperatorPassword!2026", "code": generate_totp_code(secret)},
+            headers={"Origin": "https://evil.attacker.example"},
+        )
+        assert csrf_res.status_code == 403
+
+        # 7. Same-origin /refresh works via HttpOnly cookie without body token
+        refresh_res = await client.post("/api/v1/auth/refresh", json={})
+        assert refresh_res.status_code == 200
+
+        # 8. Disable MFA cleanly with valid password + TOTP code
+        dis_res = await client.post(
+            "/api/v1/auth/mfa/disable",
+            json={"password": "StrongOperatorPassword!2026", "code": generate_totp_code(secret)},
+        )
+        assert dis_res.status_code == 200
+        assert dis_res.json()["success"] is True
+        assert (await client.get("/api/v1/auth/me")).json()["mfa_enabled"] is False
+
+        # 9. Cookie logout revokes session
+        out_res = await client.post("/api/v1/auth/logout", json={})
+        assert out_res.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_webhook_alerting_ssrf_and_host_firewall_adapter(monkeypatch):
+    """Verifies outbound webhook SSRF hardening, delivery, and LocalHostFirewallAdapter validation."""
+    from backend.response.firewall import FirewallApiError, LocalHostFirewallAdapter, get_firewall_adapter
+    from backend.services.notification_service import _validate_webhook_url, notification_service
+
+    # 1. SSRF URL checks
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.delenv("NETRIQ_ALLOW_INSECURE_WEBHOOKS", raising=False)
+    assert _validate_webhook_url("http://hooks.example.com/alert") is None
+    assert _validate_webhook_url("https://169.254.169.254/latest/meta-data") is None
+    assert _validate_webhook_url("https://alerts.example.com/webhook") == "https://alerts.example.com/webhook"
+
+    monkeypatch.setenv("NETRIQ_ALERT_WEBHOOK_URL", "https://alerts.example.com/webhook")
+    monkeypatch.setenv("NETRIQ_ALERT_WEBHOOK_TOKEN", "wh-secret-token")
+
+    captured = {}
+
+    class _DummyResp:
+        def raise_for_status(self):
+            return None
+
+    class _DummyAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, json=None, headers=None):
+            captured["url"] = url
+            captured["json"] = json
+            captured["headers"] = headers
+            return _DummyResp()
+
+    import httpx
+    monkeypatch.setattr(httpx, "AsyncClient", _DummyAsyncClient)
+
+    ok = await notification_service.send_webhook_alert(
+        {"severity": "CRITICAL", "title": "Test Alert", "summary": "Host isolated"}
+    )
+    assert ok is True
+    assert captured["url"] == "https://alerts.example.com/webhook"
+    assert captured["headers"]["Authorization"] == "Bearer wh-secret-token"
+
+    # 2. LocalHostFirewallAdapter safety checks
+    monkeypatch.setenv("FIREWALL_ADAPTER_TYPE", "host_firewall")
+    monkeypatch.setenv("NETRIQ_ENABLE_HOST_FIREWALL", "false")
+    adapter = get_firewall_adapter()
+    assert isinstance(adapter, LocalHostFirewallAdapter)
+
+    with pytest.raises(FirewallApiError):
+        await adapter.block_ip("127.0.0.1", "loopback-must-fail")
+    with pytest.raises(FirewallApiError):
+        await adapter.block_ip("203.0.113.50", "flag-disabled-must-fail")
+
+    monkeypatch.setenv("NETRIQ_ENABLE_HOST_FIREWALL", "true")
+    import backend.response.firewall as fw_mod
+
+    cmds = []
+
+    class _FakeProc:
+        returncode = 0
+        stderr = ""
+
+    def _fake_run(cmd, **kwargs):
+        cmds.append(cmd)
+        return _FakeProc()
+
+    monkeypatch.setattr(fw_mod.subprocess, "run", _fake_run)
+    assert await adapter.block_ip("203.0.113.50", "c2-traffic", idempotency_key="k1") is True
+    assert await adapter.is_ip_blocked("203.0.113.50") is True
+    assert await adapter.unblock_ip("203.0.113.50") is True
+    assert len(cmds) == 2

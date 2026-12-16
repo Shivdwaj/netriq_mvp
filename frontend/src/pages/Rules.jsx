@@ -2,6 +2,7 @@ import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { Card, CardContent } from '../components/ui/card';
 import { Button } from '../components/ui/button';
 import { rulesService } from '../services/rules';
+import { useAuth } from '../context/AuthContext';
 import {
   Sliders,
   Shield,
@@ -27,6 +28,7 @@ import {
 } from 'lucide-react';
 
 export const Rules = () => {
+  const { user } = useAuth();
   const [rulesData, setRulesData] = useState({
     suricata_signatures: [],
     netriq_heuristics: [],
@@ -503,7 +505,7 @@ export const Rules = () => {
                 <span className="text-[#f8f4e7] font-bold">MANIFEST METADATA:</span>
                 <span className="text-[#cc5500]">{rulesData.manifest_version}</span>
               </div>
-              <div>Tenant ID: <span className="text-[#f8f4e7]">default</span></div>
+              <div>Tenant ID: <span className="text-[#f8f4e7]">{user?.tenant_id || 'default'}</span></div>
               <div>Active Suricata Signatures: <span className="text-[#f8f4e7]">{rulesData.suricata_signatures?.length || 0}</span></div>
               <div>Active Stateful NetrIQ Heuristics: <span className="text-[#f8f4e7]">{rulesData.netriq_heuristics?.length || 0}</span></div>
               <div>Whitelisted Internal Subnets: <span className="text-[#f8f4e7]">10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16</span></div>

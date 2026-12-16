@@ -13,13 +13,18 @@ import {
   Server,
   Save,
   RefreshCw,
+  KeyRound,
+  Bell,
 } from 'lucide-react';
 import api from '../services/api';
+import { useAuth } from '../context/AuthContext';
+import { authService } from '../services/auth';
 import { settingsService } from '../services/settings';
 import { incidentService } from '../services/incidents';
 import { predictionService } from '../services/prediction';
 
 export const ReportsSettings = () => {
+  const { user, refreshProfile } = useAuth();
   const [activeTab, setActiveTab] = useState('reports');
   const [reportRange, setReportRange] = useState('24h');
   const [reportLayer, setReportLayer] = useState('ALL');
@@ -49,7 +54,16 @@ export const ReportsSettings = () => {
   });
 
   const [savedSuccess, setSavedSuccess] = useState(false);
+  const [saveError, setSaveError] = useState('');
   const [saving, setSaving] = useState(false);
+
+  // TOTP MFA management state
+  const [mfaSetupData, setMfaSetupData] = useState(null);
+  const [mfaCode, setMfaCode] = useState('');
+  const [mfaDisablePassword, setMfaDisablePassword] = useState('');
+  const [mfaStatusMsg, setMfaStatusMsg] = useState('');
+  const [mfaErrorMsg, setMfaErrorMsg] = useState('');
+  const [mfaBusy, setMfaBusy] = useState(false);
 
   // Load real settings, health, and report stats from backend
   const loadInitialData = async () => {
@@ -79,10 +93,13 @@ export const ReportsSettings = () => {
       const thrs = threatsRes.status === 'fulfilled' && Array.isArray(threatsRes.value) ? threatsRes.value : [];
 
       const qCount = incs.filter((i) => i.response_action === 'quarantine' || String(i.description).includes('QUARANTINE')).length;
+      const flowsProcessed = healthRes.status === 'fulfilled'
+        ? (healthRes.value?.data?.host?.flows_processed ?? healthRes.value?.data?.flows_processed ?? 0)
+        : 0;
       setReportStats({
-        totalFlows: (thrs.length * 32) + 120,
-        threatsMitigated: thrs.length || 36,
-        quarantinedCount: Math.max(qCount, 3),
+        totalFlows: flowsProcessed,
+        threatsMitigated: thrs.length,
+        quarantinedCount: qCount,
       });
     } catch (err) {
       console.warn('Backend settings loaded with current live defaults:', err);
@@ -96,6 +113,8 @@ export const ReportsSettings = () => {
   // Real Save Settings to Backend API & PostgreSQL
   const handleSaveSettings = async () => {
     setSaving(true);
+    setSavedSuccess(false);
+    setSaveError('');
     try {
       await settingsService.updateSettings({
         network_interface: nicInterface,
@@ -109,11 +128,66 @@ export const ReportsSettings = () => {
       setTimeout(() => setSavedSuccess(false), 3000);
     } catch (err) {
       console.error('Failed to update settings in PostgreSQL:', err);
-      // Fallback display
-      setSavedSuccess(true);
-      setTimeout(() => setSavedSuccess(false), 3000);
+      const detail = err?.response?.data?.detail;
+      setSaveError(
+        typeof detail === 'string' && detail.trim()
+          ? `Failed to save settings: ${detail}`
+          : `Failed to save settings (${err?.message || 'Backend error'}). No changes were persisted.`
+      );
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleStartMfaSetup = async () => {
+    setMfaBusy(true);
+    setMfaErrorMsg('');
+    setMfaStatusMsg('');
+    try {
+      const data = await authService.setupMfa();
+      setMfaSetupData(data);
+    } catch (err) {
+      setMfaErrorMsg(err?.response?.data?.detail || 'Failed to initialize TOTP setup.');
+    } finally {
+      setMfaBusy(false);
+    }
+  };
+
+  const handleEnableMfa = async (e) => {
+    e.preventDefault();
+    if (!mfaCode.trim()) return;
+    setMfaBusy(true);
+    setMfaErrorMsg('');
+    setMfaStatusMsg('');
+    try {
+      await authService.enableMfa(mfaCode);
+      setMfaSetupData(null);
+      setMfaCode('');
+      await refreshProfile();
+      setMfaStatusMsg('Two-factor authentication is now enabled on your account.');
+    } catch (err) {
+      setMfaErrorMsg(err?.response?.data?.detail || 'Invalid authenticator code.');
+    } finally {
+      setMfaBusy(false);
+    }
+  };
+
+  const handleDisableMfa = async (e) => {
+    e.preventDefault();
+    if (!mfaDisablePassword || !mfaCode.trim()) return;
+    setMfaBusy(true);
+    setMfaErrorMsg('');
+    setMfaStatusMsg('');
+    try {
+      await authService.disableMfa(mfaDisablePassword, mfaCode);
+      setMfaDisablePassword('');
+      setMfaCode('');
+      await refreshProfile();
+      setMfaStatusMsg('Two-factor authentication has been disabled.');
+    } catch (err) {
+      setMfaErrorMsg(err?.response?.data?.detail || 'Failed to disable MFA. Verify password and code.');
+    } finally {
+      setMfaBusy(false);
     }
   };
 
@@ -207,6 +281,14 @@ export const ReportsSettings = () => {
           >
             System Health
           </button>
+          <button
+            onClick={() => setActiveTab('security')}
+            className={`px-3 py-1.5 rounded-md font-bold transition-colors cursor-pointer ${
+              activeTab === 'security' ? 'bg-white text-[#0f172a] shadow-sm' : 'text-[#64748b] hover:text-[#0f172a]'
+            }`}
+          >
+            Security &amp; MFA
+          </button>
         </div>
       </div>
 
@@ -216,6 +298,25 @@ export const ReportsSettings = () => {
           Settings successfully persisted to NetrIQ backend engine.
         </div>
       )}
+
+      {saveError && (
+        <div role="alert" className="p-3 rounded-lg bg-red-50 border border-red-200 text-red-800 text-xs font-semibold flex items-center gap-2">
+          <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" />
+          {saveError}
+        </div>
+      )}
+
+      {healthData.components?.enforcement_mode &&
+        (String(healthData.components.enforcement_mode).includes('noop') ||
+          String(healthData.components.enforcement_mode).includes('simulated')) && (
+          <div role="alert" className="p-3 rounded-lg bg-amber-50 border border-amber-300 text-amber-900 text-xs flex items-start gap-2">
+            <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+            <div>
+              <span className="font-bold">Simulated Enforcement Mode ({healthData.components.enforcement_mode}): </span>
+              Active firewall/SDN enforcement is in NoOp mode. Switch <code className="font-mono bg-amber-100 px-1 rounded">FIREWALL_ADAPTER_TYPE</code> and <code className="font-mono bg-amber-100 px-1 rounded">QUARANTINE_MODE</code> before production enforcement.
+            </div>
+          </div>
+        )}
 
       {/* TAB 1: INCIDENT REPORTS & DETECTION STATISTICS */}
       {activeTab === 'reports' && (
@@ -308,15 +409,20 @@ export const ReportsSettings = () => {
                 </div>
                 <div className="bg-white p-3 rounded-lg border border-[#e2e8f0]">
                   <span className="text-[#64748b] text-[10px] block">Mean Time to Mitigate</span>
-                  <span className="font-bold font-mono text-sm text-blue-600">1.8 seconds</span>
+                  <span className="font-bold font-mono text-sm text-blue-600">
+                    {reportStats.quarantinedCount > 0 ? 'Measured via ARC Outbox' : 'N/A'}
+                  </span>
                 </div>
               </div>
 
               <div className="text-xs text-[#334155] leading-relaxed bg-white p-3 rounded-lg border border-[#e2e8f0]">
-                <strong>Executive Assessment:</strong> During the evaluated period, NetrIQ External defense successfully blocked
-                all volumetric DoS attacks at edge ingress with zero packet spills into internal subnets. Internal zero-trust
-                monitoring flagged and contained an unauthorized lateral SMB credential extraction vector targeting DC-01,
-                quarantining the source host within 1.8 seconds of detection.
+                <strong>Executive Summary:</strong> During the evaluated period, NetrIQ processed{' '}
+                <span className="font-mono font-semibold">{reportStats.totalFlows.toLocaleString()}</span> monitored network flows,
+                recorded <span className="font-mono font-semibold">{reportStats.threatsMitigated}</span> threat detections, and
+                executed <span className="font-mono font-semibold">{reportStats.quarantinedCount}</span> containment/quarantine actions.
+                {reportStats.threatsMitigated === 0 && reportStats.quarantinedCount === 0 && (
+                  <span> No active threat detections or quarantine actions have been recorded in this workspace yet.</span>
+                )}
               </div>
             </div>
           </div>
@@ -539,6 +645,146 @@ export const ReportsSettings = () => {
               </div>
               <div className="text-[10px] text-emerald-700 font-medium mt-0.5">Physical NIC Tap Ready</div>
             </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div className="p-4 rounded-xl bg-[#f8fafc] border border-[#e2e8f0]">
+              <div className="flex items-center justify-between text-xs text-[#64748b]">
+                <span>Enforcement Mode</span>
+                <Shield className="w-4 h-4 text-amber-600" />
+              </div>
+              <div className="text-sm font-bold font-mono text-[#0f172a] mt-2">
+                {healthData.components?.enforcement_mode || 'unknown'}
+              </div>
+              <div className="text-[10px] text-[#64748b] mt-0.5">Outbox Worker: {healthData.components?.outbox_worker || 'unknown'}</div>
+            </div>
+
+            <div className="p-4 rounded-xl bg-[#f8fafc] border border-[#e2e8f0]">
+              <div className="flex items-center justify-between text-xs text-[#64748b]">
+                <span>Outbound Alerting (Webhook / SMTP)</span>
+                <Bell className="w-4 h-4 text-blue-600" />
+              </div>
+              <div className="text-sm font-bold font-mono text-[#0f172a] mt-2">
+                {healthData.components?.alerting?.webhook_configured || healthData.components?.alerting?.smtp_configured
+                  ? 'CONFIGURED'
+                  : 'LOCAL CONSOLE ONLY'}
+              </div>
+              <div className="text-[10px] text-[#64748b] mt-0.5">
+                Webhook: {healthData.components?.alerting?.webhook_configured ? 'Active' : 'Unset'} • SMTP: {healthData.components?.alerting?.smtp_configured ? 'Active' : 'Unset'}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* TAB 5: SECURITY & TOTP MFA */}
+      {activeTab === 'security' && (
+        <div className="bg-white rounded-xl border border-[#e2e8f0] p-6 shadow-sm space-y-5">
+          <div className="flex items-center justify-between">
+            <div>
+              <h2 className="text-base font-bold text-[#0f172a] flex items-center gap-2">
+                <KeyRound className="w-4 h-4 text-blue-600" /> Multi-Factor Authentication (TOTP)
+              </h2>
+              <p className="text-xs text-[#64748b] mt-0.5">
+                Protect account <span className="font-mono font-semibold text-[#0f172a]">{user?.email || user?.username}</span> with RFC 6238 authenticator verification.
+              </p>
+            </div>
+            <span
+              className={`px-3 py-1 rounded-full text-xs font-bold ${
+                user?.mfa_enabled ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-800'
+              }`}
+            >
+              {user?.mfa_enabled ? 'MFA ENABLED' : 'MFA DISABLED'}
+            </span>
+          </div>
+
+          {mfaStatusMsg && (
+            <div className="p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-semibold">
+              {mfaStatusMsg}
+            </div>
+          )}
+          {mfaErrorMsg && (
+            <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-red-800 text-xs font-semibold">
+              {mfaErrorMsg}
+            </div>
+          )}
+
+          {!user?.mfa_enabled ? (
+            <div className="space-y-4">
+              {!mfaSetupData ? (
+                <button
+                  type="button"
+                  disabled={mfaBusy}
+                  onClick={handleStartMfaSetup}
+                  className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold rounded-lg cursor-pointer disabled:opacity-50"
+                >
+                  {mfaBusy ? 'Generating Secret...' : 'Enable Two-Factor Authentication'}
+                </button>
+              ) : (
+                <form onSubmit={handleEnableMfa} className="p-4 rounded-xl bg-[#f8fafc] border border-[#e2e8f0] space-y-3">
+                  <div className="text-xs text-[#334155]">
+                    <strong>Step 1:</strong> Add this Base32 secret to your authenticator app (Google Authenticator, Authy, 1Password):
+                  </div>
+                  <div className="p-2.5 rounded-lg bg-white border border-[#cbd5e1] font-mono text-xs select-all break-all">
+                    Secret: {mfaSetupData.secret}
+                  </div>
+                  <div className="p-2 rounded-lg bg-white border border-[#e2e8f0] font-mono text-[10px] text-[#64748b] select-all break-all">
+                    {mfaSetupData.otpauth_uri}
+                  </div>
+                  <div className="text-xs text-[#334155]">
+                    <strong>Step 2:</strong> Enter the 6-digit code displayed in your app to confirm:
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      maxLength={8}
+                      value={mfaCode}
+                      onChange={(e) => setMfaCode(e.target.value)}
+                      placeholder="123456"
+                      className="px-3 py-2 rounded-lg border border-[#cbd5e1] text-xs font-mono tracking-widest bg-white"
+                    />
+                    <button
+                      type="submit"
+                      disabled={mfaBusy || !mfaCode.trim()}
+                      className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold rounded-lg cursor-pointer disabled:opacity-50"
+                    >
+                      Verify &amp; Activate
+                    </button>
+                  </div>
+                </form>
+              )}
+            </div>
+          ) : (
+            <form onSubmit={handleDisableMfa} className="p-4 rounded-xl bg-[#f8fafc] border border-[#e2e8f0] space-y-3 max-w-md">
+              <div className="text-xs font-semibold text-[#0f172a]">Disable Two-Factor Authentication</div>
+              <input
+                type="password"
+                value={mfaDisablePassword}
+                onChange={(e) => setMfaDisablePassword(e.target.value)}
+                placeholder="Current password"
+                className="w-full px-3 py-2 rounded-lg border border-[#cbd5e1] text-xs bg-white"
+              />
+              <input
+                type="text"
+                inputMode="numeric"
+                maxLength={8}
+                value={mfaCode}
+                onChange={(e) => setMfaCode(e.target.value)}
+                placeholder="Current 6-digit authenticator code"
+                className="w-full px-3 py-2 rounded-lg border border-[#cbd5e1] text-xs font-mono tracking-widest bg-white"
+              />
+              <button
+                type="submit"
+                disabled={mfaBusy || !mfaDisablePassword || !mfaCode.trim()}
+                className="px-4 py-2 bg-red-600 hover:bg-red-700 text-white text-xs font-semibold rounded-lg cursor-pointer disabled:opacity-50"
+              >
+                Disable MFA
+              </button>
+            </form>
+          )}
+        </div>
+      )}
           </div>
         </div>
       )}

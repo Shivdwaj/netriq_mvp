@@ -15,6 +15,7 @@ from backend.auth.exceptions import (
     InvalidTokenError,
 )
 from backend.auth.password import verify_password, hash_password, validate_password_policy
+from backend.auth.totp import generate_totp_secret, verify_totp_code, build_otpauth_uri
 from backend.auth.jwt_handler import (
     create_access_token,
     create_refresh_token,
@@ -31,6 +32,16 @@ _INFLIGHT_REFRESHES: Dict[str, int] = defaultdict(int)
 # Configurable lockout settings
 LOGIN_MAX_ATTEMPTS = int(os.getenv("LOGIN_MAX_ATTEMPTS", "5"))
 LOGIN_LOCKOUT_MINUTES = int(os.getenv("LOGIN_LOCKOUT_MINUTES", "15"))
+
+class MfaRequiredError(InvalidCredentialsError):
+    """Raised when an MFA-enrolled user completes password auth without supplying a TOTP code."""
+    pass
+
+
+class InvalidMfaCodeError(InvalidCredentialsError):
+    """Raised when an MFA-enrolled user supplies an invalid TOTP verification code."""
+    pass
+
 
 class AuthService:
     """
@@ -88,8 +99,8 @@ class AuthService:
         """SHA-256 hash a token before storing — never store raw tokens in DB."""
         return hashlib.sha256(token.encode()).hexdigest()
 
-    async def login(self, email: str, password: str) -> Dict[str, str]:
-        """Validates credentials, enforces lockout, issues tokens."""
+    async def login(self, email: str, password: str, mfa_code: Optional[str] = None) -> Dict[str, Any]:
+        """Validates credentials, enforces lockout & optional TOTP MFA, issues tokens."""
         # 1. Fetch user by email, username, or local domain alias
         domain_alias = f"{email}@netriq.local" if "@" not in email else email
         query = {"$or": [{"email": email}, {"username": email}, {"email": domain_alias}]}
@@ -162,6 +173,14 @@ class AuthService:
                         await upd_res
             raise InvalidCredentialsError("Invalid email or password.")
             
+        # 3b. Enforce TOTP MFA when enabled on user profile
+        if bool(user.get("mfa_enabled")) and user.get("mfa_secret"):
+            if not (mfa_code or "").strip():
+                raise MfaRequiredError("MFA verification code required.")
+            if not verify_totp_code(str(user["mfa_secret"]), mfa_code):
+                logger.warning(f"Invalid MFA verification code for user: {email}")
+                raise InvalidMfaCodeError("Invalid MFA verification code.")
+
         # 4. Success: Reset lockout counters
         if user.get("failed_login_attempts", 0) > 0 or user.get("locked_until", 0) > 0:
             await users_repo.update(user_id, {"failed_login_attempts": 0, "locked_until": 0})
@@ -187,7 +206,64 @@ class AuthService:
             "token_type": "bearer",
             "role": role,
             "tenant_id": tenant_id,
+            "mfa_enabled": bool(user.get("mfa_enabled", False)),
         }
+
+    async def setup_mfa(self, user_id: str) -> Dict[str, str]:
+        """Generates a pending TOTP secret & otpauth URI for enrollment."""
+        user = await users_repo.get(user_id)
+        if not user:
+            raise InvalidCredentialsError("User not found.")
+        secret = generate_totp_secret()
+        await users_repo.update(user_id, {"pending_mfa_secret": secret})
+        account_label = user.get("email") or user.get("username") or user_id
+        return {
+            "secret": secret,
+            "otpauth_uri": build_otpauth_uri(secret, str(account_label), issuer="NetrIQ"),
+            "issuer": "NetrIQ",
+        }
+
+    async def enable_mfa(self, user_id: str, code: str) -> bool:
+        """Confirms enrollment code against pending_mfa_secret and activates TOTP MFA."""
+        user = await users_repo.get(user_id)
+        if not user:
+            raise InvalidCredentialsError("User not found.")
+        pending_secret = user.get("pending_mfa_secret")
+        if not pending_secret:
+            raise InvalidCredentialsError("No pending MFA setup found. Start MFA setup first.")
+        if not verify_totp_code(str(pending_secret), code):
+            raise InvalidMfaCodeError("Invalid MFA verification code.")
+        await users_repo.update(
+            user_id,
+            {
+                "mfa_enabled": True,
+                "mfa_secret": pending_secret,
+                "pending_mfa_secret": None,
+            },
+        )
+        logger.info(f"[AuthService] TOTP MFA enabled for user {user_id}")
+        return True
+
+    async def disable_mfa(self, user_id: str, password: str, code: str) -> bool:
+        """Disables TOTP MFA after verifying both account password and active TOTP code."""
+        user = await users_repo.get(user_id)
+        if not user:
+            raise InvalidCredentialsError("User not found.")
+        if not verify_password(password, user.get("hashed_password", "")):
+            raise InvalidCredentialsError("Current password is invalid.")
+        if bool(user.get("mfa_enabled")) and user.get("mfa_secret"):
+            if not verify_totp_code(str(user["mfa_secret"]), code):
+                raise InvalidMfaCodeError("Invalid MFA verification code.")
+        await users_repo.update(
+            user_id,
+            {
+                "mfa_enabled": False,
+                "mfa_secret": None,
+                "pending_mfa_secret": None,
+            },
+        )
+        logger.info(f"[AuthService] TOTP MFA disabled for user {user_id}")
+        return True
 
     async def register_user(
         self,

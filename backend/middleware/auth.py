@@ -75,25 +75,40 @@ class AuthMiddleware(BaseHTTPMiddleware):
             return await call_next(request)
 
         if not auth_header:
-            # Anonymous request — let protected routes enforce auth via dependencies
-            request.state.user = None
-            return await call_next(request)
-
-        if not auth_header.startswith("Bearer "):
+            cookie_tok = request.cookies.get("netriq_access_token") if hasattr(request, "cookies") else None
+            if not cookie_tok:
+                # Anonymous request — let protected routes enforce auth via dependencies
+                request.state.user = None
+                return await call_next(request)
+            # Enforce basic CSRF origin check on unsafe cookie-authenticated requests
+            if request.method not in ("GET", "HEAD", "OPTIONS"):
+                origin = request.headers.get("Origin")
+                if origin:
+                    from backend.middleware.cors import get_allowed_origins
+                    host_hdr = request.headers.get("Host", "")
+                    allowed = set(get_allowed_origins())
+                    same_host = host_hdr and (origin.endswith(f"://{host_hdr}"))
+                    if origin not in allowed and not same_host:
+                        return JSONResponse(
+                            status_code=403,
+                            content={"error": "Forbidden", "message": "Cross-site cookie request blocked (CSRF protection)."},
+                        )
+            token = cookie_tok
+        elif not auth_header.startswith("Bearer "):
             # Malformed Authorization header
             return JSONResponse(
                 status_code=401,
                 headers={"WWW-Authenticate": "Bearer error=\"invalid_request\""},
                 content={"error": "InvalidTokenError", "message": "Authorization header must use Bearer scheme."}
             )
-
-        token = auth_header.split(" ", 1)[1].strip()
-        if not token:
-            return JSONResponse(
-                status_code=401,
-                headers={"WWW-Authenticate": "Bearer error=\"invalid_request\""},
-                content={"error": "InvalidTokenError", "message": "Bearer token is empty."}
-            )
+        else:
+            token = auth_header.split(" ", 1)[1].strip()
+            if not token:
+                return JSONResponse(
+                    status_code=401,
+                    headers={"WWW-Authenticate": "Bearer error=\"invalid_request\""},
+                    content={"error": "InvalidTokenError", "message": "Bearer token is empty."}
+                )
 
         try:
             payload = verify_token(token, expected_type="access")

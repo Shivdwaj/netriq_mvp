@@ -25,7 +25,7 @@ export const useWebSocket = (customPath = '/ws') => {
   }, []);
 
   useEffect(() => {
-    if (!isAuthenticated || !accessToken) {
+    if (!isAuthenticated) {
       if (wsRef.current) {
         wsRef.current.close();
       }
@@ -69,10 +69,11 @@ export const useWebSocket = (customPath = '/ws') => {
         console.log('[WebSocket] Connected. Sending auth handshake frame...');
         reconnectAttemptsRef.current = 0; // Reset backoff on successful connect
         ws.send(
-          JSON.stringify({
-            type: 'auth',
-            token: accessToken,
-          })
+          JSON.stringify(
+            accessToken
+              ? { type: 'auth', token: accessToken }
+              : { type: 'auth', use_cookie: true }
+          )
         );
         setConnectionStatus('connected');
       };

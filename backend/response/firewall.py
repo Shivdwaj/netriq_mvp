@@ -1,4 +1,7 @@
+import ipaddress
 import os
+import platform
+import subprocess
 from abc import ABC, abstractmethod
 import httpx
 from httpx import HTTPStatusError, RequestError
@@ -178,8 +181,80 @@ class NoOpFirewallAdapter(FirewallAdapter):
     async def is_ip_blocked(self, ip_address: str) -> Optional[bool]:
         return ip_address in self._blocked_ips
 
+class LocalHostFirewallAdapter(FirewallAdapter):
+    """
+    Host-OS firewall adapter using non-interactive system rules (`netsh advfirewall` on Windows,
+    `iptables` on Linux) gated by NETRIQ_ENABLE_HOST_FIREWALL=true and strict IP validation.
+    """
+
+    def __init__(self):
+        self._blocked_ips: set[str] = set()
+
+    @staticmethod
+    def _validate_target_ip(ip_address: str) -> str:
+        ip_obj = ipaddress.ip_address(str(ip_address).strip())
+        if ip_obj.is_loopback or ip_obj.is_unspecified or ip_obj.is_multicast:
+            raise FirewallApiError(f"Refusing to block protected/non-unicast IP: {ip_address}")
+        return str(ip_obj)
+
+    @staticmethod
+    def _is_enabled() -> bool:
+        return os.getenv("NETRIQ_ENABLE_HOST_FIREWALL", "false").strip().lower() in ("true", "1", "yes")
+
+    async def block_ip(self, ip_address: str, reason: str, idempotency_key: Optional[str] = None) -> bool:
+        clean_ip = self._validate_target_ip(ip_address)
+        if not self._is_enabled():
+            raise FirewallApiError("LocalHostFirewallAdapter requires NETRIQ_ENABLE_HOST_FIREWALL=true.")
+        rule_name = f"NetrIQ_Block_{clean_ip.replace(':', '_')}"
+        if platform.system().lower().startswith("win"):
+            cmd = [
+                "netsh", "advfirewall", "firewall", "add", "rule",
+                f"name={rule_name}", "dir=in", "action=block", f"remoteip={clean_ip}",
+            ]
+        else:
+            cmd = ["iptables", "-I", "INPUT", "-s", clean_ip, "-j", "DROP"]
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+        if res.returncode != 0:
+            raise FirewallApiError(f"Host firewall rule failed ({res.returncode}): {res.stderr.strip()}")
+        self._blocked_ips.add(clean_ip)
+        logger.warning(f"[HostFirewall] Blocked {clean_ip} locally (reason={reason}, idem={idempotency_key})")
+        return True
+
+    async def unblock_ip(self, ip_address: str) -> bool:
+        clean_ip = self._validate_target_ip(ip_address)
+        if not self._is_enabled():
+            raise FirewallApiError("LocalHostFirewallAdapter requires NETRIQ_ENABLE_HOST_FIREWALL=true.")
+        rule_name = f"NetrIQ_Block_{clean_ip.replace(':', '_')}"
+        if platform.system().lower().startswith("win"):
+            cmd = ["netsh", "advfirewall", "firewall", "delete", "rule", f"name={rule_name}"]
+        else:
+            cmd = ["iptables", "-D", "INPUT", "-s", clean_ip, "-j", "DROP"]
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+        if res.returncode != 0:
+            raise FirewallApiError(f"Host firewall unblock failed ({res.returncode}): {res.stderr.strip()}")
+        self._blocked_ips.discard(clean_ip)
+        return True
+
+    async def get_status(self) -> Dict[str, Any]:
+        return {
+            "status": "online" if self._is_enabled() else "disabled",
+            "mode": "host_firewall",
+            "blocked_ips": sorted(self._blocked_ips),
+        }
+
+    async def is_ip_blocked(self, ip_address: str) -> Optional[bool]:
+        try:
+            clean_ip = self._validate_target_ip(ip_address)
+        except Exception:
+            return None
+        return True if clean_ip in self._blocked_ips else None
+
+
 def get_firewall_adapter() -> FirewallAdapter:
     """Factory function to instantiate the correct adapter based on config."""
-    if get_firewall_adapter_type() == "generic_rest":
+    atype = get_firewall_adapter_type()
+    if atype == "generic_rest":
         return GenericRESTFirewallAdapter()
+    if atype == "host_firewall":
+        return LocalHostFirewallAdapter()
     return NoOpFirewallAdapter()

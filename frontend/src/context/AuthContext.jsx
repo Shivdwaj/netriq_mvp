@@ -29,54 +29,41 @@ export const AuthProvider = ({ children }) => {
       return [];
     }
   });
-  const [accessToken, setAccessTokenState] = useState(() => {
-    return (typeof window !== 'undefined' ? localStorage.getItem('netriq_access_token') : null);
-  });
-  const [isLoading, setIsLoading] = useState(() => {
-    const hasToken = typeof window !== 'undefined' && (localStorage.getItem('netriq_access_token') || localStorage.getItem('netriq_refresh_token'));
-    const hasUser = typeof window !== 'undefined' && localStorage.getItem('netriq_user');
-    return !(hasToken && hasUser);
-  });
+  const [accessToken, setAccessTokenState] = useState(null);
+  const [isLoading, setIsLoading] = useState(true);
+
+  const clearSession = useCallback(() => {
+    setUser(null);
+    setRole(null);
+    setCapabilities([]);
+    setAccessTokenState(null);
+    setAccessToken(null);
+    localStorage.removeItem('netriq_user');
+    localStorage.removeItem('netriq_access_token');
+    localStorage.removeItem('netriq_refresh_token');
+  }, []);
 
   const logout = useCallback(async () => {
     try {
       await authService.logout();
     } finally {
-      setUser(null);
-      setRole(null);
-      setCapabilities([]);
-      setAccessTokenState(null);
-      setAccessToken(null);
-      localStorage.removeItem('netriq_user');
-      localStorage.removeItem('netriq_access_token');
-      localStorage.removeItem('netriq_refresh_token');
+      clearSession();
     }
-  }, []);
+  }, [clearSession]);
 
   useEffect(() => {
     setUnauthenticatedHandler(() => {
-      logout();
+      clearSession();
     });
-  }, [logout]);
+  }, [clearSession]);
 
-  // Session Restore on Mount
+  // Session Restore on Mount via HttpOnly Cookie
   useEffect(() => {
     let isCancelled = false;
 
     const initAuth = async () => {
-      const existingToken = localStorage.getItem('netriq_access_token');
-      const refreshToken = localStorage.getItem('netriq_refresh_token');
-
-      if (!existingToken && !refreshToken) {
-        setIsLoading(false);
-        return;
-      }
-
       try {
-        if (existingToken) {
-          setAccessToken(existingToken);
-        }
-        // Validate / refresh user info
+        // Validate HttpOnly cookie session (api 401 interceptor transparently refreshes if needed)
         const userData = await authService.getCurrentUser();
         if (!isCancelled) {
           setUser(userData);
@@ -85,26 +72,7 @@ export const AuthProvider = ({ children }) => {
           localStorage.setItem('netriq_user', JSON.stringify(userData));
         }
       } catch (err) {
-        // If current token failed and refresh token is available, try refreshing
-        if (refreshToken) {
-          try {
-            const newToken = await authService.refresh();
-            if (!isCancelled) {
-              setAccessToken(newToken);
-              setAccessTokenState(newToken);
-              const userData = await authService.getCurrentUser();
-              setUser(userData);
-              setRole(userData.role?.toLowerCase() || 'viewer');
-              setCapabilities(userData.capabilities || []);
-              localStorage.setItem('netriq_user', JSON.stringify(userData));
-            }
-          } catch (refreshErr) {
-            console.warn('Session refresh failed:', refreshErr);
-            if (!isCancelled) await logout();
-          }
-        } else {
-          if (!isCancelled) await logout();
-        }
+        if (!isCancelled) clearSession();
       } finally {
         if (!isCancelled) {
           setIsLoading(false);
@@ -116,21 +84,24 @@ export const AuthProvider = ({ children }) => {
     return () => {
       isCancelled = true;
     };
-  }, [logout]);
+  }, [clearSession]);
 
-  const login = async (username, password) => {
-    const { access_token } = await authService.login(username, password);
-    setAccessToken(access_token);
-    setAccessTokenState(access_token);
-    
-    // Fetch authenticated profile from GET /auth/me
+  const refreshProfile = useCallback(async () => {
     const userData = await authService.getCurrentUser();
     setUser(userData);
-    const userRole = (userData.role || 'viewer').toLowerCase();
-    setRole(userRole);
+    setRole((userData.role || 'viewer').toLowerCase());
     setCapabilities(userData.capabilities || []);
     localStorage.setItem('netriq_user', JSON.stringify(userData));
     return userData;
+  }, []);
+
+  const login = async (username, password, mfaCode = undefined) => {
+    const { access_token } = await authService.login(username, password, mfaCode);
+    setAccessToken(access_token);
+    setAccessTokenState(access_token);
+
+    // Fetch authenticated profile from GET /auth/me
+    return await refreshProfile();
   };
 
   const hasCapability = useCallback(
@@ -147,10 +118,11 @@ export const AuthProvider = ({ children }) => {
     role,
     capabilities,
     accessToken,
-    isAuthenticated: !!user && !!accessToken,
+    isAuthenticated: !!user,
     isLoading,
     login,
     logout,
+    refreshProfile,
     hasCapability,
   };
 

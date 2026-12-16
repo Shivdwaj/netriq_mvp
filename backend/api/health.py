@@ -82,6 +82,7 @@ async def health_check():
             pass
 
     from backend.services.neon_service import neon_service
+    from backend.services.notification_service import notification_service
     from backend.self_defense.outbox_worker import arc_outbox_worker
     from backend.self_defense.pipeline_guard import pipeline_guard
     from backend.self_defense.watchdog import security_watchdog
@@ -214,6 +215,7 @@ async def health_check():
             "neon_realtime": "configured" if neon_cfg["realtime"]["configured"] else "unconfigured",
             "model_manager": "online" if models_ready else "initializing",
             "live_monitor": "running" if monitor_online else "stopped",
+            "alerting": notification_service.get_alerting_status(),
         },
         "host": host_info,
         "timestamp": time.time(),

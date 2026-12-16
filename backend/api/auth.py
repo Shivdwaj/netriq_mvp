@@ -7,9 +7,16 @@ from typing import Optional
 from pydantic import BaseModel
 from fastapi import APIRouter, Depends, Header, HTTPException, status, Request
 from fastapi.responses import JSONResponse
-from backend.schemas.auth import LoginRequest, RefreshRequest, RegisterRequest, TokenResponse
+from backend.schemas.auth import (
+    LoginRequest,
+    RefreshRequest,
+    RegisterRequest,
+    MfaVerifyRequest,
+    MfaDisableRequest,
+    TokenResponse,
+)
 from backend.schemas.response import MessageResponse
-from backend.auth.auth_service import AuthService
+from backend.auth.auth_service import AuthService, MfaRequiredError, InvalidMfaCodeError
 from backend.config.security import is_production_env
 from backend.database.collections import settings_repo, users_repo
 from backend.auth.roles import Capabilities, Role
@@ -34,6 +41,36 @@ logger = get_logger(__name__)
 router = APIRouter(prefix="/auth", tags=["auth"])
 auth_service = AuthService()
 _SETUP_LOCK = asyncio.Lock()
+
+
+def _set_auth_cookies(response: JSONResponse, access_token: str, refresh_token: str) -> None:
+    """Attaches HttpOnly SameSite=Lax authentication cookies alongside token responses."""
+    access_ttl = int(os.getenv("JWT_ACCESS_EXPIRY_MINUTES", "1440")) * 60
+    refresh_ttl = int(os.getenv("JWT_REFRESH_EXPIRY_DAYS", "7")) * 86400
+    secure_flag = is_production_env()
+    response.set_cookie(
+        key="netriq_access_token",
+        value=access_token,
+        max_age=access_ttl,
+        httponly=True,
+        samesite="lax",
+        secure=secure_flag,
+        path="/",
+    )
+    response.set_cookie(
+        key="netriq_refresh_token",
+        value=refresh_token,
+        max_age=refresh_ttl,
+        httponly=True,
+        samesite="lax",
+        secure=secure_flag,
+        path="/api/v1/auth",
+    )
+
+
+def _clear_auth_cookies(response: JSONResponse) -> None:
+    response.delete_cookie("netriq_access_token", path="/")
+    response.delete_cookie("netriq_refresh_token", path="/api/v1/auth")
 
 
 class InitialSetupRequest(BaseModel):
@@ -222,23 +259,36 @@ async def login(request: LoginRequest, req: Request):
         )
 
     try:
-        result = await auth_service.login(candidate_id, request.password)
-        return TokenResponse(**result)
+        result = await auth_service.login(candidate_id, request.password, mfa_code=request.mfa_code)
+        resp = JSONResponse(status_code=status.HTTP_200_OK, content=TokenResponse(**result).model_dump())
+        _set_auth_cookies(resp, result["access_token"], result["refresh_token"])
+        return resp
+    except (MfaRequiredError, InvalidMfaCodeError) as mfa_err:
+        return JSONResponse(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            headers={"X-MFA-Required": "true"},
+            content={"detail": str(mfa_err), "mfa_required": True},
+        )
     except InvalidCredentialsError as e:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(e))
     except AccountLockedError as e:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
 
 @router.post("/refresh", response_model=TokenResponse)
-async def refresh(request: RefreshRequest):
+async def refresh(req: Request, request: Optional[RefreshRequest] = None):
+    raw_refresh = (request.refresh_token if request else None) or req.cookies.get("netriq_refresh_token")
+    if not raw_refresh:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Refresh token required.")
     try:
-        result = await auth_service.refresh_token(request.refresh_token)
-        return TokenResponse(**result)
+        result = await auth_service.refresh_token(raw_refresh)
+        resp = JSONResponse(status_code=status.HTTP_200_OK, content=TokenResponse(**result).model_dump())
+        _set_auth_cookies(resp, result["access_token"], result["refresh_token"])
+        return resp
     except (TokenExpiredError, InvalidTokenError) as e:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(e))
 
 @router.post("/logout", response_model=MessageResponse)
-async def logout(request: Request, refresh_req: RefreshRequest):
+async def logout(request: Request, refresh_req: Optional[RefreshRequest] = None):
     user = getattr(request.state, "user", None)
     user_id = user.get("sub") if user else None
     
@@ -251,7 +301,12 @@ async def logout(request: Request, refresh_req: RefreshRequest):
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Global session revocation persistence failed; retry logout.",
         )
-    return MessageResponse(message="Logged out successfully.", success=True)
+    resp = JSONResponse(
+        status_code=status.HTTP_200_OK,
+        content=MessageResponse(message="Logged out successfully.", success=True).model_dump(),
+    )
+    _clear_auth_cookies(resp)
+    return resp
 
 @router.post("/register", response_model=MessageResponse, dependencies=[Depends(require_permission(Capabilities.MANAGE_USERS))])
 async def register(request: RegisterRequest, req: Request):
@@ -321,7 +376,8 @@ async def get_me(request: Request):
             "role": role_str,
             "tenant_id": user_doc.get("tenant_id", "default"),
             "capabilities": capabilities,
-            "is_active": user_doc.get("is_active", True)
+            "is_active": user_doc.get("is_active", True),
+            "mfa_enabled": bool(user_doc.get("mfa_enabled", False)),
         }
     except HTTPException:
         raise
@@ -330,3 +386,35 @@ async def get_me(request: Request):
     except Exception as e:
         logger.error(f"[get_me] Error: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail="Internal server error.")
+
+
+@router.post("/mfa/setup")
+async def setup_mfa(request: Request):
+    user = getattr(request.state, "user", None)
+    if not user or not user.get("sub"):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication required.")
+    return await auth_service.setup_mfa(str(user["sub"]))
+
+
+@router.post("/mfa/enable", response_model=MessageResponse)
+async def enable_mfa(payload: MfaVerifyRequest, request: Request):
+    user = getattr(request.state, "user", None)
+    if not user or not user.get("sub"):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication required.")
+    try:
+        await auth_service.enable_mfa(str(user["sub"]), payload.code)
+        return MessageResponse(message="Multi-factor authentication (TOTP) enabled.", success=True)
+    except InvalidCredentialsError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+
+
+@router.post("/mfa/disable", response_model=MessageResponse)
+async def disable_mfa(payload: MfaDisableRequest, request: Request):
+    user = getattr(request.state, "user", None)
+    if not user or not user.get("sub"):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication required.")
+    try:
+        await auth_service.disable_mfa(str(user["sub"]), payload.password, payload.code)
+        return MessageResponse(message="Multi-factor authentication (TOTP) disabled.", success=True)
+    except InvalidCredentialsError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
