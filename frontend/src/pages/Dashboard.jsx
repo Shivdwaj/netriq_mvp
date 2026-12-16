@@ -76,7 +76,7 @@ export const Dashboard = () => {
   // Recent Alerts list dynamically derived from real incidents & threat outliers
   const [recentAlerts, setRecentAlerts] = useState([]);
 
-  // Connect to live MongoDB backend & Network Telemetry
+  // Connect to live PostgreSQL backend & Network Telemetry
   useEffect(() => {
     let isMounted = true;
 

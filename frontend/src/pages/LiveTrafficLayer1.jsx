@@ -133,7 +133,7 @@ export const LiveTrafficLayer1 = () => {
     }
   }, [flows, devices, resolvedDns]);
 
-  // Search historical MongoDB logs on demand (e.g., when searching a friend's IP)
+  // Search historical telemetry logs on demand (e.g., when searching a friend's IP)
   const searchDatabaseHistory = async (queryTerm = searchQuery) => {
     if (!queryTerm || !queryTerm.trim()) return;
     try {
@@ -193,7 +193,7 @@ export const LiveTrafficLayer1 = () => {
     }
   };
 
-  // Load real logs from MongoDB and merge with active threat incidents for complete coverage
+  // Load real logs from PostgreSQL / ClickHouse and merge with active threat incidents for complete coverage
   const loadRealFlows = async () => {
     try {
       setLoading(true);
@@ -691,7 +691,7 @@ export const LiveTrafficLayer1 = () => {
               onClick={() => searchDatabaseHistory(searchQuery)}
               disabled={dbSearching}
               className="px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-blue-50 text-blue-700 hover:bg-blue-100 border border-blue-200 cursor-pointer disabled:opacity-50 whitespace-nowrap flex items-center gap-1"
-              title="Query MongoDB directly for historical flows matching this IP or keyword"
+              title="Query PostgreSQL / ClickHouse directly for historical flows matching this IP or keyword"
             >
               <Search className={`w-3 h-3 ${dbSearching ? 'animate-spin' : ''}`} />
               {dbSearching ? 'Searching...' : 'Search DB'}
@@ -1179,7 +1179,7 @@ export const LiveTrafficLayer1 = () => {
                       </div>
                       <div className="text-xs text-[#64748b] max-w-md">
                         {searchQuery
-                          ? 'The packet may have been captured earlier, or was excluded by active protocol/verdict filters. You can search MongoDB directly.'
+                          ? 'The packet may have been captured earlier, or was excluded by active protocol/verdict filters. You can search the database directly.'
                           : 'Reset filters to view all incoming network traffic.'}
                       </div>
 
@@ -1191,7 +1191,7 @@ export const LiveTrafficLayer1 = () => {
                             className="px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-blue-600 text-white hover:bg-blue-700 flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                           >
                             <Search className={`w-3.5 h-3.5 ${dbSearching ? 'animate-spin' : ''}`} />
-                            {dbSearching ? 'Searching Database...' : `Search MongoDB for "${searchQuery}"`}
+                            {dbSearching ? 'Searching Database...' : `Search Database for "${searchQuery}"`}
                           </button>
                         )}
                         <button

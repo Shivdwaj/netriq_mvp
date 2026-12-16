@@ -58,7 +58,7 @@ async def ingest_endpoint_telemetry(payload: EndpointTelemetryReq):
         raw_dict = payload.model_dump()
         mac = payload.mac.upper()
 
-        # 1. Update/Ensure device behavior baseline exists in MongoDB
+        # 1. Update/Ensure device behavior baseline exists in PostgreSQL
         profile = await behavior_engine.get_or_create_profile(
             ip=payload.ip,
             mac=mac,

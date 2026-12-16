@@ -49,7 +49,7 @@ export const ThreatDetection = () => {
   const [simulating, setSimulating] = useState(false);
   const [realEndpoints, setRealEndpoints] = useState([]);
 
-  // Load real incidents & threats from MongoDB and active Wi-Fi endpoints
+  // Load real incidents & threats from PostgreSQL and active Wi-Fi endpoints
   const loadThreats = async (silent = false) => {
     try {
       if (!silent) setLoading(true);
@@ -915,7 +915,7 @@ export const ThreatDetection = () => {
           {/* Quick Action Footer */}
           {activeThreat && (
             <div className="pt-4 border-t border-[#e2eaf4] mt-6 flex flex-wrap items-center justify-between gap-3">
-              <span className="text-[11px] text-[#687d9a]">Empirical verification stored in MongoDB Atlas audit ledger</span>
+              <span className="text-[11px] text-[#687d9a]">Empirical verification stored in Neon PostgreSQL audit ledger</span>
               <div className="flex items-center gap-2">
                 <button
                   onClick={() => handleExportJSON(activeThreat)}

@@ -145,7 +145,7 @@ async def run_simulation():
     # Allow async correlation to process
     await asyncio.sleep(1.0)
 
-    # Check generated incident in MongoDB
+    # Check generated incident in persistent store
     tracker = correlation_engine._trackers.get(ATTACKER_IP)
     assert tracker and tracker.active_incident_id, "Correlator did not generate an incident"
 

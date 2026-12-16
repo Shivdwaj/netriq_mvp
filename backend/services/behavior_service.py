@@ -163,7 +163,7 @@ class BehaviorEngine:
         dst_port: int,
         violations: List[str]
     ) -> Dict[str, Any]:
-        """Logs deviation in MongoDB and broadcasts an instant action alert to the Admin."""
+        """Logs deviation in PostgreSQL and broadcasts an instant action alert to the Admin."""
         now_ts = time.time()
         throttle_key = f"{mac}:{violations[0]}"
         last_alert = self._last_alert_time.get(throttle_key, 0)
@@ -186,7 +186,7 @@ class BehaviorEngine:
             "severity": "CRITICAL" if any("lateral" in v.lower() for v in violations) else "HIGH",
         }
 
-        # 1. Update MongoDB with sliding capped window
+        # 1. Update PostgreSQL with sliding capped window
         await device_behaviors_repo.log_violation(
             mac=mac,
             violation=violation_doc,
@@ -212,7 +212,7 @@ class BehaviorEngine:
             "quarantine_ready": True
         }
 
-        # 3. Create SOC Incident in MongoDB
+        # 3. Create SOC Incident in PostgreSQL
         incident_doc = {
             "timestamp": now_ts,
             "created_at": now_ts,

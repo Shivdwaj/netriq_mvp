@@ -342,7 +342,7 @@ class CorrelationEngine:
 
     async def _restore_active_incident(self, tracker: DeviceActivityTracker, key: str, tenant_id: Optional[str] = None):
         """
-        Restores active incident association from MongoDB after a backend restart.
+        Restores active incident association from PostgreSQL after a backend restart.
         Prevents fragmentation / duplicate incident creation for ongoing attacks.
         """
         try:

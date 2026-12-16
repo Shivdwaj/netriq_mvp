@@ -377,7 +377,7 @@ class PipelineIntegrityGuard:
             }
         )
 
-        # In MongoDB or our InMemoryCollection, matched_count == 0 means another concurrent worker
+        # In repository update or our InMemoryCollection, matched_count == 0 means another concurrent worker
         # beat us to advancing the sequence!
         if update_result.matched_count == 0:
             logger.warning(f"[PipelineGuard] Concurrent race detected: atomic CAS failed for sequence={sequence} on {composite_key}")

@@ -980,7 +980,7 @@ export const IncidentDetailDrawer = ({
                         Associated Network Traffic Flows for {srcIp}
                       </h3>
                       <p className="text-[11px] text-[#d4bfb0] font-sans mt-0.5">
-                        Historical packet flows evaluated by detection pipeline stored in MongoDB
+                        Historical packet flows evaluated by detection pipeline stored in PostgreSQL & ClickHouse
                       </p>
                     </div>
                     <span className="text-xs font-mono text-[#d4bfb0] bg-[#3b2a27] px-2 py-1 rounded border border-[#6b4c45]">

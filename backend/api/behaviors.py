@@ -157,7 +157,7 @@ async def receive_agent_heartbeat(payload: AgentHeartbeatReq):
     """
     try:
         mac = payload.mac.upper()
-        # 1. Update/Ensure base profile exists in MongoDB with live agent data
+        # 1. Update/Ensure base profile exists in PostgreSQL with live agent data
         profile = await behavior_engine.get_or_create_profile(
             ip=payload.ip,
             mac=mac,

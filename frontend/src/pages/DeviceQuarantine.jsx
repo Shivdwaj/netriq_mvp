@@ -29,7 +29,7 @@ export const DeviceQuarantine = () => {
   const [devices, setDevices] = useState([]);
   const [auditLog, setAuditLog] = useState([]);
 
-  // Fetch real quarantine candidates and incident logs from MongoDB
+  // Fetch real quarantine candidates and incident logs from PostgreSQL
   const loadData = async () => {
     try {
       setLoading(true);
@@ -41,7 +41,7 @@ export const DeviceQuarantine = () => {
       const candidateMap = {};
       const realLogs = [];
 
-      // Ingest real MongoDB incidents
+      // Ingest real PostgreSQL incidents
       if (Array.isArray(incidents)) {
         incidents.forEach((inc, idx) => {
           const asset = inc.src_ip || (inc.affected_assets && inc.affected_assets[0]);
@@ -73,7 +73,7 @@ export const DeviceQuarantine = () => {
         });
       }
 
-      // Ingest real MongoDB threats
+      // Ingest real PostgreSQL threats
       if (Array.isArray(threats)) {
         threats.forEach((thr, idx) => {
           const ip = thr.src_ip;
@@ -147,7 +147,7 @@ export const DeviceQuarantine = () => {
             deviceName: device.hostname,
             action: 'DEVICE_QUARANTINED',
             operator: 'SOC Analyst (Shivdwaj)',
-            enforcement: 'VLAN-99 Dynamic Isolation Enforced in MongoDB',
+            enforcement: 'VLAN-99 Dynamic Isolation Enforced in PostgreSQL',
           },
           ...prev,
         ]);

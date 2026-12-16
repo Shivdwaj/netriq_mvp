@@ -155,7 +155,7 @@ class MonitorService:
         """
         Core pipeline loop: dequeues packets (non-blocking via asyncio.sleep),
         builds flows, extracts features, calls the AI predictor, and routes results
-        to ResponseEngine, MongoDB, and WebSocket clients.
+        to ResponseEngine, PostgreSQL/ClickHouse, and WebSocket clients.
         """
         from backend.ai.contracts import RiskCategory, Action
         from backend.database.collections import threats_repo
@@ -295,7 +295,7 @@ class MonitorService:
                         except RuntimeError:
                             pass
 
-                    # 3. Persist to MongoDB threats collection
+                    # 3. Persist to threats repository (PostgreSQL / ClickHouse)
                     threat_record = {
                         "timestamp": getattr(flow, 'last_time', 0.0),
                         "src_ip": src_ip,

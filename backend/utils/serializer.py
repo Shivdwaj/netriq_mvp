@@ -5,7 +5,7 @@ from bson import ObjectId
 
 class CustomJSONEncoder(json.JSONEncoder):
     """
-    Custom JSON encoder to seamlessly handle complex types returned from MongoDB 
+    Custom JSON encoder to seamlessly handle complex types returned from database records 
     and Python Domain models, ensuring API serialization works universally.
     """
     def default(self, o):

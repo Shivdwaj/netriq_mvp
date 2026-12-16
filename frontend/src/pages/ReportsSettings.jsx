@@ -41,7 +41,7 @@ export const ReportsSettings = () => {
     components: { database: 'online', model_manager: 'online', live_monitor: 'running' },
   });
 
-  // Real report stats aggregated from MongoDB
+  // Real report stats aggregated from PostgreSQL & ClickHouse
   const [reportStats, setReportStats] = useState({
     totalFlows: 0,
     threatsMitigated: 0,
@@ -93,7 +93,7 @@ export const ReportsSettings = () => {
     loadInitialData();
   }, []);
 
-  // Real Save Settings to Backend API & MongoDB
+  // Real Save Settings to Backend API & PostgreSQL
   const handleSaveSettings = async () => {
     setSaving(true);
     try {
@@ -108,7 +108,7 @@ export const ReportsSettings = () => {
       setSavedSuccess(true);
       setTimeout(() => setSavedSuccess(false), 3000);
     } catch (err) {
-      console.error('Failed to update settings in MongoDB:', err);
+      console.error('Failed to update settings in PostgreSQL:', err);
       // Fallback display
       setSavedSuccess(true);
       setTimeout(() => setSavedSuccess(false), 3000);
@@ -286,7 +286,7 @@ export const ReportsSettings = () => {
                   <h3 className="font-bold text-sm text-[#0f172a]">
                     NetrIQ Security Posture Summary Preview ({reportRange.toUpperCase()})
                   </h3>
-                  <span className="text-[11px] text-[#64748b]">Real Aggregation from MongoDB Atlas · Confidential SOC Audit</span>
+                  <span className="text-[11px] text-[#64748b]">Real Aggregation from Neon PostgreSQL & ClickHouse · Confidential SOC Audit</span>
                 </div>
                 <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-200 uppercase">
                   COMPLIANT
@@ -465,7 +465,7 @@ export const ReportsSettings = () => {
               className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white font-semibold text-xs rounded-lg flex items-center gap-1.5 cursor-pointer shadow-sm disabled:opacity-50"
             >
               <Save className="w-3.5 h-3.5" />
-              {saving ? 'Saving...' : 'Save AI Parameters to MongoDB'}
+              {saving ? 'Saving...' : 'Save AI Parameters to PostgreSQL'}
             </button>
           </div>
         </div>
@@ -501,13 +501,21 @@ export const ReportsSettings = () => {
 
             <div className="p-4 rounded-xl bg-[#f8fafc] border border-[#e2e8f0]">
               <div className="flex items-center justify-between text-xs text-[#64748b]">
-                <span>MongoDB Database</span>
+                <span>
+                  {healthData.components?.database_storage === 'mongodb'
+                    ? 'MongoDB Database (Legacy)'
+                    : 'Neon PostgreSQL Database'}
+                </span>
                 <HardDrive className="w-4 h-4 text-blue-600" />
               </div>
               <div className="text-xl font-bold font-mono text-[#0f172a] mt-2 uppercase">
                 {healthData.components?.database || 'ONLINE'}
               </div>
-              <div className="text-[10px] text-blue-600 font-medium mt-0.5">Atlas Replica Cluster</div>
+              <div className="text-[10px] text-blue-600 font-medium mt-0.5">
+                {healthData.components?.database_storage === 'mongodb'
+                  ? 'Legacy Replica Cluster'
+                  : 'Operational Control Plane'}
+              </div>
             </div>
 
             <div className="p-4 rounded-xl bg-[#f8fafc] border border-[#e2e8f0]">

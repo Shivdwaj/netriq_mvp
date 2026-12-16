@@ -77,7 +77,7 @@ export const Analytics = () => {
         </div>
       )}
 
-      {/* KPI Row (All live calculated metrics from MongoDB) */}
+      {/* KPI Row (All live calculated metrics from PostgreSQL & ClickHouse) */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
         {/* TOTAL FLOWS */}
         <Card className="bg-[#19242E] border border-[#2A3944] text-[#E7ECEF] shadow-none rounded-lg">

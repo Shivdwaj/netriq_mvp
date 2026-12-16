@@ -382,7 +382,7 @@ export const InternalNetworkLayer2 = () => {
     return { nodes: realNodes, edges: realEdges };
   };
 
-  // Load real telemetry devices from Host OS & MongoDB
+  // Load real telemetry devices from Host OS & PostgreSQL
   const loadTopologyData = async (mode = viewMode, isSilent = false, forceReset = false) => {
     try {
       if (!isSilent) setLoading(true);

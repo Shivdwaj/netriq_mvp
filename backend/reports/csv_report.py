@@ -7,7 +7,7 @@ from backend.reports.templates import get_template
 async def stream_csv_report(role: Role, data_cursor: AsyncGenerator[Dict[str, Any], None]) -> AsyncGenerator[str, None]:
     """
     Implements streaming export for large datasets.
-    Accepts an async generator of records (e.g. from MongoDB cursor) and yields CSV row strings.
+    Accepts an async generator of records (e.g. from database query cursor) and yields CSV row strings.
     This entirely avoids loading millions of records into memory at once.
     """
     template = get_template(role)

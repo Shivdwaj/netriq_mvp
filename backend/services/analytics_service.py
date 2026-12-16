@@ -16,7 +16,7 @@ class AnalyticsService:
         self._cache.clear()
 
     async def get_kpis(self, role: Role, tenant_id: Optional[str] = None) -> Dict[str, Any]:
-        """Calculates real-time KPIs dynamically from live MongoDB collections with tenant isolation."""
+        """Calculates real-time KPIs dynamically from live PostgreSQL & ClickHouse stores with tenant isolation."""
         now = time.time()
         tid = tenant_id or "global"
         cache_key = f"kpis:{tid}"

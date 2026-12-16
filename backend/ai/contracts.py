@@ -78,14 +78,14 @@ class ExplanationResult(BaseModel):
 
 class PredictionRecord(BaseModel):
     """
-    Persisted record stored in the 'predictions' MongoDB collection at prediction time.
+    Persisted record stored in the 'predictions' repository at prediction time.
     Enables lazy/on-demand explanation without re-running full inference.
 
     DATA RETENTION NOTE: raw_features contains 71 network flow statistics that may include
     implicit src/dst IP-derived metrics. Review data retention and anonymisation policy before
     enabling long-term storage in production. Acceptable for prototype/demo environments.
     """
-    id: Optional[str] = Field(default=None, description="MongoDB ObjectId as string")
+    id: Optional[str] = Field(default=None, description="Database record ID as string")
     raw_features: Dict[str, Any] = Field(description="71-feature dict from FeatureExtractor")
     fusion_source: Literal["supervised", "unsupervised", "agreement"] = Field(description="Fusion source from FusedPredictionResult")
     model_used: str = Field(description="Model that produced the supervised result")

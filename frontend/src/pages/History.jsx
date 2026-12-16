@@ -133,7 +133,7 @@ export const History = () => {
           </div>
           <div>
             <h1 className="text-lg font-semibold text-[#E7ECEF] font-sans">Traffic History</h1>
-            <p className="text-xs text-[#9AA8B2] font-sans">Historical audit trail of evaluated packet flows stored in MongoDB</p>
+            <p className="text-xs text-[#9AA8B2] font-sans">Historical audit trail of evaluated packet flows stored in Neon PostgreSQL & ClickHouse</p>
           </div>
         </div>
 

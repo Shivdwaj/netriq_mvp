@@ -87,7 +87,7 @@ export const Terms = () => {
             <h2>4. Continuous Audit Trails &amp; Database Backups</h2>
           </div>
           <p className="text-xs text-slate-300 leading-relaxed">
-            Incident records, analyst actions, and response engine executions are cryptographically logged in real time. Historical threat telemetry is backed up on dedicated MongoDB Atlas clusters to ensure high availability and disaster recovery compliance.
+            Incident records, analyst actions, and response engine executions are cryptographically logged in real time. Historical threat telemetry is backed up on Neon PostgreSQL, ClickHouse analytics, and MinIO S3 evidence storage to ensure high availability and disaster recovery compliance.
           </p>
         </div>
       </main>

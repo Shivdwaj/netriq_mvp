@@ -63,7 +63,7 @@ class PredictService:
         Wraps the AI engine for manual or batch inference testing.
         Defense in depth: only admins or analysts should test models manually.
 
-        Now also persists a PredictionRecord to MongoDB for on-demand explainability.
+        Now also persists a PredictionRecord to PostgreSQL for on-demand explainability.
         Returns (PredictionResult, Decision, prediction_id).
         """
         if role == Role.VIEWER:
@@ -217,7 +217,7 @@ class PredictService:
     async def explain_prediction(self, prediction_id: str) -> ExplanationResult:
         """
         On-demand explainability for a stored prediction.
-        Retrieves raw features from MongoDB and runs ExplainabilityEngine.explain().
+        Retrieves raw features from PostgreSQL and runs ExplainabilityEngine.explain().
 
         This is deliberately NOT on the prediction hot path (latency unconstrained).
         The ≤15ms prediction budget is unaffected.
