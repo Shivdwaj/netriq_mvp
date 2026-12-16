@@ -1,7 +1,8 @@
+import asyncio
 import time
 import uuid
 import collections
-from typing import Dict, List, Any, Optional, Set, Tuple
+from typing import Awaitable, Callable, Dict, List, Any, Optional, Set, Tuple
 
 from backend.utils.logger import get_logger
 from backend.pipeline.schemas import NormalizedSecurityEvent, EventType
@@ -85,6 +86,7 @@ class MultiTenantTrackerMap(dict):
 
 
 _CORR_CLAIM_LEASE_SECONDS = 30.0
+_CORR_CLAIM_RENEW_INTERVAL_SECONDS = 10.0
 _CORR_COMPLETED_TIMESTAMP = 9999999999.0
 
 
@@ -165,8 +167,98 @@ class CorrelationEngine:
                     return True, claim_token
                 return False, None
 
-    async def _complete_event_claim(self, event: NormalizedSecurityEvent, claim_token: Optional[str]) -> None:
-        """Marks an active PostgreSQL claim permanently completed; raises on persistence failure."""
+    async def _renew_claim_loop(
+        self,
+        claim_key: str,
+        claim_token: str,
+        stop_evt: asyncio.Event,
+        lost_evt: asyncio.Event,
+    ) -> None:
+        """Periodically extends an active correlation claim lease until completed or stopped."""
+        from backend.database.postgres.connection import PostgresManager
+
+        while not stop_evt.is_set():
+            interval = min(_CORR_CLAIM_RENEW_INTERVAL_SECONDS, max(0.02, _CORR_CLAIM_LEASE_SECONDS / 3.0))
+            try:
+                await asyncio.wait_for(stop_evt.wait(), timeout=interval)
+                return
+            except asyncio.TimeoutError:
+                pass
+
+            if stop_evt.is_set() or not PostgresManager.is_connected():
+                return
+
+            try:
+                from sqlalchemy import update
+                from backend.database.postgres.models import IdempotencyRecordModel
+
+                now = time.time()
+                async with PostgresManager.session() as sess:
+                    res = await sess.execute(
+                        update(IdempotencyRecordModel)
+                        .where(
+                            IdempotencyRecordModel.key == claim_key,
+                            IdempotencyRecordModel.id == claim_token,
+                            IdempotencyRecordModel.timestamp < _CORR_COMPLETED_TIMESTAMP,
+                        )
+                        .values(timestamp=now + _CORR_CLAIM_LEASE_SECONDS)
+                    )
+                    await sess.commit()
+                    if (res.rowcount or 0) != 1:
+                        logger.warning(f"[CorrelationEngine] Lease renewal lost claim ownership for {claim_key}.")
+                        lost_evt.set()
+                        return
+            except asyncio.CancelledError:
+                raise
+            except Exception as renew_err:
+                logger.warning(f"[CorrelationEngine] Claim lease renewal error for {claim_key}: {renew_err}")
+
+    async def _assert_claim_still_owned(
+        self,
+        event: NormalizedSecurityEvent,
+        claim_token: Optional[str],
+        lost_evt: Optional[asyncio.Event] = None,
+    ) -> None:
+        """Fences processing against split-brain by confirming active claim token ownership before side effects."""
+        if lost_evt is not None and lost_evt.is_set():
+            raise RuntimeError(f"Correlation claim ownership lost for event {getattr(event, 'event_id', '?')}")
+        if not claim_token:
+            return
+        eid = getattr(event, "event_id", None)
+        if not eid:
+            return
+        from backend.database.postgres.connection import PostgresManager
+
+        if not PostgresManager.is_connected():
+            return
+
+        tid = getattr(event, "tenant_id", None) or "default"
+        claim_key = f"corr:evt:{tid}:{eid}"
+        from sqlalchemy import select
+        from backend.database.postgres.models import IdempotencyRecordModel
+
+        async with PostgresManager.session() as sess:
+            row = (
+                await sess.execute(
+                    select(IdempotencyRecordModel.id, IdempotencyRecordModel.timestamp).where(
+                        IdempotencyRecordModel.key == claim_key
+                    )
+                )
+            ).first()
+        if row is None or row[0] != claim_token or float(row[1]) >= _CORR_COMPLETED_TIMESTAMP:
+            if lost_evt is not None:
+                lost_evt.set()
+            raise RuntimeError(f"Correlation claim ownership lost before side effects for {claim_key}")
+
+    async def _complete_event_claim(
+        self,
+        event: NormalizedSecurityEvent,
+        claim_token: Optional[str],
+        lost_evt: Optional[asyncio.Event] = None,
+    ) -> None:
+        """Marks an active PostgreSQL claim permanently completed only if ownership is intact."""
+        if lost_evt is not None and lost_evt.is_set():
+            raise RuntimeError(f"Refusing to complete lost correlation claim for event {getattr(event, 'event_id', '?')}")
         eid = getattr(event, "event_id", None)
         if not eid:
             return
@@ -184,11 +276,14 @@ class CorrelationEngine:
                     .where(
                         IdempotencyRecordModel.key == f"corr:evt:{cache_key}",
                         IdempotencyRecordModel.id == claim_token,
+                        IdempotencyRecordModel.timestamp < _CORR_COMPLETED_TIMESTAMP,
                     )
                     .values(timestamp=_CORR_COMPLETED_TIMESTAMP)
                 )
                 await sess.commit()
                 if (res.rowcount or 0) != 1:
+                    if lost_evt is not None:
+                        lost_evt.set()
                     raise RuntimeError(f"Failed to finalize durable correlation claim for {cache_key}")
 
         self._processed_event_ids[cache_key] = time.time()
@@ -271,7 +366,13 @@ class CorrelationEngine:
         except Exception as e:
             logger.debug(f"[CorrelationEngine] Could not restore active incident for {key}: {e}")
 
-    async def process_detection(self, finding: Any, event: NormalizedSecurityEvent):
+    async def process_detection(
+        self,
+        finding: Any,
+        event: NormalizedSecurityEvent,
+        *,
+        claim_guard: Optional[Callable[[], Awaitable[None]]] = None,
+    ):
         """
         Ingests a high-fidelity DetectionFinding from Layer 3 (Signature, Rule, or Behaviour Engine)
         and correlates it into the device's attack timeline.
@@ -313,14 +414,17 @@ class CorrelationEngine:
 
             tracker.events.append(evidence_item)
             tracker.prune(now)
-            await self._evaluate_and_synthesize_incident(tracker, event)
+            await self._evaluate_and_synthesize_incident(tracker, event, claim_guard=claim_guard)
         except Exception as e:
             logger.error(f"[CorrelationEngine] Error processing detection finding: {e}", exc_info=True)
 
     async def process_event(self, event: NormalizedSecurityEvent):
-        """Asynchronous callback subscribed to the SecurityEventBus (atomic cross-worker claim)."""
+        """Asynchronous callback subscribed to the SecurityEventBus (atomic leased claim with renewal)."""
         claim_token: Optional[str] = None
         claimed = False
+        stop_evt: Optional[asyncio.Event] = None
+        lost_evt: Optional[asyncio.Event] = None
+        renew_task: Optional[asyncio.Task] = None
         try:
             device_key = (event.device.ip if event.device else None) or event.source_ip or "unknown"
             if device_key == "unknown" or device_key == "127.0.0.1":
@@ -330,17 +434,32 @@ class CorrelationEngine:
             if not claimed:
                 return
 
+            from backend.database.postgres.connection import PostgresManager
+            if claim_token and PostgresManager.is_connected() and getattr(event, "event_id", None):
+                tid = getattr(event, "tenant_id", None) or "default"
+                claim_key = f"corr:evt:{tid}:{event.event_id}"
+                stop_evt = asyncio.Event()
+                lost_evt = asyncio.Event()
+                renew_task = asyncio.create_task(
+                    self._renew_claim_loop(claim_key, claim_token, stop_evt, lost_evt)
+                )
+
+            async def _claim_guard() -> None:
+                await self._assert_claim_still_owned(event, claim_token, lost_evt)
+
             # 0. Dispatch to Layer 3 Detection Engines (Signature, Rule, Behaviour)
             try:
                 from backend.detection import detection_manager
                 findings = detection_manager.evaluate(event)
                 if findings:
                     for finding in findings:
-                        await self.process_detection(finding, event)
-                    await self._complete_event_claim(event, claim_token)
+                        await self.process_detection(finding, event, claim_guard=_claim_guard)
+                    await self._complete_event_claim(event, claim_token, lost_evt=lost_evt)
                     # Handled with high fidelity by Layer 3 detection engines; skip redundant raw flow duplication
                     return
             except Exception as det_err:
+                if lost_evt is not None and lost_evt.is_set():
+                    raise
                 logger.debug(f"[CorrelationEngine] Layer 3 detection evaluation error: {det_err}")
 
             now = time.time()
@@ -425,15 +544,27 @@ class CorrelationEngine:
                 tracker.events.append(evidence_item)
                 tracker.prune(now)
                 # Step 4, 5, 6, 7: Correlate, Attack Chain, Severity, and Investigation Steps
-                await self._evaluate_and_synthesize_incident(tracker, event)
-            await self._complete_event_claim(event, claim_token)
+                await self._evaluate_and_synthesize_incident(tracker, event, claim_guard=_claim_guard)
+            await self._complete_event_claim(event, claim_token, lost_evt=lost_evt)
 
         except Exception as e:
             if claimed and claim_token:
                 await self._release_event_claim(event, claim_token)
             logger.error(f"[CorrelationEngine] Error in correlation pipeline: {e}", exc_info=True)
+        finally:
+            if stop_evt is not None:
+                stop_evt.set()
+            if renew_task is not None and not renew_task.done():
+                renew_task.cancel()
+                await asyncio.gather(renew_task, return_exceptions=True)
 
-    async def _evaluate_and_synthesize_incident(self, tracker: DeviceActivityTracker, latest_event: NormalizedSecurityEvent):
+    async def _evaluate_and_synthesize_incident(
+        self,
+        tracker: DeviceActivityTracker,
+        latest_event: NormalizedSecurityEvent,
+        *,
+        claim_guard: Optional[Callable[[], Awaitable[None]]] = None,
+    ):
         """
         Executes the 6-Stage Intelligence Pipeline on the correlated tracker:
         1. Context enrichment (asset topology & Threat Intel)
@@ -535,7 +666,8 @@ class CorrelationEngine:
             description=explanation.executive_summary,
             why_connected=explanation.why_connected,
             risk_reasoning=explanation.risk_reasoning,
-            active_signals=[s.model_dump() for s in risk.active_signals]
+            active_signals=[s.model_dump() for s in risk.active_signals],
+            claim_guard=claim_guard,
         )
 
     async def _upsert_incident(
@@ -552,9 +684,13 @@ class CorrelationEngine:
         description: Optional[str] = None,
         why_connected: Optional[str] = None,
         risk_reasoning: Optional[str] = None,
-        active_signals: Optional[List[Dict[str, Any]]] = None
+        active_signals: Optional[List[Dict[str, Any]]] = None,
+        claim_guard: Optional[Callable[[], Awaitable[None]]] = None,
     ):
-        """Persists or updates an active Incident with full intelligence context in MongoDB."""
+        """Persists or updates an active Incident with full intelligence context."""
+        if claim_guard is not None:
+            await claim_guard()
+
         now = time.time()
         device = event.device
         target_ip = (device.ip if device else None) or event.source_ip or tracker.key
@@ -597,6 +733,8 @@ class CorrelationEngine:
                 pass
 
         # Create New Incident
+        if claim_guard is not None:
+            await claim_guard()
         incident_doc = {
             "tenant_id": event.tenant_id or "default",
             "status": "new",
@@ -649,7 +787,11 @@ class CorrelationEngine:
                         pass
 
             # Realtime broadcast to SOC Analyst Dashboard via WebSocket
+            if claim_guard is not None:
+                await claim_guard()
             await notification_service.notify_new_incident(incident_doc)
+        except RuntimeError:
+            raise
         except Exception as e:
             logger.error(f"[CorrelationEngine] Failed to persist incident: {e}", exc_info=True)
 

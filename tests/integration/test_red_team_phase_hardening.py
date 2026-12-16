@@ -959,12 +959,56 @@ async def test_sensor_trust_reset_persistence_failure_raises_and_retries(tmp_pat
         assert rec_exc.value.status_code == 503
         assert ("tenant-rst", "sen-rst-01") not in ste._trust_cache
 
-        # Crucial: failed trust reset MUST roll back DB sensor activation to quarantined/inactive
+        # Crucial: failed trust reset MUST roll back ALL DB fields modified during Step 5 (including None api_key_hash)
         sensor_after_rb = (await sensors_repo.list({"sensor_id": "sen-rst-01", "tenant_id": "tenant-rst"}, limit=1))[0]
         assert sensor_after_rb["status"] == "quarantined"
         assert sensor_after_rb["is_active"] is False
+        assert sensor_after_rb.get("api_key_hash") is None
+        assert sensor_after_rb.get("recovered_at") is None
+        assert sensor_after_rb.get("recovered_by") is None
+        assert sensor_after_rb.get("recovery_notes") is None
         audits = await audit_logs_repo.list({"tenant_id": "tenant-rst", "resource_id": "sen-rst-01"}, limit=20)
         assert any(a.get("action") == "CONTAINMENT_RECOVERY_ROLLED_BACK" and a.get("status") == "COMPENSATED" for a in audits)
+
+        # Snapshot fail-closed check: DB read error BEFORE reactivation aborts with 503 and does NOT activate sensor
+        async def _list_boom(*_a, **_kw):
+            raise RuntimeError("Sensors read outage")
+
+        monkeypatch.setattr(sensors_repo, "list", _list_boom)
+        with pytest.raises(RecoveryError) as snap_err_exc:
+            await recovery_mgr.restore_sensor(
+                RecoveryRequest(
+                    sensor_id="sen-rst-01",
+                    tenant_id="tenant-rst",
+                    approver_id="admin-2",
+                    requester_id="admin-1",
+                    new_api_key_hash="newhash-snap",
+                    validation_notes="snapshot read fail",
+                )
+            )
+        assert snap_err_exc.value.status_code == 503
+        sensors_repo.__dict__.pop("list", None)
+
+        # Also test missing sensor record aborts fail-closed with 503
+        monkeypatch.setattr(sensors_repo, "list", AsyncMock(return_value=[]))
+        with pytest.raises(RecoveryError) as snap_empty_exc:
+            await recovery_mgr.restore_sensor(
+                RecoveryRequest(
+                    sensor_id="sen-rst-01",
+                    tenant_id="tenant-rst",
+                    approver_id="admin-2",
+                    requester_id="admin-1",
+                    new_api_key_hash="newhash-empty",
+                    validation_notes="snapshot missing",
+                )
+            )
+        assert snap_empty_exc.value.status_code == 503
+        sensors_repo.__dict__.pop("list", None)
+
+        # Restore sensor state after snapshot check and verify sensor stayed untouched (quarantined)
+        s_untouched = (await sensors_repo.list({"sensor_id": "sen-rst-01", "tenant_id": "tenant-rst"}, limit=1))[0]
+        assert s_untouched["status"] == "quarantined"
+        assert s_untouched["is_active"] is False
 
         # Also test rollback verification failure raises critical error
         orig_update_fields = sensors_repo.update_sensor_fields
@@ -995,6 +1039,7 @@ async def test_sensor_trust_reset_persistence_failure_raises_and_retries(tmp_pat
         assert any(a.get("action") == "CONTAINMENT_RECOVERY_ROLLBACK_FAILED" for a in audits_after)
     finally:
         monkeypatch.undo()
+        sensors_repo.__dict__.pop("list", None)
         sensors_repo.__dict__.pop("upsert_trust_state", None)
         sensors_repo.__dict__.pop("update_sensor_fields", None)
 
@@ -1102,6 +1147,126 @@ async def test_jti_revocation_partial_and_total_store_outages_and_recovery(tmp_p
         RedisManager.client = orig_client
         RedisManager._enabled = orig_enabled
         await PostgresManager.close()
+
+
+@pytest.mark.asyncio
+async def test_correlation_claim_lease_renewal_and_ownership_fencing(tmp_path: Path, monkeypatch):
+    from sqlalchemy import update
+    from backend.pipeline.schemas import NormalizedSecurityEvent
+    from backend.services import correlation_service as corr_mod
+    from backend.services.correlation_service import CorrelationEngine
+    from backend.database.collections import incidents_repo
+    from backend.database.postgres.models import IdempotencyRecordModel
+
+    db_file = tmp_path / "corr_lease_renew.db"
+    await PostgresManager.close()
+    await PostgresManager.connect(f"sqlite+aiosqlite:///{db_file.as_posix()}")
+    await PostgresManager.create_all_tables()
+    monkeypatch.setenv("ENVIRONMENT", "development")
+
+    # Configure short 0.25s claim lease with ~0.06s renewal interval, then hold Worker A for 0.60s (> 2x lease)
+    monkeypatch.setattr(corr_mod, "_CORR_CLAIM_LEASE_SECONDS", 0.25)
+    monkeypatch.setattr(corr_mod, "_CORR_CLAIM_RENEW_INTERVAL_SECONDS", 0.06)
+
+    worker_a = CorrelationEngine()
+    worker_b = CorrelationEngine()
+
+    ev_seed = NormalizedSecurityEvent(
+        event_id="evt-renew-seed",
+        tenant_id="tenant-renew",
+        sensor_id="sen-1",
+        source_ip="10.99.0.5",
+        destination_ip="10.99.0.10",
+        destination_port=445,
+        protocol="TCP",
+        event_type="connection",
+        detection_source="zeek",
+        severity="HIGH",
+    )
+    await worker_a.process_event(ev_seed)
+
+    ev_slow = NormalizedSecurityEvent(
+        event_id="evt-renew-slow",
+        tenant_id="tenant-renew",
+        sensor_id="sen-1",
+        source_ip="10.99.0.5",
+        destination_ip="10.99.0.11",
+        destination_port=3306,
+        protocol="TCP",
+        event_type="connection",
+        detection_source="zeek",
+        severity="HIGH",
+    )
+
+    orig_eval = worker_a._evaluate_and_synthesize_incident
+
+    async def _slow_eval(tracker, latest_event, *, claim_guard=None):
+        await asyncio.sleep(0.60)
+        return await orig_eval(tracker, latest_event, claim_guard=claim_guard)
+
+    worker_a._evaluate_and_synthesize_incident = _slow_eval
+
+    async def _worker_b_delayed_attempt():
+        # Attempt reclaim AFTER initial 0.25s lease would have expired without renewal
+        await asyncio.sleep(0.36)
+        await worker_b.process_event(ev_slow)
+
+    await asyncio.gather(
+        worker_a.process_event(ev_slow),
+        _worker_b_delayed_attempt(),
+    )
+
+    incs = await incidents_repo.list({"tenant_id": "tenant-renew"}, limit=10)
+    assert len(incs) == 1
+    assert incs[0]["event_count"] == 2
+
+    # Verify fencing: if Worker A loses claim ownership externally mid-flight, side effects abort
+    worker_fence = CorrelationEngine()
+    ev_fenced = NormalizedSecurityEvent(
+        event_id="evt-fenced-1",
+        tenant_id="tenant-fence",
+        sensor_id="sen-1",
+        source_ip="10.99.1.5",
+        destination_ip="10.99.1.10",
+        destination_port=445,
+        protocol="TCP",
+        event_type="connection",
+        detection_source="zeek",
+        severity="HIGH",
+    )
+    await worker_fence.process_event(ev_fenced)
+
+    ev_fenced_2 = NormalizedSecurityEvent(
+        event_id="evt-fenced-2",
+        tenant_id="tenant-fence",
+        sensor_id="sen-1",
+        source_ip="10.99.1.5",
+        destination_ip="10.99.1.11",
+        destination_port=3306,
+        protocol="TCP",
+        event_type="connection",
+        detection_source="zeek",
+        severity="HIGH",
+    )
+
+    orig_fence_eval = worker_fence._evaluate_and_synthesize_incident
+
+    async def _displace_before_upsert(tracker, latest_event, *, claim_guard=None):
+        async with PostgresManager.session() as sess:
+            await sess.execute(
+                update(IdempotencyRecordModel)
+                .where(IdempotencyRecordModel.key == "corr:evt:tenant-fence:evt-fenced-2")
+                .values(id="stolen-by-other-worker")
+            )
+            await sess.commit()
+        return await orig_fence_eval(tracker, latest_event, claim_guard=claim_guard)
+
+    worker_fence._evaluate_and_synthesize_incident = _displace_before_upsert
+    await worker_fence.process_event(ev_fenced_2)
+
+    incs_fenced = await incidents_repo.list({"tenant_id": "tenant-fence"}, limit=10)
+    assert incs_fenced == []
+    await PostgresManager.close()
 
 
 @pytest.mark.asyncio
@@ -1503,3 +1668,123 @@ async def test_cross_worker_refresh_concurrency_with_redis_disconnected(tmp_path
         RedisManager.client = orig_client
         RedisManager._enabled = orig_enabled
         await PostgresManager.close()
+
+
+@pytest.mark.asyncio
+async def test_correlation_claim_lease_renewal_and_ownership_fencing(tmp_path: Path, monkeypatch):
+    from sqlalchemy import update
+    from backend.pipeline.schemas import NormalizedSecurityEvent
+    from backend.services import correlation_service as corr_mod
+    from backend.services.correlation_service import CorrelationEngine
+    from backend.database.collections import incidents_repo
+    from backend.database.postgres.models import IdempotencyRecordModel
+
+    db_file = tmp_path / "corr_lease_renew.db"
+    await PostgresManager.close()
+    await PostgresManager.connect(f"sqlite+aiosqlite:///{db_file.as_posix()}")
+    await PostgresManager.create_all_tables()
+    monkeypatch.setenv("ENVIRONMENT", "development")
+
+    # Configure short 0.25s claim lease with ~0.06s renewal interval, then hold Worker A for 0.60s (> 2x lease)
+    monkeypatch.setattr(corr_mod, "_CORR_CLAIM_LEASE_SECONDS", 0.25)
+    monkeypatch.setattr(corr_mod, "_CORR_CLAIM_RENEW_INTERVAL_SECONDS", 0.06)
+
+    worker_a = CorrelationEngine()
+    worker_b = CorrelationEngine()
+
+    ev_seed = NormalizedSecurityEvent(
+        event_id="evt-renew-seed",
+        tenant_id="tenant-renew",
+        sensor_id="sen-1",
+        source_ip="10.99.0.5",
+        destination_ip="10.99.0.10",
+        destination_port=445,
+        protocol="TCP",
+        event_type="connection",
+        detection_source="zeek",
+        severity="HIGH",
+    )
+    await worker_a.process_event(ev_seed)
+
+    ev_slow = NormalizedSecurityEvent(
+        event_id="evt-renew-slow",
+        tenant_id="tenant-renew",
+        sensor_id="sen-1",
+        source_ip="10.99.0.5",
+        destination_ip="10.99.0.11",
+        destination_port=3306,
+        protocol="TCP",
+        event_type="connection",
+        detection_source="zeek",
+        severity="HIGH",
+    )
+
+    orig_eval = worker_a._evaluate_and_synthesize_incident
+
+    async def _slow_eval(tracker, latest_event, *, claim_guard=None):
+        await asyncio.sleep(0.60)
+        return await orig_eval(tracker, latest_event, claim_guard=claim_guard)
+
+    worker_a._evaluate_and_synthesize_incident = _slow_eval
+
+    async def _worker_b_delayed_attempt():
+        # Attempt reclaim AFTER initial 0.25s lease would have expired without renewal
+        await asyncio.sleep(0.36)
+        await worker_b.process_event(ev_slow)
+
+    await asyncio.gather(
+        worker_a.process_event(ev_slow),
+        _worker_b_delayed_attempt(),
+    )
+
+    incs = await incidents_repo.list({"tenant_id": "tenant-renew"}, limit=10)
+    assert len(incs) == 1
+    assert incs[0]["event_count"] == 2
+
+    # Verify fencing: if Worker A loses claim ownership externally mid-flight, side effects abort
+    worker_fence = CorrelationEngine()
+    ev_fenced = NormalizedSecurityEvent(
+        event_id="evt-fenced-1",
+        tenant_id="tenant-fence",
+        sensor_id="sen-1",
+        source_ip="10.99.1.5",
+        destination_ip="10.99.1.10",
+        destination_port=445,
+        protocol="TCP",
+        event_type="connection",
+        detection_source="zeek",
+        severity="HIGH",
+    )
+    await worker_fence.process_event(ev_fenced)
+
+    ev_fenced_2 = NormalizedSecurityEvent(
+        event_id="evt-fenced-2",
+        tenant_id="tenant-fence",
+        sensor_id="sen-1",
+        source_ip="10.99.1.5",
+        destination_ip="10.99.1.11",
+        destination_port=3306,
+        protocol="TCP",
+        event_type="connection",
+        detection_source="zeek",
+        severity="HIGH",
+    )
+
+    orig_fence_eval = worker_fence._evaluate_and_synthesize_incident
+
+    async def _displace_before_upsert(tracker, latest_event, *, claim_guard=None):
+        async with PostgresManager.session() as sess:
+            await sess.execute(
+                update(IdempotencyRecordModel)
+                .where(IdempotencyRecordModel.key == "corr:evt:tenant-fence:evt-fenced-2")
+                .values(id="stolen-by-other-worker")
+            )
+            await sess.commit()
+        return await orig_fence_eval(tracker, latest_event, claim_guard=claim_guard)
+
+    worker_fence._evaluate_and_synthesize_incident = _displace_before_upsert
+    await worker_fence.process_event(ev_fenced_2)
+
+    incs_fenced = await incidents_repo.list({"tenant_id": "tenant-fence"}, limit=10)
+    assert incs_fenced == []
+    await PostgresManager.close()

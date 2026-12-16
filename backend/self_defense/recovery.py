@@ -117,19 +117,6 @@ class SensorRecoveryManager:
         now = get_utc_now_timestamp()
         repo = self._get_repo()
 
-        # Snapshot pre-recovery sensor state so trust reset failure can deterministically roll back reactivation
-        prev_status = "quarantined"
-        prev_is_active = False
-        prev_api_key_hash: Optional[str] = None
-        try:
-            prev_docs = await repo.list(filter_query={"sensor_id": sensor_id, "tenant_id": tenant_id}, limit=1)
-            if prev_docs:
-                prev_status = str(prev_docs[0].get("status") or "quarantined")
-                prev_is_active = bool(prev_docs[0].get("is_active", False))
-                prev_api_key_hash = prev_docs[0].get("api_key_hash")
-        except Exception as snap_err:
-            logger.warning(f"[SensorRecovery] Could not snapshot pre-recovery state for {sensor_id}: {snap_err}")
-
         # 4. Fail-Closed Audit Commit FIRST (Transaction Step 1)
         # Never touch the database or clear containment cache unless audit record is durably sealed!
         try:
@@ -155,6 +142,41 @@ class SensorRecoveryManager:
                 f"Fail-closed mandate: Audit storage failed during recovery ({ae}). Sensor remains contained.",
                 status_code=503
             )
+
+        # Snapshot pre-recovery sensor state fail-closed BEFORE any reactivation mutation
+        try:
+            prev_docs = await repo.list(filter_query={"sensor_id": sensor_id, "tenant_id": tenant_id}, limit=1)
+        except Exception as snap_err:
+            logger.error(f"[SensorRecovery] Pre-recovery snapshot failed for {sensor_id}: {snap_err}")
+            raise RecoveryError(
+                f"Fail-closed mandate: Could not read pre-recovery state for {sensor_id} ({snap_err}). Sensor remains contained.",
+                status_code=503,
+            ) from snap_err
+
+        if not prev_docs:
+            raise RecoveryError(
+                f"Fail-closed mandate: Pre-recovery sensor record for {sensor_id} (tenant={tenant_id}) not found.",
+                status_code=503,
+            )
+
+        prev_doc = prev_docs[0]
+        if "status" not in prev_doc or "is_active" not in prev_doc:
+            raise RecoveryError(
+                f"Fail-closed mandate: Pre-recovery sensor record for {sensor_id} missing required status/is_active fields.",
+                status_code=503,
+            )
+
+        from backend.database.postgres.connection import PostgresManager
+        pg_active = PostgresManager.is_connected()
+        snapshot_fields: Dict[str, Any] = {
+            "status": prev_doc["status"],
+            "is_active": bool(prev_doc["is_active"]),
+            "recovered_at": prev_doc.get("recovered_at"),
+            "recovered_by": prev_doc.get("recovered_by"),
+            "recovery_notes": prev_doc.get("recovery_notes"),
+            # SensorModel.api_key_hash is NOT NULL in PG (default ""); preserve explicit None in non-PG stores
+            "api_key_hash": (prev_doc.get("api_key_hash") or "") if pg_active else prev_doc.get("api_key_hash"),
+        }
 
         async def _apply_sensor_update(fields: Dict[str, Any]) -> None:
             if hasattr(repo, "update_sensor_fields"):
@@ -213,21 +235,28 @@ class SensorRecoveryManager:
             except Exception as se:
                 logger.error(
                     f"[SensorRecovery] Failed to commit trust score reset for {sensor_id}: {se}. "
-                    f"Rolling back sensor activation to status='{prev_status}', is_active={prev_is_active}."
+                    f"Rolling back sensor activation to snapshot status='{snapshot_fields['status']}', "
+                    f"is_active={snapshot_fields['is_active']}."
                 )
                 rollback_fields: Dict[str, Any] = {
-                    "status": prev_status,
-                    "is_active": prev_is_active,
+                    **snapshot_fields,
                     "updated_at": get_utc_now_timestamp(),
                 }
-                if prev_api_key_hash is not None:
-                    rollback_fields["api_key_hash"] = prev_api_key_hash
                 rollback_verified = False
                 try:
                     await _apply_sensor_update(rollback_fields)
                     check_docs = await repo.list(filter_query={"sensor_id": sensor_id, "tenant_id": tenant_id}, limit=1)
-                    if check_docs and check_docs[0].get("status") == prev_status and bool(check_docs[0].get("is_active", True)) == prev_is_active:
-                        rollback_verified = True
+                    if check_docs:
+                        restored = check_docs[0]
+                        if (
+                            restored.get("status") == snapshot_fields["status"]
+                            and bool(restored.get("is_active", True)) == snapshot_fields["is_active"]
+                            and restored.get("api_key_hash") == snapshot_fields["api_key_hash"]
+                            and restored.get("recovered_at") == snapshot_fields["recovered_at"]
+                            and restored.get("recovered_by") == snapshot_fields["recovered_by"]
+                            and restored.get("recovery_notes") == snapshot_fields["recovery_notes"]
+                        ):
+                            rollback_verified = True
                 except Exception as rb_err:
                     logger.critical(
                         f"[SensorRecovery] CRITICAL: Sensor deactivation rollback failed for {sensor_id} after trust reset failure: {rb_err}"
@@ -243,15 +272,15 @@ class SensorRecoveryManager:
                             tenant_id=tenant_id,
                             details={
                                 "reason": f"Trust score reset failed ({se})",
-                                "restored_status": prev_status,
-                                "restored_is_active": prev_is_active,
+                                "restored_fields": snapshot_fields,
                             },
                             status="COMPENSATED",
                         )
                     except Exception:
                         pass
                     raise RecoveryError(
-                        f"Trust score reset persistence failed during recovery ({se}); sensor remains contained ({prev_status}).",
+                        f"Trust score reset persistence failed during recovery ({se}); "
+                        f"sensor remains contained ({snapshot_fields['status']}).",
                         status_code=503,
                     ) from se
 
@@ -264,7 +293,7 @@ class SensorRecoveryManager:
                         tenant_id=tenant_id,
                         details={
                             "reason": f"Trust score reset failed ({se}) and activation rollback could not be verified",
-                            "expected_status": prev_status,
+                            "expected_fields": snapshot_fields,
                         },
                         status="CRITICAL_FAILURE",
                     )

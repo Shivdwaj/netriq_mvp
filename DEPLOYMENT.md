@@ -110,3 +110,9 @@ Since Render is hosted in the cloud, you need a cloud-accessible MongoDB databas
 2. **REST API & Live Endpoints:** Check that the Dashboard displays your metrics without 404 or CORS errors in the browser console.
 3. **WebSockets:** Look at the beacon header on the Dashboard: it should show **`WebSocket Live`** (green), indicating live bidirection streaming to Render is active!
 4. **Interactive Simulation:** Click **Simulate Attack** on the Dashboard header to confirm live threats and verdicts flow from Render to Vercel in real time.
+
+---
+
+## Operational Security Notes
+
+- **Multi-Worker Refresh Rotation During Redis Outage:** When Redis coordination (`refresh:inflight:<hash>`) is enabled and healthy, simultaneous refresh requests from the same worker/session reject duplicate in-flight calls cleanly without revoking the winning rotated session. If Redis is disconnected or disabled across independent API workers, NetrIQ intentionally enforces **strict cross-worker replay revocation** in PostgreSQL CAS: simultaneous refreshes hitting different workers cannot be safely distinguished from stolen token replay, so the conflicting worker revokes the token family (`token_version += 1`, `active_refresh_token_hash = NULL`) and affected users must re-authenticate.
