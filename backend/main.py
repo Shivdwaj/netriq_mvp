@@ -80,6 +80,17 @@ async def lifespan(app: FastAPI):
     await AuthService().seed_initial_users()
     app.state.response_engine = ResponseEngine()  # init AFTER DB is ready
 
+    # Pre-load verified ML models & manifest so readiness/health reflects true operational status immediately
+    try:
+        from backend.ai.model_manager import ModelManager
+        ModelManager().load_models()
+        logger.info("[Startup] ML models verified and loaded into ModelManager.")
+    except Exception as model_err:
+        env_mode = os.getenv("ENVIRONMENT", os.getenv("ENV", "development")).lower()
+        logger.error(f"[Startup] Model initialization warning ({env_mode}): {model_err}")
+        if env_mode in ("production", "prod"):
+            raise
+
     # Start Stage 6 ARC Durable Outbox Worker when PostgreSQL is active (mutually exclusive with external worker)
     from backend.self_defense.outbox_worker import arc_outbox_worker
     if (

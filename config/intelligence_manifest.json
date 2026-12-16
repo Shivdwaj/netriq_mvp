@@ -1,0 +1,105 @@
+{
+  "manifest_version": "1.1.0",
+  "release_id": "netriq-v1.1-baseline",
+  "assets": {
+    "encoders.joblib": {
+      "relative_path": "encoders.joblib",
+      "sha256": "bfce13fc2f13ad950016bb48ccbbbd04ce13be07c748476dde1f940fcdfa0d52",
+      "asset_type": "ENCODER",
+      "critical": true,
+      "size_bytes": 5
+    },
+    "firewall_metadata.json": {
+      "relative_path": "firewall_metadata.json",
+      "sha256": "d8151910b963a1af77469a469d5c19dc125d8aa5f36b1fc57362d3b3574fefef",
+      "asset_type": "METADATA",
+      "critical": true,
+      "size_bytes": 318
+    },
+    "firewall_XGBoost.joblib": {
+      "relative_path": "firewall_XGBoost.joblib",
+      "sha256": "dad4a7f4edaca8dd5be0e071ca9969b1cb9939a8030f9102c56cbe347f7ac848",
+      "asset_type": "MODEL",
+      "critical": true,
+      "size_bytes": 47830
+    },
+    "metadata.json": {
+      "relative_path": "metadata.json",
+      "sha256": "d3d928d7d7d810daaa69e0fa76a970b088bc3e94f0b62dce21caa3fecc5cf56a",
+      "asset_type": "METADATA",
+      "critical": true,
+      "size_bytes": 10797
+    },
+    "network_metadata.json": {
+      "relative_path": "network_metadata.json",
+      "sha256": "003afa4224b2f86c4da5bd766676a3f59b5a3e0666c85e2f5a7be6bdb16e47e2",
+      "asset_type": "METADATA",
+      "critical": true,
+      "size_bytes": 1813
+    },
+    "network_traffic_IsolationForest.joblib": {
+      "relative_path": "network_traffic_IsolationForest.joblib",
+      "sha256": "d99351d5254316871f8f187feabaa61adf35655f26753997cec2b84af27729cc",
+      "asset_type": "MODEL",
+      "critical": true,
+      "size_bytes": 1527
+    },
+    "network_traffic_RandomForest.joblib": {
+      "relative_path": "network_traffic_RandomForest.joblib",
+      "sha256": "df24e022af1235ba33a329b1e9cbd5b294400821cc8648bd648042a50700086c",
+      "asset_type": "MODEL",
+      "critical": true,
+      "size_bytes": 85828
+    },
+    "scaler.joblib": {
+      "relative_path": "scaler.joblib",
+      "sha256": "035c76532885e596776617b8a379ef702f524945bceedd16ee4d81714d5ccad3",
+      "asset_type": "SCALER",
+      "critical": true,
+      "size_bytes": 2271
+    },
+    "system_logs_LightGBM.joblib": {
+      "relative_path": "system_logs_LightGBM.joblib",
+      "sha256": "40f55a5b06e7a5bc10931d2c6a84981406950d0d28a7ab8acd022f7b2ceeb13b",
+      "asset_type": "MODEL",
+      "critical": true,
+      "size_bytes": 36564
+    },
+    "system_logs_vectorizer.joblib": {
+      "relative_path": "system_logs_vectorizer.joblib",
+      "sha256": "45e2ec49727bf612981cb2b5532620aba1ee19f2dc8e5482d33a2e9f3b02e851",
+      "asset_type": "VECTORIZER",
+      "critical": true,
+      "size_bytes": 533
+    },
+    "system_metadata.json": {
+      "relative_path": "system_metadata.json",
+      "sha256": "2f3338207d42d7cec67201cb9679726a4456f096013acefe9b8f9a35b4ddf254",
+      "asset_type": "METADATA",
+      "critical": true,
+      "size_bytes": 104
+    },
+    "suricata_hardened.yaml": {
+      "relative_path": "suricata_hardened.yaml",
+      "sha256": "d47c078c26915e3baa4b90185cf5611144ee61fc1c9f6fe14bad8baba9debcd7",
+      "asset_type": "SURICATA_YAML",
+      "critical": true,
+      "size_bytes": 1456
+    }
+  },
+  "thresholds": {
+    "RISK_LOW_MAX": 40.0,
+    "RISK_MEDIUM_MAX": 70.0,
+    "RISK_HIGH_MAX": 90.0,
+    "ACTIONABLE_RISK_THRESHOLD": 70.0,
+    "HIGH_ANOMALY_THRESHOLD": 70.0,
+    "HEURISTIC_CONFIDENCE_FLOOR": 75.0,
+    "HEURISTIC_PACKET_RATE_THRESHOLD": 1000.0
+  },
+  "rule_hashes": {
+    "suricata_signatures": "39c5bc491dd273ec815ba225252296b8958f12be6444b488df4cc0a04895d832",
+    "netriq_heuristics": "9a1dab8f54c480ec1ae5d76935cf4a2fe3abd9b7d7a10ff4a06125a155b3933c",
+    "behaviour_baselines": "82e68b82a61dfcc07f67c21fd33daa07767af226581da898cfeaab1f5c768063"
+  },
+  "signature": "ccf4ae96b85d29c5bb4d3c29e9a9eda2f2dfc0abe39c6fe35a2ecde4edfa0f4baf5cc9214fd938c3ddb5905403702be9285286f5c29e5b12eb9fa46f8b264307"
+}

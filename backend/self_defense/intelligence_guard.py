@@ -40,7 +40,7 @@ logger = get_logger(__name__)
 # Default Pinned Release Public Key for NetrIQ v1.1 Release Verification
 # In production, this can be overridden via NETRIQ_INTEGRITY_PUBLIC_KEY
 _DEFAULT_PINNED_PUBLIC_KEY_HEX = (
-    "a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef0"  # Pinned release public key
+    "2f441e4897bfb59f06228ccb7fde9f7334f67b863854da4e332217f55804252c"  # Pinned release public key
 )
 PINNED_PUBLIC_KEY_HEX = os.getenv("NETRIQ_INTEGRITY_PUBLIC_KEY", _DEFAULT_PINNED_PUBLIC_KEY_HEX)
 
@@ -193,6 +193,9 @@ class IntelligenceIntegrityGuard:
         self.safe_mode_reason = None
         self.manifest = None
         self.last_verdict = None
+        self.public_key_hex = os.getenv("NETRIQ_INTEGRITY_PUBLIC_KEY", _DEFAULT_PINNED_PUBLIC_KEY_HEX)
+        self.project_root = Path(__file__).resolve().parent.parent.parent
+        self.manifest_path = self.project_root / "config" / "intelligence_manifest.json"
 
     def is_safe_mode_active(self) -> bool:
         """Returns True if Safe Detection Mode is active."""
