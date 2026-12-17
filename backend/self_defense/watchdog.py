@@ -434,6 +434,13 @@ class IndependentSecurityWatchdog:
             except Exception as swe:
                 logger.debug(f"[Watchdog] Sensor trust sweep note: {swe}")
 
+            # Step 4b: Security Posture Drift Evaluation
+            try:
+                from backend.self_defense.posture_drift import posture_drift_detector
+                self.last_drift_result = await posture_drift_detector.evaluate_drift("default", persist_baseline=True)
+            except Exception as pde:
+                logger.debug(f"[Watchdog] Posture drift evaluation note: {pde}")
+
             # Step 5: Publish shared watchdog heartbeat when PostgreSQL is active
             try:
                 from backend.database.postgres.connection import PostgresManager

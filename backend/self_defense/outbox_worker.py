@@ -318,6 +318,72 @@ class ARCOutboxWorker:
                 attempt=int(payload.get("attempt") or 1),
             )
 
+        elif event_type == "REVERSE_CONTAINMENT_TTL":
+            from backend.self_defense.outbox_dispatcher import DeferredOutboxEvent
+            from backend.self_defense.outcome_verifier import outcome_verifier
+            from backend.self_defense.audit_ledger import audit_ledger
+
+            reverse_after = float(payload.get("reverse_after") or 0.0)
+            remaining = reverse_after - time.time()
+            if remaining > 0.35:
+                raise DeferredOutboxEvent(f"Containment TTL expires in {remaining:.2f}s")
+            if remaining > 0:
+                await asyncio.sleep(remaining)
+
+            source_action = str(payload.get("source_action") or "BLOCK_IP").upper()
+            outcome_res = await outcome_verifier.verify_outcome(
+                tenant_id=tenant_id,
+                source_action=source_action,
+                enforced_at=float(payload.get("enforced_at") or (time.time() - 5.0)),
+                target_ip=target_ip,
+                target_mac=target_mac,
+                sensor_id=sensor_id or payload.get("sensor_id"),
+                escalate_on_failure=False,
+                attempt=1,
+            )
+            if not outcome_res.get("verified_stopped"):
+                try:
+                    await audit_ledger.append_entry(
+                        action="CONTROLLED_ROLLBACK_ABORTED",
+                        resource_type="containment",
+                        resource_id=str(target_ip or target_mac or sensor_id or "target"),
+                        tenant_id=tenant_id,
+                        details={"source_action": source_action, "outcome": outcome_res.get("outcome")},
+                        status="WARNING",
+                    )
+                except Exception:
+                    pass
+                return {
+                    "rolled_back": False,
+                    "aborted_reason": "threat_activity_persisting",
+                    "outcome": outcome_res.get("outcome"),
+                }
+
+            released = False
+            if source_action in ("QUARANTINE_DEVICE", "QUARANTINE", "STAGE_2_REVOKE") and (target_ip or target_mac):
+                released = bool(await engine.quarantine.release_device(str(target_ip or ""), target_mac))
+            elif target_ip:
+                released = bool(await engine.firewall.unblock_ip(str(target_ip)))
+
+            if not released:
+                raise RuntimeError(f"Controlled rollback failed to reverse {source_action} for {target_ip or target_mac}")
+
+            try:
+                await audit_ledger.append_entry(
+                    action="CONTROLLED_ROLLBACK_EXECUTED",
+                    resource_type="containment",
+                    resource_id=str(target_ip or target_mac or sensor_id or "target"),
+                    tenant_id=tenant_id,
+                    details={"source_action": source_action, "reason": reason},
+                    status="SUCCESS",
+                )
+            except Exception:
+                pass
+            actions_taken["rolled_back"] = True
+            actions_taken["source_action"] = source_action
+            response_action = "CONTROLLED_ROLLBACK"
+            response_reason = f"Controlled TTL rollback after verified stop ({reason})"
+
         elif event_type == "EVENT_BUS_PUBLISH":
             from backend.pipeline import event_bus
             from backend.pipeline.schemas import NormalizedSecurityEvent

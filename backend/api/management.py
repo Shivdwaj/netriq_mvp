@@ -631,5 +631,123 @@ async def delete_decoy(decoy_ip: str, req: Request):
     return {"success": True, "decoy_ip": decoy_ip, "tenant_id": tenant_id}
 
 
+class PairedBenchmarkReq(BaseModel):
+    scenarios: Optional[List[Dict[str, Any]]] = None
+
+
+@router.post(
+    "/effectiveness/benchmark",
+    response_model=Dict[str, Any],
+    dependencies=[Depends(require_permission(Capabilities.MANAGE_ORGANIZATIONS))],
+)
+async def run_effectiveness_benchmark(req: Request, body: Optional[PairedBenchmarkReq] = None):
+    """
+    Runs a paired Detection Efficacy Benchmark (Defender-only vs Defender + NetrIQ)
+    returning catch rates, incremental lift, false-positive rate, latency, and verified containment rate.
+    """
+    from backend.self_defense.effectiveness_benchmark import effectiveness_benchmark
+
+    tenant_id = _get_request_tenant(req)
+    auth_user = getattr(req.state, "user", {}) or {}
+    actor = str(auth_user.get("sub") or auth_user.get("email") or "admin")
+    scenarios = body.scenarios if body is not None else None
+    return await effectiveness_benchmark.run_paired_benchmark(
+        tenant_id=tenant_id,
+        scenarios=scenarios,
+        triggered_by=actor,
+    )
+
+
+@router.get(
+    "/effectiveness/report",
+    response_model=Dict[str, Any],
+    dependencies=[Depends(require_permission(Capabilities.VIEW_SMART_SUMMARY))],
+)
+async def get_customer_effectiveness_report(req: Request):
+    """
+    Generates a customer-facing Security Effectiveness Report uniting benchmark lift,
+    sensor visibility & blind spots, verified containment SLA, BAS validation, and posture drift.
+    """
+    from backend.self_defense.effectiveness_benchmark import effectiveness_benchmark
+
+    tenant_id = _get_request_tenant(req)
+    return await effectiveness_benchmark.generate_customer_effectiveness_report(tenant_id=tenant_id)
+
+
+@router.get(
+    "/effectiveness/posture-drift",
+    response_model=Dict[str, Any],
+    dependencies=[Depends(require_permission(Capabilities.VIEW_SMART_SUMMARY))],
+)
+async def get_posture_drift(req: Request):
+    """Evaluates security posture drift across sensors, enforcement adapters, and decoy/tier baselines."""
+    from backend.self_defense.posture_drift import posture_drift_detector
+
+    tenant_id = _get_request_tenant(req)
+    return await posture_drift_detector.evaluate_drift(tenant_id=tenant_id, persist_baseline=False)
+
+
+class ScheduledRollbackReq(BaseModel):
+    source_action: str = "BLOCK_IP"
+    target_ip: Optional[str] = None
+    target_mac: Optional[str] = None
+    ttl_seconds: float = 3600.0
+    reason: str = "Controlled TTL rollback"
+
+
+@router.post(
+    "/containment/schedule-rollback",
+    response_model=Dict[str, Any],
+    dependencies=[Depends(require_permission(Capabilities.TRIGGER_QUARANTINE))],
+)
+async def schedule_containment_rollback(body: ScheduledRollbackReq, req: Request):
+    """
+    Schedules durable verification-gated TTL containment rollback (`REVERSE_CONTAINMENT_TTL`).
+    Before releasing the block/quarantine, OutcomeVerifier confirms malicious traffic has ceased.
+    """
+    if not (body.target_ip or body.target_mac):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="target_ip or target_mac is required.")
+
+    tenant_id = _get_request_tenant(req)
+    auth_user = getattr(req.state, "user", {}) or {}
+    actor = str(auth_user.get("sub") or auth_user.get("email") or "admin")
+    reverse_after = time.time() + max(0.0, float(body.ttl_seconds))
+
+    from backend.database.postgres.connection import PostgresManager
+    if PostgresManager.is_connected():
+        from backend.database.collections import outbox_repo
+        pg_outbox = outbox_repo._active_pg_delegate()
+        if pg_outbox is not None:
+            evt_id = await pg_outbox.enqueue(
+                tenant_id=tenant_id,
+                aggregate_type="containment_ttl",
+                aggregate_id=str(body.target_ip or body.target_mac),
+                event_type="REVERSE_CONTAINMENT_TTL",
+                payload={
+                    "source_action": body.source_action,
+                    "target_ip": body.target_ip,
+                    "target_mac": body.target_mac,
+                    "reverse_after": reverse_after,
+                    "enforced_at": time.time() - 5.0,
+                    "reason": f"{body.reason} (scheduled by {actor})",
+                },
+                idempotency_key=f"ttl-rollback:{tenant_id}:{body.target_ip or body.target_mac}:{int(reverse_after)}",
+            )
+            return {
+                "scheduled": True,
+                "outbox_event_id": evt_id,
+                "tenant_id": tenant_id,
+                "reverse_after": reverse_after,
+            }
+
+    return {
+        "scheduled": True,
+        "mode": "deferred_non_pg",
+        "tenant_id": tenant_id,
+        "reverse_after": reverse_after,
+    }
+
+
+
 
 

@@ -642,6 +642,77 @@ class IncidentService:
             or f"Correlated {inc.get('severity', 'MEDIUM')} threat on {primary_ip} at {conf_pct:.1f}% confidence."
         )
 
+        # 5. Network-Wide Attack Path Reconstruction across related tenant incidents & linked events
+        path_edges: List[Dict[str, Any]] = []
+        edge_seen = set()
+        inc_ts = float(inc.get("created_at") or time.time())
+        related_assets = set(target_indicators)
+
+        def _add_edge(src_node: Optional[str], dst_node: Optional[str], stage_lbl: str, ts_val: Any, inc_ref: str) -> None:
+            if not src_node or not dst_node or src_node == dst_node or dst_node == "0.0.0.0":
+                return
+            key = (str(src_node), str(dst_node), str(stage_lbl))
+            if key in edge_seen:
+                return
+            edge_seen.add(key)
+            related_assets.add(str(src_node))
+            related_assets.add(str(dst_node))
+            path_edges.append({
+                "from": str(src_node),
+                "to": str(dst_node),
+                "stage": stage_lbl,
+                "timestamp": ts_val,
+                "incident_id": inc_ref,
+            })
+
+        if src_ip and dst_ip:
+            _add_edge(src_ip, dst_ip, str(inc.get("incident_type") or inc.get("severity") or "lateral_flow"), inc.get("created_at"), incident_id)
+        for ev_item in (inc.get("evidence") or []):
+            if isinstance(ev_item, dict):
+                _add_edge(
+                    ev_item.get("src_ip") or src_ip,
+                    ev_item.get("dst_ip") or dst_ip,
+                    str(ev_item.get("stage") or ev_item.get("mitre") or "observed_flow"),
+                    ev_item.get("timestamp"),
+                    incident_id,
+                )
+
+        try:
+            tenant_incs = await incidents_repo.list_by_tenant(tenant_id=eff_tenant, limit=50)
+            for other in tenant_incs or []:
+                o_ts = float(other.get("created_at") or inc_ts)
+                if abs(o_ts - inc_ts) > 3600.0:
+                    continue
+                o_src = other.get("src_ip")
+                o_dst = other.get("dst_ip")
+                o_assets = set(other.get("affected_assets") or [])
+                if (o_src and str(o_src) in related_assets) or (o_dst and str(o_dst) in related_assets) or (o_assets & related_assets):
+                    _add_edge(
+                        o_src,
+                        o_dst,
+                        str(other.get("incident_type") or other.get("severity") or "correlated_hop"),
+                        o_ts,
+                        str(other.get("id") or incident_id),
+                    )
+        except Exception as pe:
+            logger.debug(f"[EvidenceChain] Attack path scan note: {pe}")
+
+        sources_set = {e["from"] for e in path_edges}
+        targets_set = {e["to"] for e in path_edges}
+        path_nodes = []
+        for asset_id in sorted(related_assets):
+            in_s = asset_id in sources_set
+            in_t = asset_id in targets_set
+            node_role = "pivot" if (in_s and in_t) else ("source" if in_s else ("target" if in_t else "host"))
+            path_nodes.append({"id": asset_id, "role": node_role})
+
+        attack_path = {
+            "nodes": path_nodes,
+            "edges": path_edges,
+            "lateral_hops": len(path_edges),
+            "blast_radius_assets": sorted(related_assets),
+        }
+
         return {
             "incident_id": incident_id,
             "incident_code": inc.get("incident_code"),
@@ -684,6 +755,7 @@ class IncidentService:
             "response_actions": response_timeline,
             "post_containment_verification": post_containment_verification,
             "sealed_audit_records": sealed_audit_records[:25],
+            "attack_path": attack_path,
         }
 
 incident_service = IncidentService()

@@ -76,24 +76,28 @@ export const Sensors = () => {
   const [decoys, setDecoys] = useState([]);
   const [decoyForm, setDecoyForm] = useState({ decoy_ip: '', decoy_type: 'canary_host', description: '' });
   const [extAlertStatus, setExtAlertStatus] = useState(null);
+  const [effectivenessReport, setEffectivenessReport] = useState(null);
+  const [runningBenchmark, setRunningBenchmark] = useState(false);
 
   // Load sensors and fleet telemetry
   const fetchFleet = useCallback(async () => {
     try {
       setIsLoading(true);
       setError(null);
-      const [sensorList, matrix, latestVal, critList, decoyList] = await Promise.all([
+      const [sensorList, matrix, latestVal, critList, decoyList, effReport] = await Promise.all([
         managementService.getSensors(),
         managementService.getFleetVersionMatrix().catch(() => null),
         managementService.getLatestValidation().catch(() => null),
         managementService.getAssetCriticalities().catch(() => []),
         managementService.listDecoys().catch(() => []),
+        managementService.getEffectivenessReport().catch(() => null),
       ]);
       setSensors(sensorList || []);
       setVersionMatrix(matrix);
       setValidationReport(latestVal);
       setAssetCriticalities(critList || []);
       setDecoys(decoyList || []);
+      setEffectivenessReport(effReport);
     } catch (err) {
       console.error('Failed to fetch software sensor fleet:', err);
       setError('Unable to load software sensor fleet. Please check backend connection.');
@@ -746,6 +750,72 @@ export const Sensors = () => {
               {extAlertStatus}
             </div>
           )}
+
+          {/* Customer Security Effectiveness Report & Paired Defender vs NetrIQ Benchmark */}
+          <div className="p-4 rounded-lg bg-[#101820] border border-[#2A3944] space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h4 className="text-xs font-bold uppercase tracking-wider text-[#E7ECEF]">
+                  Security Effectiveness Report (Defender vs Defender + NetrIQ)
+                </h4>
+                <p className="text-[11px] text-[#9AA8B2]">
+                  {effectivenessReport?.executive_headline || 'Measure incremental catch rate, FPR, verified containment SLA, and posture drift.'}
+                </p>
+              </div>
+              {role === 'admin' && (
+                <Button
+                  size="sm"
+                  disabled={runningBenchmark}
+                  onClick={async () => {
+                    try {
+                      setRunningBenchmark(true);
+                      await managementService.runBenchmark(null);
+                      const updated = await managementService.getEffectivenessReport();
+                      setEffectivenessReport(updated);
+                    } catch (err) {
+                      alert(err.response?.data?.detail || 'Failed to run efficacy benchmark');
+                    } finally {
+                      setRunningBenchmark(false);
+                    }
+                  }}
+                  className="bg-[#50C878]/20 hover:bg-[#50C878]/30 border border-[#50C878]/40 text-[#50C878] text-xs"
+                >
+                  {runningBenchmark ? 'Benchmarking...' : 'Run Paired Benchmark'}
+                </Button>
+              )}
+            </div>
+
+            {effectivenessReport && (
+              <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs font-mono">
+                <div className="p-2.5 rounded bg-[#19242E] border border-[#2A3944]">
+                  <span className="text-[10px] text-[#9AA8B2]">EFFECTIVENESS SCORE</span>
+                  <div className="text-base font-bold text-[#50C878]">
+                    {effectivenessReport.overall_effectiveness_score} / 100
+                  </div>
+                </div>
+                <div className="p-2.5 rounded bg-[#19242E] border border-[#2A3944]">
+                  <span className="text-[10px] text-[#9AA8B2]">DEFENDER vs +NETRIQ</span>
+                  <div className="text-base font-bold text-[#E7ECEF]">
+                    {effectivenessReport.paired_benchmark
+                      ? `${effectivenessReport.paired_benchmark.defender_detection_rate_pct}% -> ${effectivenessReport.paired_benchmark.combined_detection_rate_pct}%`
+                      : 'Not benchmarked'}
+                  </div>
+                </div>
+                <div className="p-2.5 rounded bg-[#19242E] border border-[#2A3944]">
+                  <span className="text-[10px] text-[#9AA8B2]">VISIBILITY HEALTH</span>
+                  <div className="text-base font-bold text-[#E7ECEF]">
+                    {effectivenessReport.visibility_assurance?.visibility_health_pct ?? 100}%
+                  </div>
+                </div>
+                <div className="p-2.5 rounded bg-[#19242E] border border-[#2A3944]">
+                  <span className="text-[10px] text-[#9AA8B2]">POSTURE DRIFT SCORE</span>
+                  <div className={`text-base font-bold ${(effectivenessReport.posture_drift?.drift_detected) ? 'text-[#cc8833]' : 'text-[#50C878]'}`}>
+                    {effectivenessReport.posture_drift?.posture_score ?? 100} / 100
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
 
           {validationReport && validationReport.overall_status !== 'NOT_RUN' ? (
             <div className="space-y-4">

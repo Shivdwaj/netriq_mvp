@@ -110,6 +110,28 @@ export const managementService = {
   async ingestExternalAlert(payload) {
     const response = await api.post('/events/external-alerts', payload);
     return response.data;
+  },
+
+  async runBenchmark(scenarios = null) {
+    const response = await api.post('/management/effectiveness/benchmark', {
+      scenarios
+    });
+    return response.data;
+  },
+
+  async getEffectivenessReport() {
+    const response = await api.get('/management/effectiveness/report');
+    return response.data;
+  },
+
+  async getPostureDrift() {
+    const response = await api.get('/management/effectiveness/posture-drift');
+    return response.data;
+  },
+
+  async scheduleContainmentRollback(payload) {
+    const response = await api.post('/management/containment/schedule-rollback', payload);
+    return response.data;
   }
 };
 
