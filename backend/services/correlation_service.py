@@ -35,6 +35,7 @@ class DeviceActivityTracker:
         self.crown_jewel_attempts: List[Dict[str, Any]] = []
         self.c2_attempts: List[Dict[str, Any]] = []
         self.suspicious_processes: List[Dict[str, Any]] = []
+        self.identity_anomalies: List[Dict[str, Any]] = []
         self.active_incident_id: Optional[str] = None
         self.last_updated: float = time.time()
 
@@ -50,6 +51,7 @@ class DeviceActivityTracker:
         self.crown_jewel_attempts = [e for e in self.events if e.get("stage") == "crown_jewel_access"]
         self.c2_attempts = [e for e in self.events if e.get("stage") == "c2_exfil"]
         self.suspicious_processes = [e for e in self.events if e.get("stage") == "malicious_process"]
+        self.identity_anomalies = [e for e in self.events if e.get("stage") == "identity_anomaly"]
 
 class MultiTenantTrackerMap(dict):
     """
@@ -108,11 +110,59 @@ class CorrelationEngine:
         self.config = config or intelligence_config
         self.window_seconds = window_seconds or self.config.window_seconds
         self._trackers: MultiTenantTrackerMap = MultiTenantTrackerMap()
+        self._entity_aliases: Dict[Tuple[str, str], str] = {}
         self._processed_event_ids: collections.OrderedDict = collections.OrderedDict()
         self.enricher = ContextEnricher(self.config, threat_intel_feed)
         self.behaviour_analyzer = BehaviourAnalyzer(self.config)
         self.risk_engine = RiskEngine(self.config)
         self.explainer = IncidentExplainer()
+
+    def _resolve_entity_key(self, event: NormalizedSecurityEvent) -> str:
+        """Links IP, hostname, and logged-in user into one cross-sensor entity tracker."""
+        tid = getattr(event, "tenant_id", None) or "default"
+        raw_ip = (event.device.ip if event.device else None) or event.source_ip
+        if raw_ip and raw_ip not in ("unknown", "0.0.0.0", "127.0.0.1"):
+            if event.device:
+                for alias_kind, alias_val in (
+                    ("user", event.device.logged_in_user),
+                    ("host", event.device.hostname),
+                ):
+                    if alias_val and str(alias_val).strip().lower() not in ("unknown", ""):
+                        self._entity_aliases[(tid, f"{alias_kind}:{str(alias_val).strip().lower()}")] = raw_ip
+            if event.endpoint and event.endpoint.user:
+                u = str(event.endpoint.user).strip().lower()
+                if u and u != "unknown":
+                    self._entity_aliases[(tid, f"user:{u}")] = raw_ip
+            return raw_ip
+
+        # Fallback to registered alias (user or hostname) from prior network/endpoint event
+        candidates = []
+        if event.device and event.device.logged_in_user:
+            candidates.append(f"user:{str(event.device.logged_in_user).strip().lower()}")
+        if event.endpoint and event.endpoint.user:
+            candidates.append(f"user:{str(event.endpoint.user).strip().lower()}")
+        if event.device and event.device.hostname:
+            candidates.append(f"host:{str(event.device.hostname).strip().lower()}")
+        for cand in candidates:
+            mapped = self._entity_aliases.get((tid, cand))
+            if mapped:
+                return mapped
+        if candidates:
+            return candidates[0]
+        return raw_ip or "unknown"
+
+    @staticmethod
+    async def _get_sensor_trust_weight(sensor_id: Optional[str], tenant_id: str) -> float:
+        if not sensor_id:
+            return 1.0
+        try:
+            from backend.self_defense.sensor_trust import sensor_trust_engine
+            score_obj = await sensor_trust_engine.get_or_create_trust_score(
+                sensor_id, tenant_id, fail_on_db_error=False
+            )
+            return float(score_obj.trust_score)
+        except Exception:
+            return 1.0
 
     async def _try_claim_event(self, event: NormalizedSecurityEvent) -> Tuple[bool, Optional[str]]:
         """
@@ -378,21 +428,31 @@ class CorrelationEngine:
         and correlates it into the device's attack timeline.
         """
         try:
-            device_key = (event.device.ip if event.device else None) or finding.source_ip or event.source_ip or "unknown"
+            device_key = self._resolve_entity_key(event)
+            if device_key in ("unknown", "127.0.0.1", "0.0.0.0"):
+                device_key = finding.source_ip or "unknown"
             if device_key in ("unknown", "127.0.0.1", "0.0.0.0"):
                 return
 
             now = time.time()
-            tracker = await self._get_tracker(device_key, getattr(event, "tenant_id", None))
+            tid = getattr(event, "tenant_id", None) or "default"
+            tracker = await self._get_tracker(device_key, tid)
 
             stage = finding.mitre_stage or "reconnaissance"
             engine_str = getattr(finding.engine_type, "value", str(finding.engine_type))
+            ev_source_str = getattr(event.detection_source, "value", event.detection_source)
+            ev_vendor = str((event.evidence or {}).get("vendor") or ev_source_str or engine_str)
+            trust_weight = await self._get_sensor_trust_weight(getattr(event, "sensor_id", None), tid)
+
             evidence_item = {
                 "event_id": event.event_id,
                 "finding_id": finding.finding_id,
+                "sensor_id": getattr(event, "sensor_id", None),
+                "sensor_trust_score": trust_weight,
                 "timestamp": now,
                 "type": f"detection_{engine_str}",
                 "source": engine_str,
+                "source_vendor": ev_vendor,
                 "rule_id": finding.rule_id,
                 "title": finding.title,
                 "severity": finding.severity,
@@ -426,7 +486,7 @@ class CorrelationEngine:
         lost_evt: Optional[asyncio.Event] = None
         renew_task: Optional[asyncio.Task] = None
         try:
-            device_key = (event.device.ip if event.device else None) or event.source_ip or "unknown"
+            device_key = self._resolve_entity_key(event)
             if device_key == "unknown" or device_key == "127.0.0.1":
                 return
 
@@ -463,21 +523,45 @@ class CorrelationEngine:
                 logger.debug(f"[CorrelationEngine] Layer 3 detection evaluation error: {det_err}")
 
             now = time.time()
-            tracker = await self._get_tracker(device_key, getattr(event, "tenant_id", None))
+            tid = getattr(event, "tenant_id", None) or "default"
+            tracker = await self._get_tracker(device_key, tid)
 
             stage = None
             ev_type_str = getattr(event.event_type, "value", event.event_type)
             ev_source_str = getattr(event.detection_source, "value", event.detection_source)
+            ev_vendor = str((event.evidence or {}).get("vendor") or ev_source_str)
+            trust_weight = await self._get_sensor_trust_weight(getattr(event, "sensor_id", None), tid)
 
             evidence_item = {
                 "event_id": event.event_id,
+                "sensor_id": getattr(event, "sensor_id", None),
+                "sensor_trust_score": trust_weight,
                 "timestamp": now,
                 "type": ev_type_str,
-                "source": ev_source_str
+                "source": ev_source_str,
+                "source_vendor": ev_vendor,
             }
 
-            # 1. Step 1-3: Detect, Identify, Examine Network Flows
-            if event.source_ip and event.destination_ip:
+            # 1. Identity / UEBA / External Defender-style Alert Events
+            if ev_type_str == "user_authentication" or (
+                isinstance(event.evidence, dict)
+                and event.evidence.get("external_alert")
+                and str(getattr(event.severity, "value", event.severity)).upper() in ("HIGH", "CRITICAL", "MEDIUM")
+            ):
+                stage = "identity_anomaly"
+                evidence_item["src_ip"] = event.source_ip
+                if event.destination_ip and event.destination_ip != "0.0.0.0":
+                    evidence_item["dst_ip"] = event.destination_ip
+                evidence_item["stage"] = stage
+                evidence_item["mitre"] = str((event.evidence or {}).get("mitre") or "T1078 Valid Accounts")
+                evidence_item["summary"] = str(
+                    (event.evidence or {}).get("summary")
+                    or (event.evidence or {}).get("title")
+                    or f"External/Identity anomaly ({ev_vendor})"
+                )
+
+            # 2. Step 1-3: Detect, Identify, Examine Network Flows
+            elif event.source_ip and event.destination_ip and event.destination_ip != "0.0.0.0":
                 dst_ip = event.destination_ip
                 dst_port = event.destination_port or 0
                 evidence_item["src_ip"] = event.source_ip
@@ -586,6 +670,19 @@ class CorrelationEngine:
         has_crown_jewel = len(tracker.crown_jewel_attempts) > 0
         has_c2 = len(tracker.c2_attempts) > 0
         has_malicious_proc = len(tracker.suspicious_processes) > 0
+        has_identity_anomaly = len(tracker.identity_anomalies) > 0
+
+        all_sources = {
+            str(e.get("source_vendor") or e.get("source"))
+            for e in tracker.events
+            if (e.get("source_vendor") or e.get("source"))
+        }
+        trusted_sources = {
+            str(e.get("source_vendor") or e.get("source"))
+            for e in tracker.events
+            if (e.get("source_vendor") or e.get("source")) and float(e.get("sensor_trust_score", 1.0)) >= 0.50
+        }
+        cross_sensor_confirmed = len(trusted_sources) >= 2
 
         # Port scan evaluation against configurable thresholds
         is_port_scan = (
@@ -596,6 +693,9 @@ class CorrelationEngine:
         attack_chain: List[str] = []
         stages: List[str] = []
 
+        if has_identity_anomaly:
+            stages.append("identity_anomaly")
+            attack_chain.append("Stage 0: Identity / Endpoint Signal (T1078) - Unusual authentication or external alert")
         if is_port_scan:
             stages.append("reconnaissance")
             attack_chain.append(f"Stage 1: Discovery (T1046) - Probed {unique_ports} ports across {unique_ips} hosts")
@@ -653,20 +753,43 @@ class CorrelationEngine:
             risk=risk
         )
 
+        final_confidence = risk.confidence_score
+        final_conf_label = risk.confidence_label
+        final_why = explanation.why_connected
+        final_reasoning = explanation.risk_reasoning
+
+        if cross_sensor_confirmed:
+            attack_chain.append(
+                f"Cross-Sensor Corroboration: Verified across {', '.join(sorted(trusted_sources))}"
+            )
+            final_confidence = min(0.99, round(final_confidence + 0.15, 3))
+            if final_confidence >= 0.85:
+                final_conf_label = "CONFIRMED"
+            final_why = f"{final_why} Corroborated independently across sensors: {', '.join(sorted(trusted_sources))}."
+        elif all_sources and not trusted_sources:
+            final_confidence = min(final_confidence, 0.45)
+            final_conf_label = "NEEDS_VALIDATION"
+            final_reasoning = f"{final_reasoning} Down-weighted: contributing sensors currently untrusted (< 0.50)."
+
         await self._upsert_incident(
             tracker=tracker,
             event=latest_event,
             title=explanation.title,
             incident_type=explanation.incident_type,
             severity=risk.severity_label,
-            confidence=risk.confidence_score,
-            confidence_label=risk.confidence_label,
+            confidence=final_confidence,
+            confidence_label=final_conf_label,
             attack_chain=attack_chain,
             investigation_steps=explanation.recommended_playbook,
             description=explanation.executive_summary,
-            why_connected=explanation.why_connected,
-            risk_reasoning=explanation.risk_reasoning,
+            why_connected=final_why,
+            risk_reasoning=final_reasoning,
             active_signals=[s.model_dump() for s in risk.active_signals],
+            extra_metadata={
+                "contributing_sources": sorted(all_sources),
+                "trusted_sources": sorted(trusted_sources),
+                "cross_sensor_confirmed": cross_sensor_confirmed,
+            },
             claim_guard=claim_guard,
         )
 
@@ -685,6 +808,7 @@ class CorrelationEngine:
         why_connected: Optional[str] = None,
         risk_reasoning: Optional[str] = None,
         active_signals: Optional[List[Dict[str, Any]]] = None,
+        extra_metadata: Optional[Dict[str, Any]] = None,
         claim_guard: Optional[Callable[[], Awaitable[None]]] = None,
     ):
         """Persists or updates an active Incident with full intelligence context."""
@@ -715,7 +839,8 @@ class CorrelationEngine:
                     "active_signals": active_signals or [],
                     "attack_chain": attack_chain,
                     "evidence": evidence_slice,
-                    "recommended_investigation_steps": investigation_steps
+                    "recommended_investigation_steps": investigation_steps,
+                    "extra_metadata": extra_metadata or {},
                 })
                 if getattr(event, "event_id", None):
                     try:
@@ -759,7 +884,8 @@ class CorrelationEngine:
             "evidence": evidence_slice,
             "recommended_investigation_steps": investigation_steps,
             "response_action": "quarantine_recommended" if severity == "CRITICAL" else "alert_analyst",
-            "response_success": True
+            "response_success": True,
+            "extra_metadata": extra_metadata or {},
         }
 
         try:

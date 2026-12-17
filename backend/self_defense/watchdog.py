@@ -158,6 +158,7 @@ class IndependentSecurityWatchdog:
         self.sweep_count = 0
         self.tamper_alert_count = 0
         self.sensors_scanned_last_sweep = 0
+        self._active_blind_spots: Dict[Tuple[str, str], Dict[str, Any]] = {}
         self._task: Optional[asyncio.Task] = None
 
     def get_status(self) -> Dict[str, Any]:
@@ -166,10 +167,117 @@ class IndependentSecurityWatchdog:
             "sweep_count": self.sweep_count,
             "last_check_timestamp": self.last_check_timestamp,
             "sensors_scanned": self.sensors_scanned_last_sweep,
+            "blind_spots_count": len(self._active_blind_spots),
+            "blind_spots": list(self._active_blind_spots.values()),
             "tamper_alert_count": self.tamper_alert_count,
             "verified_records": self.last_result.total_records if self.last_result else 0,
             "last_valid": self.last_result.is_valid if self.last_result else None,
         }
+
+    def get_blind_spots(self) -> List[Dict[str, Any]]:
+        """Returns active monitoring blind spots detected across sensors."""
+        return list(self._active_blind_spots.values())
+
+    async def _evaluate_sensor_blind_spot(
+        self,
+        *,
+        sensor_doc: Dict[str, Any],
+        score_obj: Any,
+        now: float,
+        sensor_trust_engine: Any,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Detects monitoring blind spots for active, non-contained sensors:
+        1. Heartbeat silence exceeding NETRIQ_BLIND_SPOT_HEARTBEAT_SEC (default 180s).
+        2. Telemetry silence exceeding NETRIQ_BLIND_SPOT_TELEMETRY_SEC (default 300s).
+        3. Missing expected event types configured on sensor.config.expected_event_types.
+        """
+        s_id = sensor_doc.get("sensor_id")
+        t_id = str(sensor_doc.get("tenant_id") or "default")
+        scope = (t_id, s_id)
+
+        if not sensor_doc.get("is_active", True) or str(sensor_doc.get("status", "")).lower() in (
+            "quarantined", "revoked", "deactivated", "disabled"
+        ):
+            self._active_blind_spots.pop(scope, None)
+            return None
+
+        hb_timeout = float(os.getenv("NETRIQ_BLIND_SPOT_HEARTBEAT_SEC", "180.0"))
+        tele_timeout = float(os.getenv("NETRIQ_BLIND_SPOT_TELEMETRY_SEC", "300.0"))
+        event_grace = float(os.getenv("NETRIQ_BLIND_SPOT_EVENT_GRACE_SEC", "120.0"))
+
+        last_hb = sensor_doc.get("last_heartbeat") or getattr(score_obj, "last_heartbeat_timestamp", None)
+        last_tele = (
+            sensor_doc.get("last_telemetry_at")
+            or (sensor_doc.get("extra_metadata") or {}).get("last_telemetry_at")
+            or getattr(score_obj, "last_telemetry_timestamp", None)
+        )
+
+        issues: List[str] = []
+        details: Dict[str, Any] = {
+            "sensor_id": s_id,
+            "tenant_id": t_id,
+            "software_type": sensor_doc.get("software_type", "unknown"),
+            "listening_interface": sensor_doc.get("listening_interface", "eth0"),
+        }
+
+        if last_hb is not None and (now - float(last_hb)) > hb_timeout:
+            hb_gap = round(now - float(last_hb), 1)
+            issues.append("heartbeat_silence")
+            details["heartbeat_gap_seconds"] = hb_gap
+
+        if last_tele is not None and (now - float(last_tele)) > tele_timeout:
+            tele_gap = round(now - float(last_tele), 1)
+            issues.append("telemetry_silence")
+            details["telemetry_gap_seconds"] = tele_gap
+
+        cfg = sensor_doc.get("config") if isinstance(sensor_doc.get("config"), dict) else {}
+        expected_types = [str(x) for x in (cfg.get("expected_event_types") or []) if x]
+        if expected_types:
+            created_at = float(sensor_doc.get("created_at") or now)
+            if (now - created_at) >= event_grace:
+                observed = set(
+                    getattr(score_obj, "observed_event_types", None)
+                    or sensor_doc.get("observed_event_types")
+                    or (sensor_doc.get("extra_metadata") or {}).get("observed_event_types")
+                    or []
+                )
+                missing = sorted(set(expected_types) - observed)
+                if missing:
+                    issues.append("missing_event_types")
+                    details["missing_event_types"] = missing
+
+        if not issues:
+            self._active_blind_spots.pop(scope, None)
+            return None
+
+        details["blind_spot_types"] = issues
+        details["detected_at"] = now
+        prev = self._active_blind_spots.get(scope)
+        is_new_or_expanded = (prev is None) or (set(prev.get("blind_spot_types", [])) != set(issues))
+        self._active_blind_spots[scope] = details
+
+        if is_new_or_expanded:
+            try:
+                await sensor_trust_engine.record_invalid_report(
+                    s_id,
+                    t_id,
+                    f"Monitoring blind spot detected ({', '.join(issues)})",
+                    details=details,
+                )
+            except Exception as trust_err:
+                logger.debug(f"[Watchdog] Blind-spot trust penalty note for {s_id}: {trust_err}")
+
+            alert = SecurityAlert(
+                severity=AlertSeverity.HIGH,
+                category=AlertCategory.SENSOR_BLIND_SPOT,
+                source="watchdog.blind_spot_detector",
+                message=f"Sensor '{s_id}' (tenant='{t_id}') blind spot detected: {', '.join(issues)}",
+                details=details,
+            )
+            await self.broadcast_alert(alert)
+
+        return details
 
     def add_alert_sink(self, sink: AlertSink) -> None:
         """Registers an additional out-of-band alert sink."""
@@ -304,6 +412,12 @@ class IndependentSecurityWatchdog:
                             continue
                         scanned += 1
                         score_obj = await sensor_trust_engine.get_or_create_trust_score(s_id, t_id)
+                        await self._evaluate_sensor_blind_spot(
+                            sensor_doc=s,
+                            score_obj=score_obj,
+                            now=now,
+                            sensor_trust_engine=sensor_trust_engine,
+                        )
                         if score_obj.trust_score < 0.50 and not await response_controller.is_sensor_contained(s_id, t_id):
                             targets = await sensor_trust_engine._resolve_network_targets(s_id, t_id, s)
                             await response_controller.handle_trust_collapse(

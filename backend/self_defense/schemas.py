@@ -105,6 +105,8 @@ class AlertCategory(str, Enum):
     INTEGRITY_VIOLATION = "INTEGRITY_VIOLATION"
     WATCHDOG_HEARTBEAT = "WATCHDOG_HEARTBEAT"
     SENSOR_ANOMALY = "SENSOR_ANOMALY"
+    SENSOR_BLIND_SPOT = "SENSOR_BLIND_SPOT"
+    CONTAINMENT_OUTCOME_FAILED = "CONTAINMENT_OUTCOME_FAILED"
     INTELLIGENCE_TAMPERING = "INTELLIGENCE_TAMPERING"
     MODEL_TAMPERING = "MODEL_TAMPERING"
     RULE_TAMPERING = "RULE_TAMPERING"
@@ -178,6 +180,8 @@ class SensorTrustScore(BaseModel):
     observation_count: int = Field(default=0)
     consecutive_healthy: int = Field(default=0)
     last_heartbeat_timestamp: Optional[float] = None
+    last_telemetry_timestamp: Optional[float] = None
+    observed_event_types: List[str] = Field(default_factory=list)
     heartbeat_intervals: List[float] = Field(default_factory=list)
     volume_history: List[int] = Field(default_factory=list)
     state_version: int = Field(default=0)

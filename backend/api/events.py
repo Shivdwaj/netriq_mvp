@@ -711,3 +711,146 @@ async def get_event_detail(event_id: str, req: Request):
         logger.error(f"[EventsAPI] Failed to get event {event_id}: {e}", exc_info=True)
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to retrieve event detail")
 
+
+# --- Cross-Sensor External Alert / UEBA / Defender Ingestion (Phase 1.3) ---
+
+class ExternalAlertItem(BaseModel):
+    external_id: Optional[str] = None
+    vendor: str = Field(default="defender", description="defender, entra_id, ueba, firewall, sysmon, generic")
+    title: str
+    severity: str = Field(default="HIGH")
+    category: Optional[str] = Field(default="identity_anomaly")
+    source_ip: Optional[str] = None
+    destination_ip: Optional[str] = None
+    destination_port: Optional[int] = 0
+    hostname: Optional[str] = None
+    user: Optional[str] = None
+    process_name: Optional[str] = None
+    mitre_technique: Optional[str] = None
+    timestamp: Optional[float] = None
+    raw: Dict[str, Any] = Field(default_factory=dict)
+
+
+class ExternalAlertBatchReq(BaseModel):
+    sensor_id: str = Field(default="external-connector")
+    alerts: List[ExternalAlertItem] = Field(..., min_length=1, max_length=500)
+
+
+@router.post(
+    "/external-alerts",
+    response_model=BatchIngestResponse,
+    status_code=status.HTTP_200_OK,
+    dependencies=[Depends(require_permission(Capabilities.INGEST_EVENTS))],
+)
+async def ingest_external_alerts(
+    payload: ExternalAlertBatchReq,
+    req: Request,
+    x_idempotency_key: Optional[str] = Header(None, alias="X-Idempotency-Key"),
+):
+    """
+    Normalizes external Defender / Entra ID / UEBA / Sysmon / Firewall alerts into NCEF
+    and routes them through durable ingestion + trust-weighted cross-sensor correlation.
+    """
+    from backend.pipeline.schemas import (
+        DetectionSource,
+        DeviceIdentity,
+        EndpointDetails,
+        EventType,
+        NetworkDetails,
+        SeverityLevel,
+    )
+
+    auth_user = getattr(req.state, "user", None)
+    if not auth_user:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication required.")
+
+    tenant_id = _extract_authenticated_tenant(req)
+    sensor_id = str(auth_user.get("sensor_id") or payload.sensor_id or "external-connector")
+
+    sev_map = {
+        "CRITICAL": SeverityLevel.CRITICAL,
+        "HIGH": SeverityLevel.HIGH,
+        "MEDIUM": SeverityLevel.MEDIUM,
+        "LOW": SeverityLevel.LOW,
+        "INFO": SeverityLevel.INFO,
+    }
+
+    normalized_batch: List[NormalizedSecurityEvent] = []
+    for item in payload.alerts:
+        vendor_l = item.vendor.strip().lower()
+        cat_l = (item.category or "").strip().lower()
+        if "auth" in cat_l or vendor_l in ("entra_id", "ueba"):
+            ev_type = EventType.USER_AUTHENTICATION
+        elif item.process_name:
+            ev_type = EventType.PROCESS_EXECUTION
+        else:
+            ev_type = EventType.ALERT
+
+        sev = sev_map.get(item.severity.strip().upper(), SeverityLevel.HIGH)
+        src_ip = item.source_ip or "0.0.0.0"
+        dst_ip = item.destination_ip or "0.0.0.0"
+
+        normalized_batch.append(
+            NormalizedSecurityEvent(
+                event_id=item.external_id or f"ext-{uuid.uuid4().hex[:16]}",
+                timestamp=format_utc_timestamp(item.timestamp),
+                event_type=ev_type,
+                detection_source=DetectionSource.ENDPOINT_AGENT if vendor_l != "firewall" else DetectionSource.NETRIQ,
+                severity=sev,
+                tenant_id=tenant_id,
+                sensor_id=sensor_id,
+                source_ip=src_ip,
+                destination_ip=dst_ip,
+                destination_port=int(item.destination_port or 0),
+                device=DeviceIdentity(
+                    ip=item.source_ip,
+                    hostname=item.hostname or "unknown",
+                    logged_in_user=item.user,
+                    is_managed=True,
+                ),
+                network=NetworkDetails(
+                    src_ip=src_ip,
+                    dst_ip=dst_ip,
+                    dst_port=int(item.destination_port or 0),
+                    direction="internal",
+                ),
+                endpoint=EndpointDetails(
+                    process_name=item.process_name,
+                    user=item.user,
+                    is_suspicious=True,
+                    suspicious_reason=item.title,
+                ),
+                evidence={
+                    "external_alert": True,
+                    "vendor": vendor_l,
+                    "title": item.title,
+                    "summary": item.title,
+                    "mitre": item.mitre_technique or "T1078 Valid Accounts",
+                    "raw": item.raw,
+                },
+            )
+        )
+
+    batch_key = x_idempotency_key or f"ext:{tenant_id}:{uuid.uuid4().hex[:16]}"
+    result = await ingest_normalized_events_durable(
+        tenant_id=tenant_id,
+        sensor_id=sensor_id,
+        batch_id=batch_key,
+        effective_idem_key=batch_key,
+        verdict=None,
+        events=normalized_batch,
+        aggregate_type="external_alerts",
+    )
+    return BatchIngestResponse(
+        status="duplicate_ignored" if result["is_duplicate_batch"] else "success",
+        batch_id=batch_key,
+        sensor_id=sensor_id,
+        is_duplicate_batch=result["is_duplicate_batch"],
+        accepted_count=result["accepted_count"],
+        duplicate_count=result["duplicate_count"],
+        accepted_event_ids=result["accepted_event_ids"],
+        duplicate_event_ids=result["duplicate_event_ids"],
+        timestamp=result["timestamp"],
+        message=f"External alerts processed: {result['accepted_count']} accepted, {result['duplicate_count']} duplicates ignored.",
+    )
+

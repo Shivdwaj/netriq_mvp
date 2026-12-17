@@ -295,6 +295,29 @@ class ARCOutboxWorker:
             actions_taken["device_quarantined"] = True
             actions_taken["network_enforced"] = True
 
+        elif event_type == "VERIFY_CONTAINMENT_OUTCOME":
+            from backend.self_defense.outbox_dispatcher import DeferredOutboxEvent
+            from backend.self_defense.outcome_verifier import outcome_verifier
+
+            verify_after = float(payload.get("verify_after") or 0.0)
+            remaining = verify_after - time.time()
+            if remaining > 0.35:
+                raise DeferredOutboxEvent(f"Verification window opens in {remaining:.2f}s")
+            if remaining > 0:
+                await asyncio.sleep(remaining)
+
+            return await outcome_verifier.verify_outcome(
+                tenant_id=tenant_id,
+                source_action=str(payload.get("source_action") or "BLOCK_IP"),
+                enforced_at=float(payload.get("enforced_at") or time.time()),
+                target_ip=payload.get("target_ip"),
+                target_mac=payload.get("target_mac"),
+                sensor_id=sensor_id or payload.get("sensor_id"),
+                response_record_id=payload.get("response_record_id"),
+                response_engine=engine,
+                attempt=int(payload.get("attempt") or 1),
+            )
+
         elif event_type == "EVENT_BUS_PUBLISH":
             from backend.pipeline import event_bus
             from backend.pipeline.schemas import NormalizedSecurityEvent
@@ -320,9 +343,11 @@ class ARCOutboxWorker:
         else:
             raise ValueError(f"Unsupported outbox event_type={event_type!r} for event {event.get('id')}")
 
+        resp_id = uuid.uuid4().hex
+        now_ts = time.time()
         await responses_repo.create(
             {
-                "id": uuid.uuid4().hex,
+                "id": resp_id,
                 "tenant_id": tenant_id,
                 "action": response_action,
                 "target_ip": str(target_ip) if target_ip else None,
@@ -334,9 +359,38 @@ class ARCOutboxWorker:
                     "outbox_id": event.get("id"),
                     **actions_taken,
                 },
-                "timestamp": time.time(),
+                "timestamp": now_ts,
             }
         )
+
+        # Schedule durable post-containment outcome verification after grace/observation delay
+        verify_enabled = os.getenv("ARC_OUTCOME_VERIFY_ENABLED", "true").strip().lower() in ("true", "1", "yes")
+        if verify_enabled and response_success and PostgresManager.is_connected() and (target_ip or target_mac or sensor_id):
+            verify_delay = max(0.01, float(os.getenv("ARC_OUTCOME_VERIFY_DELAY_SECONDS", "15.0")))
+            try:
+                from backend.database.collections import outbox_repo
+                pg_outbox = outbox_repo._active_pg_delegate()
+                if pg_outbox is not None:
+                    await pg_outbox.enqueue(
+                        tenant_id=tenant_id,
+                        aggregate_type="outcome_verification",
+                        aggregate_id=str(target_ip or sensor_id or target_mac),
+                        event_type="VERIFY_CONTAINMENT_OUTCOME",
+                        payload={
+                            "source_action": response_action,
+                            "response_record_id": resp_id,
+                            "sensor_id": sensor_id or None,
+                            "target_ip": str(target_ip) if target_ip else None,
+                            "target_mac": str(target_mac) if target_mac else None,
+                            "enforced_at": now_ts,
+                            "verify_after": now_ts + verify_delay,
+                            "attempt": 1,
+                        },
+                        idempotency_key=f"verify:{exec_key}",
+                    )
+            except Exception as v_err:
+                logger.debug(f"[ARCOutboxWorker] Could not schedule outcome verification for {exec_key}: {v_err}")
+
         return actions_taken
 
     async def _publish_heartbeat(self) -> None:

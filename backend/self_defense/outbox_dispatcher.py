@@ -25,6 +25,11 @@ OutboxExecutor = Callable[[Dict[str, Any]], Awaitable[Dict[str, Any]]]
 OutboxStateVerifier = Callable[[Dict[str, Any], str], Awaitable[Optional[Dict[str, Any]]]]
 
 
+class DeferredOutboxEvent(Exception):
+    """Raised by an executor when a durable outbox task's scheduled window has not arrived yet."""
+    pass
+
+
 class OutboxDispatcher:
     """Claims, deduplicates, executes, and completes durable PostgreSQL outbox commands."""
 
@@ -141,6 +146,17 @@ class OutboxDispatcher:
                 result = await executor(enriched_event)
                 await self._record_executed_and_complete(oid, tenant_id, exec_key, result or {"ok": True})
                 dispatched_ids.append(oid)
+            except DeferredOutboxEvent:
+                prior_attempts = max(0, int(event.get("attempts") or 1) - 1)
+                await self.outbox_repo.update(
+                    oid,
+                    {
+                        "status": "pending",
+                        "worker_id": None,
+                        "claimed_at": None,
+                        "attempts": prior_attempts,
+                    },
+                )
             except Exception as exc:
                 attempts = int(event.get("attempts") or 1)
                 if attempts >= self.max_attempts:

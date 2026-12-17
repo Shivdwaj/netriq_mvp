@@ -209,6 +209,8 @@ class SensorTrustEngine:
                 "trust_tier": state.trust_tier.value,
                 "trust_state_version": state.state_version,
                 "trust_state": state.model_dump(),
+                "last_telemetry_at": state.last_telemetry_timestamp,
+                "observed_event_types": list(state.observed_event_types or []),
                 "updated_at": state.updated_at,
             }
             if hasattr(repo, "upsert_trust_state"):
@@ -399,11 +401,15 @@ class SensorTrustEngine:
             return state
 
     async def record_telemetry_batch(
-        self, sensor_id: str, tenant_id: str, batch_size: int
+        self,
+        sensor_id: str,
+        tenant_id: str,
+        batch_size: int,
+        event_types: Optional[List[str]] = None,
     ) -> SensorTrustScore:
         """
-        Tracks flow telemetry batch volumes. Detects sudden volume spikes or drops
-        after establishing a baseline.
+        Tracks flow telemetry batch volumes and observed event coverage.
+        Detects sudden volume spikes/drops after establishing a baseline.
         """
         cache_key = (tenant_id, sensor_id)
         async with self._locks[cache_key]:
@@ -417,6 +423,11 @@ class SensorTrustEngine:
                 state = base_state.model_copy(deep=True)
                 history = list(state.volume_history or self._volume_history.get(cache_key) or [])
                 now = get_utc_now_timestamp()
+                if batch_size > 0:
+                    state.last_telemetry_timestamp = now
+                if event_types:
+                    merged_types = list(dict.fromkeys([*(state.observed_event_types or []), *(str(t) for t in event_types if t)]))
+                    state.observed_event_types = merged_types[-25:]
 
                 if len(history) >= 5:
                     mean_vol = statistics.mean(history)

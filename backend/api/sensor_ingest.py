@@ -603,8 +603,13 @@ async def _validate_and_filter_records(
         valid.append(rec)
     return valid
 
-async def _evaluate_sensor_trust_telemetry(req: Request, tenant_id: str, count: int) -> Optional[str]:
-    """Evaluates telemetry volume in SensorTrustEngine and returns trust tier tag if suspicious or untrusted."""
+async def _evaluate_sensor_trust_telemetry(
+    req: Request,
+    tenant_id: str,
+    count: int,
+    event_types: Optional[List[str]] = None,
+) -> Optional[str]:
+    """Evaluates telemetry volume and event coverage in SensorTrustEngine."""
     from backend.self_defense.sensor_trust import TrustPersistenceError
 
     try:
@@ -613,7 +618,12 @@ async def _evaluate_sensor_trust_telemetry(req: Request, tenant_id: str, count: 
             sensor_id = auth_user.get("sensor_id") or auth_user.get("sub")
             if sensor_id and tenant_id:
                 from backend.self_defense.sensor_trust import sensor_trust_engine
-                t_score = await sensor_trust_engine.record_telemetry_batch(sensor_id, tenant_id, count)
+                t_score = await sensor_trust_engine.record_telemetry_batch(
+                    sensor_id,
+                    tenant_id,
+                    count,
+                    event_types=event_types,
+                )
                 if t_score.trust_tier.value in ("suspicious", "untrusted"):
                     return t_score.trust_tier.value
     except TrustPersistenceError:
@@ -685,7 +695,14 @@ async def _handle_raw_sensor_ingest(
         durable_committed = False
         try:
             try:
-                trust_tag = await _evaluate_sensor_trust_telemetry(req, tenant_id, len(filtered_records))
+                observed_types = [
+                    str(r.get("event_type") or source_tag)
+                    for r in filtered_records
+                    if isinstance(r, dict)
+                ]
+                trust_tag = await _evaluate_sensor_trust_telemetry(
+                    req, tenant_id, len(filtered_records), event_types=observed_types
+                )
             except TrustPersistenceError as tpe:
                 raise HTTPException(
                     status_code=status.HTTP_503_SERVICE_UNAVAILABLE,

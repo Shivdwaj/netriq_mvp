@@ -199,6 +199,7 @@ async def health_check():
             "watchdog": watchdog_component,
             "watchdog_sweeps": watchdog_status["sweep_count"],
             "watchdog_sensors_scanned": watchdog_status["sensors_scanned"],
+            "blind_spots_count": watchdog_status.get("blind_spots_count", 0),
             "audit_verified_records": watchdog_status["verified_records"],
             "pipeline_integrity": "strict" if pig_strict else "legacy_compatibility",
             "enforcement_mode": (
