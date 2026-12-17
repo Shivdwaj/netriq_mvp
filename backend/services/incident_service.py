@@ -4,7 +4,14 @@ import uuid
 import ipaddress
 from typing import Dict, Any, List, Optional
 from backend.utils.logger import get_logger
-from backend.database.collections import incidents_repo, threats_repo
+from backend.database.collections import (
+    incidents_repo,
+    threats_repo,
+    incident_events_repo,
+    sensors_repo,
+    responses_repo,
+    audit_logs_repo,
+)
 from backend.services.notification_service import notification_service
 from backend.auth.roles import Role
 from backend.ai.contracts import PredictionResult, Action
@@ -444,5 +451,239 @@ class IncidentService:
             response_action=response_action,
         )
         return playbook.model_dump()
+
+    async def build_evidence_chain(self, incident_id: str, tenant_id: Optional[str] = None) -> Dict[str, Any]:
+        """
+        Builds a unified, tenant-scoped forensic evidence and explainability chain for an incident:
+        contributing sensors + live trust weights, attack timeline, adaptive response rationale,
+        sealed audit proofs, and post-containment verification status.
+        """
+        inc = await self.get_required(incident_id, tenant_id=tenant_id)
+        eff_tenant = str(inc.get("tenant_id") or tenant_id or "default")
+        extra_meta = inc.get("extra_metadata") if isinstance(inc.get("extra_metadata"), dict) else {}
+
+        src_ip = inc.get("src_ip")
+        dst_ip = inc.get("dst_ip")
+        affected_assets = list(inc.get("affected_assets") or [])
+        target_indicators = {str(x) for x in ([src_ip, dst_ip] + affected_assets) if x}
+
+        # 1. Linked incident events
+        links: List[Dict[str, Any]] = []
+        try:
+            links = await incident_events_repo.list_by_tenant(
+                tenant_id=eff_tenant,
+                filter_query={"incident_id": incident_id},
+                limit=100,
+            )
+        except Exception as e:
+            logger.debug(f"[EvidenceChain] incident_events lookup note for {incident_id}: {e}")
+
+        raw_sources: List[str] = []
+        for s in (inc.get("contributing_sources") or extra_meta.get("contributing_sources") or []):
+            if s:
+                raw_sources.append(str(s))
+        for link in links:
+            sid = link.get("sensor_id") or link.get("source")
+            if sid:
+                raw_sources.append(str(sid))
+        for ev_item in (inc.get("evidence") or []):
+            if isinstance(ev_item, dict):
+                sid = ev_item.get("sensor_id") or ev_item.get("source")
+                if sid:
+                    raw_sources.append(str(sid))
+
+        unique_sources = sorted(set(raw_sources))
+
+        # 2. Sensor trust weights & blind-spot health context
+        sensor_docs_by_id: Dict[str, Dict[str, Any]] = {}
+        try:
+            tenant_sensors = await sensors_repo.list_by_tenant(eff_tenant, limit=200)
+            for sdoc in tenant_sensors or []:
+                sid = str(sdoc.get("sensor_id") or sdoc.get("id") or "")
+                if sid:
+                    sensor_docs_by_id[sid] = sdoc
+        except Exception as e:
+            logger.debug(f"[EvidenceChain] sensors lookup note: {e}")
+
+        raw_tw = inc.get("sensor_trust_weights") or extra_meta.get("sensor_trust_weights")
+        trust_weights_recorded = raw_tw if isinstance(raw_tw, dict) else {}
+        contributing_sensors: List[Dict[str, Any]] = []
+        try:
+            from backend.self_defense.sensor_trust import sensor_trust_engine
+        except Exception:
+            sensor_trust_engine = None
+
+        for src_name in unique_sources:
+            sdoc = sensor_docs_by_id.get(src_name, {})
+            recorded_w = trust_weights_recorded.get(src_name)
+            live_trust_score = None
+            live_tier = None
+            if sensor_trust_engine is not None:
+                st_state = getattr(sensor_trust_engine, "_trust_cache", {}).get((eff_tenant, src_name))
+                if st_state is not None:
+                    live_trust_score = round(float(st_state.trust_score), 4)
+                    live_tier = getattr(st_state.tier, "value", str(st_state.tier))
+            if live_trust_score is None and sdoc.get("trust_score") is not None:
+                live_trust_score = round(float(sdoc["trust_score"]), 4)
+            effective_weight = (
+                round(float(recorded_w), 4)
+                if recorded_w is not None
+                else (live_trust_score if live_trust_score is not None else 1.0)
+            )
+            contributing_sensors.append({
+                "source_id": src_name,
+                "sensor_type": sdoc.get("sensor_type") or ("external" if ":" in src_name else "network"),
+                "trust_score": live_trust_score if live_trust_score is not None else effective_weight,
+                "trust_tier": live_tier or sdoc.get("trust_tier") or "UNKNOWN",
+                "effective_weight": effective_weight,
+                "status": sdoc.get("status") or "active",
+                "blind_spot_suspected": bool(sdoc.get("blind_spot_suspected", False)),
+            })
+
+        # 3. Asset criticality & adaptive containment decisions
+        from backend.self_defense.response_policies import (
+            ResponsePolicyEngine,
+            resolve_asset_criticality,
+        )
+
+        primary_ip = str(src_ip or (affected_assets[0] if affected_assets else "unknown"))
+        criticality = await resolve_asset_criticality(eff_tenant, primary_ip, inc)
+
+        adaptive_decisions: List[Dict[str, Any]] = []
+        response_timeline: List[Dict[str, Any]] = []
+        latest_verification: Optional[Dict[str, Any]] = None
+
+        try:
+            tenant_responses = await responses_repo.list_by_tenant(
+                tenant_id=eff_tenant,
+                limit=100,
+                sort_by=[("timestamp", -1)],
+            )
+        except Exception as e:
+            logger.debug(f"[EvidenceChain] responses lookup note: {e}")
+            tenant_responses = []
+
+        for resp in tenant_responses or []:
+            details = resp.get("details") if isinstance(resp.get("details"), dict) else {}
+            r_ip = resp.get("target_ip")
+            r_inc_id = details.get("incident_id") or resp.get("incident_id")
+            if (r_ip and str(r_ip) in target_indicators) or (r_inc_id and str(r_inc_id) == incident_id):
+                response_timeline.append({
+                    "response_id": resp.get("id"),
+                    "action": resp.get("action") or resp.get("action_taken"),
+                    "target_ip": r_ip,
+                    "success": bool(resp.get("success", False)),
+                    "outcome": details.get("outcome") or resp.get("outcome") or resp.get("reason"),
+                    "timestamp": resp.get("timestamp"),
+                })
+                ad = details.get("adaptive_decision") or resp.get("adaptive_decision")
+                if isinstance(ad, dict):
+                    adaptive_decisions.append(ad)
+                ov = details.get("outcome_verification") or resp.get("outcome_verification")
+                if isinstance(ov, dict) and latest_verification is None:
+                    latest_verification = ov
+
+        conf_raw = float(inc.get("confidence") or 0.85)
+        conf_pct = conf_raw * 100.0 if conf_raw <= 1.0 else conf_raw
+        if not adaptive_decisions:
+            fallback_decision = ResponsePolicyEngine.select_adaptive_action(
+                target_ip=primary_ip,
+                criticality=criticality,
+                severity=str(inc.get("severity") or "MEDIUM"),
+                confidence=conf_pct,
+                requested_action=str(inc.get("response_action") or "recommend_block"),
+            )
+            adaptive_decisions.append(fallback_decision.model_dump())
+
+        # 4. Sealed cryptographic audit proofs
+        sealed_audit_records: List[Dict[str, Any]] = []
+        try:
+            raw_audits = await audit_logs_repo.list_by_tenant(tenant_id=eff_tenant, limit=100)
+            raw_audits.sort(key=lambda r: float(r.get("sequence_number") or r.get("timestamp") or 0), reverse=True)
+            for aud in raw_audits:
+                res_id = str(aud.get("resource_id") or "")
+                aud_details = aud.get("details") if isinstance(aud.get("details"), dict) else {}
+                aud_action = str(aud.get("action") or "")
+                matches_target = (
+                    res_id in target_indicators
+                    or res_id in unique_sources
+                    or str(aud_details.get("incident_id") or "") == incident_id
+                )
+                if matches_target:
+                    sealed_audit_records.append({
+                        "entry_id": aud.get("entry_id") or aud.get("id"),
+                        "sequence_number": aud.get("sequence_number"),
+                        "action": aud_action,
+                        "resource_type": aud.get("resource_type"),
+                        "resource_id": res_id,
+                        "status": aud.get("status"),
+                        "entry_hash": aud.get("entry_hash"),
+                        "prev_hash": aud.get("prev_hash"),
+                        "timestamp": aud.get("timestamp"),
+                    })
+                    if (
+                        latest_verification is None
+                        and aud_action in ("CONTAINMENT_OUTCOME_VERIFIED", "CONTAINMENT_OUTCOME_FAILED")
+                    ):
+                        latest_verification = dict(aud_details)
+        except Exception as e:
+            logger.debug(f"[EvidenceChain] audit lookup note: {e}")
+
+        post_containment_verification = latest_verification or {
+            "outcome": "pending" if response_timeline else "not_applicable",
+            "verified_stopped": None,
+            "details": "No post-containment verification record attached yet.",
+        }
+
+        risk_reasoning = (
+            inc.get("risk_reasoning")
+            or extra_meta.get("risk_reasoning")
+            or inc.get("description")
+            or f"Correlated {inc.get('severity', 'MEDIUM')} threat on {primary_ip} at {conf_pct:.1f}% confidence."
+        )
+
+        return {
+            "incident_id": incident_id,
+            "incident_code": inc.get("incident_code"),
+            "tenant_id": eff_tenant,
+            "title": inc.get("title") or f"Incident {inc.get('incident_code')}",
+            "severity": str(inc.get("severity") or "MEDIUM").upper(),
+            "status": inc.get("status"),
+            "primary_target": primary_ip,
+            "asset_criticality": criticality.value,
+            "confidence": round(conf_pct / 100.0, 4),
+            "confidence_pct": round(conf_pct, 2),
+            "cross_sensor_confirmed": bool(
+                inc.get("cross_sensor_confirmed", extra_meta.get("cross_sensor_confirmed", len(contributing_sensors) >= 2))
+            ),
+            "contributing_sensors": contributing_sensors,
+            "attack_chain": inc.get("attack_chain") or [],
+            "linked_events": [
+                {
+                    "event_id": l.get("event_id"),
+                    "sensor_id": l.get("sensor_id"),
+                    "event_type": l.get("event_type"),
+                    "timestamp": l.get("timestamp"),
+                }
+                for l in links
+            ],
+            "raw_evidence": inc.get("evidence") or [],
+            "explainability": {
+                "why_flagged": risk_reasoning,
+                "why_connected": inc.get("why_connected")
+                or extra_meta.get("why_connected")
+                or (
+                    f"Grouped telemetry across {', '.join(unique_sources)} involving {primary_ip}."
+                    if unique_sources
+                    else f"Alert activity centered on {primary_ip}."
+                ),
+                "adaptive_posture": adaptive_decisions[0].get("recommended_posture"),
+                "adaptive_rationale": adaptive_decisions[0].get("rationale"),
+            },
+            "adaptive_decisions": adaptive_decisions,
+            "response_actions": response_timeline,
+            "post_containment_verification": post_containment_verification,
+            "sealed_audit_records": sealed_audit_records[:25],
+        }
 
 incident_service = IncidentService()

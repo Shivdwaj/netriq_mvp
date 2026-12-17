@@ -198,6 +198,22 @@ async def get_incident_countermeasures(incident_id: str):
         logger.error(f"Failed to get countermeasures for {incident_id}: {e}")
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to generate countermeasures")
 
+@router.get("/{incident_id}/evidence-chain", dependencies=[Depends(require_permission(Capabilities.VIEW_SMART_SUMMARY))])
+async def get_incident_evidence_chain(incident_id: str, req: Request):
+    """
+    Returns the unified, tenant-scoped evidence and explainability chain for an incident:
+    contributing sensors & trust weights, attack progression, adaptive response rationale,
+    sealed audit records, and post-containment verification outcome.
+    """
+    try:
+        tenant_id = _get_request_tenant(req)
+        return await incident_service.build_evidence_chain(incident_id, tenant_id=tenant_id)
+    except ValueError as ve:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(ve))
+    except Exception as e:
+        logger.error(f"Failed to build evidence chain for incident {incident_id}: {e}", exc_info=True)
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to build incident evidence chain")
+
 @router.get("/{incident_id}/evidence", dependencies=[Depends(require_permission(Capabilities.VIEW_SMART_SUMMARY))])
 async def list_incident_evidence(incident_id: str, req: Request):
     """

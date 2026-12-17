@@ -16,12 +16,24 @@ class ResponseLogger:
         Writes a structured audit entry to the database.
         Returns the ID of the created response record.
         """
+        ctx = context or {}
         doc = {
             "timestamp": time.time(),
+            "tenant_id": str(ctx.get("tenant_id") or "default"),
+            "action": action.value,
             "action_taken": action.value,
             "target_ip": target_ip,
+            "target_mac": ctx.get("src_mac") or ctx.get("target_mac"),
             "outcome": outcome,
-            "success": success
+            "reason": outcome,
+            "success": success,
+            "details": {
+                "outcome": outcome,
+                "action_taken": action.value,
+                "adaptive_decision": ctx.get("adaptive_decision"),
+                "incident_id": ctx.get("incident_id"),
+                "sensor_id": ctx.get("sensor_id"),
+            },
         }
         
         try:

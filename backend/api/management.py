@@ -465,3 +465,100 @@ async def recover_sensor_endpoint(sensor_id: str, body: SensorRecoveryApiReq, re
     except RecoveryError as re:
         raise HTTPException(status_code=re.status_code, detail=str(re))
 
+
+class AssetCriticalityReq(BaseModel):
+    asset_ip: str
+    criticality: str
+    asset_name: Optional[str] = None
+
+
+@router.get(
+    "/assets/criticality",
+    response_model=List[Dict[str, Any]],
+    dependencies=[Depends(require_permission(Capabilities.VIEW_SMART_SUMMARY))],
+)
+async def list_asset_criticalities(req: Request):
+    """Lists tenant-scoped asset criticality classifications used by adaptive containment."""
+    tenant_id = _get_request_tenant(req)
+    from backend.self_defense.response_policies import list_tenant_asset_criticalities
+
+    return await list_tenant_asset_criticalities(tenant_id)
+
+
+@router.put(
+    "/assets/criticality",
+    response_model=Dict[str, Any],
+    dependencies=[Depends(require_permission(Capabilities.MANAGE_ORGANIZATIONS))],
+)
+async def upsert_asset_criticality(body: AssetCriticalityReq, req: Request):
+    """Registers or updates an asset's business criticality tier for adaptive response selection."""
+    from backend.self_defense.response_policies import AssetCriticality, set_asset_criticality
+
+    try:
+        tier = AssetCriticality(str(body.criticality).strip().lower())
+    except ValueError:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid criticality '{body.criticality}'. Must be one of: workstation, server, crown_jewel, infrastructure.",
+        )
+
+    tenant_id = _get_request_tenant(req)
+    auth_user = getattr(req.state, "user", {}) or {}
+    actor = str(auth_user.get("sub") or auth_user.get("email") or "admin")
+    return await set_asset_criticality(
+        tenant_id=tenant_id,
+        asset_ip=body.asset_ip,
+        criticality=tier,
+        asset_name=body.asset_name,
+        updated_by=actor,
+    )
+
+
+class ValidationRunReq(BaseModel):
+    sla_threshold_ms: float = 5000.0
+
+
+@router.post(
+    "/validation/run",
+    response_model=Dict[str, Any],
+    dependencies=[Depends(require_permission(Capabilities.MANAGE_ORGANIZATIONS))],
+)
+async def run_adversarial_validation(req: Request, body: Optional[ValidationRunReq] = None):
+    """
+    Runs Continuous Adversarial Validation probes across cross-sensor correlation,
+    adaptive containment, and post-containment verification in an isolated sandbox.
+    """
+    from backend.self_defense.validation_runner import adversarial_validation_runner
+
+    tenant_id = _get_request_tenant(req)
+    auth_user = getattr(req.state, "user", {}) or {}
+    actor = str(auth_user.get("sub") or auth_user.get("email") or "admin")
+    sla = body.sla_threshold_ms if body is not None else 5000.0
+    return await adversarial_validation_runner.run_validation_suite(
+        tenant_id=tenant_id,
+        triggered_by=actor,
+        sla_threshold_ms=sla,
+    )
+
+
+@router.get(
+    "/validation/latest",
+    response_model=Dict[str, Any],
+    dependencies=[Depends(require_permission(Capabilities.VIEW_SMART_SUMMARY))],
+)
+async def get_latest_adversarial_validation(req: Request):
+    """Returns the most recent Continuous Adversarial Validation scorecard for the tenant."""
+    from backend.self_defense.validation_runner import adversarial_validation_runner
+
+    tenant_id = _get_request_tenant(req)
+    report = await adversarial_validation_runner.get_latest_report(tenant_id)
+    if not report:
+        return {
+            "tenant_id": tenant_id,
+            "overall_status": "NOT_RUN",
+            "message": "No continuous adversarial validation run recorded yet for this tenant.",
+        }
+    return report
+
+
+

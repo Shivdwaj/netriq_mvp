@@ -268,12 +268,21 @@ class ResponseEngine:
 
     async def handle_verdict(self, prediction: PredictionResult, action: Action, context: Dict[str, Any]) -> bool:
         """
-        Dispatches action based on the Action enum.
+        Dispatches action based on the Action enum and risk-based adaptive policy.
         Includes try/except blocks per action so downstream failures do not crash the pipeline.
         """
+        context = dict(context or {})
         target_ip = context.get("src_ip", "unknown")
         target_mac = context.get("src_mac")
+        tenant_id = str(context.get("tenant_id") or "default")
+        risk_cat = getattr(prediction, "risk_category", None)
+        sev_str = str(getattr(risk_cat, "value", risk_cat or "MEDIUM")).upper()
         reason = f"AI Verdict: {prediction.model_used} - Confidence: {prediction.confidence:.2f}%"
+
+        from backend.self_defense.response_policies import (
+            ResponsePolicyEngine,
+            resolve_asset_criticality,
+        )
 
         # Validate IP before enforcement if action requires blocking/quarantining
         if action in (Action.RECOMMEND_BLOCK, Action.QUARANTINE) and not self._is_valid_ip(target_ip):
@@ -284,6 +293,16 @@ class ResponseEngine:
         # Protect core network infrastructure (Gateway, Loopback, Broadcast, Crown Jewels)
         is_protected, protect_reason = self._is_protected_infrastructure(target_ip, context)
         if is_protected:
+            protected_decision = ResponsePolicyEngine.select_adaptive_action(
+                target_ip=target_ip,
+                criticality=await resolve_asset_criticality(tenant_id, target_ip, context),
+                severity=sev_str,
+                confidence=getattr(prediction, "confidence", 0.0),
+                requested_action=action.value,
+                is_protected_infra=True,
+                protect_reason=protect_reason,
+            )
+            context["adaptive_decision"] = protected_decision.model_dump()
             logger.info(f"Target {target_ip} is protected core network infrastructure ({protect_reason}). Bypassing enforcement action: {action.name}")
             await self.logger.log_action(action, target_ip, f"Bypassed (Core Infrastructure: {protect_reason})", True, context)
             return True
@@ -293,6 +312,17 @@ class ResponseEngine:
             logger.info(f"Target {target_ip} is whitelisted. Bypassing response action: {action.name}")
             await self.logger.log_action(action, target_ip, "Bypassed (Whitelisted)", True, context)
             return True
+
+        # Compute Risk-Based Adaptive Containment decision early for explainability and downstream gating
+        asset_criticality = await resolve_asset_criticality(tenant_id, target_ip, context)
+        adaptive_decision = ResponsePolicyEngine.select_adaptive_action(
+            target_ip=target_ip,
+            criticality=asset_criticality,
+            severity=sev_str,
+            confidence=getattr(prediction, "confidence", 0.0),
+            requested_action=action.value,
+        )
+        context["adaptive_decision"] = adaptive_decision.model_dump()
 
         # Check Autonomous Response Controller (ARC) Safe Mode / Block Suspension
         blocks_suspended = False
@@ -327,6 +357,28 @@ class ResponseEngine:
             await self.logger.log_action(action, target_ip, outcome_msg, True, context)
             asyncio.create_task(self._notify_incident_service(target_ip, prediction, action, False))
             return True
+
+        # Apply Risk-Based Adaptive Containment Posture
+        if action in (Action.RECOMMEND_BLOCK, Action.QUARANTINE):
+            if not adaptive_decision.enforce_automatically:
+                logger.warning(
+                    f"[AdaptiveContainment] Holding disruptive enforcement for {target_ip} "
+                    f"(tier={asset_criticality.value}, posture={adaptive_decision.recommended_posture.value}): "
+                    f"{adaptive_decision.rationale}"
+                )
+                outcome_msg = (
+                    f"Adaptive Policy ({adaptive_decision.recommended_posture.value} / "
+                    f"{asset_criticality.value}): Guided Review"
+                )
+                await self.logger.log_action(Action.NOTIFY, target_ip, outcome_msg, True, context)
+                asyncio.create_task(self._notify_incident_service(target_ip, prediction, Action.NOTIFY, False))
+                return True
+            if action == Action.QUARANTINE and adaptive_decision.effective_action == Action.RECOMMEND_BLOCK.value:
+                logger.info(
+                    f"[AdaptiveContainment] Adapting {action.name} -> RECOMMEND_BLOCK for {target_ip} "
+                    f"(tier={asset_criticality.value}, posture={adaptive_decision.recommended_posture.value})."
+                )
+                action = Action.RECOMMEND_BLOCK
 
         # Validate MAC identity before Layer 2 quarantine to prevent IP spoofing & switch port isolation
         if action == Action.QUARANTINE:
