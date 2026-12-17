@@ -8,6 +8,8 @@ outcome verification layers using isolated RFC 5737 test targets and NoOp
 sandbox adapters so production infrastructure is never altered.
 """
 
+import asyncio
+import os
 import time
 import uuid
 from typing import Any, Dict, List, Optional
@@ -39,6 +41,50 @@ class AdversarialValidationRunner:
     Executes continuous, non-destructive adversary validation checks across NetrIQ's
     correlation, adaptive response, and post-containment verification pipeline.
     """
+
+    def __init__(self) -> None:
+        self._task: Optional[asyncio.Task] = None
+        self._running: bool = False
+        self._interval_seconds: float = max(
+            30.0, float(os.getenv("NETRIQ_BAS_INTERVAL_SECONDS", "3600"))
+        )
+
+    def start_background(self, tenant_id: str = "default") -> None:
+        """Starts the periodic continuous adversarial validation background loop."""
+        if self._task is not None and not self._task.done():
+            return
+        self._running = True
+        self._task = asyncio.create_task(self._run_loop(tenant_id=tenant_id))
+        logger.info(
+            f"[ValidationRunner] Scheduled Continuous Adversarial Validation started "
+            f"(interval={self._interval_seconds}s)."
+        )
+
+    async def stop_async(self) -> None:
+        """Stops the periodic continuous adversarial validation background loop cleanly."""
+        self._running = False
+        if self._task is not None and not self._task.done():
+            self._task.cancel()
+            await asyncio.gather(self._task, return_exceptions=True)
+        self._task = None
+
+    async def _run_loop(self, tenant_id: str = "default") -> None:
+        initial_delay = max(1.0, float(os.getenv("NETRIQ_BAS_INITIAL_DELAY_SECONDS", "30")))
+        try:
+            await asyncio.sleep(initial_delay)
+            while self._running:
+                try:
+                    await self.run_validation_suite(
+                        tenant_id=tenant_id,
+                        triggered_by="scheduler:continuous_bas",
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as loop_err:
+                    logger.warning(f"[ValidationRunner] Scheduled probe error: {loop_err}")
+                await asyncio.sleep(self._interval_seconds)
+        except asyncio.CancelledError:
+            return
 
     @staticmethod
     def _latest_setting_key(tenant_id: str) -> str:

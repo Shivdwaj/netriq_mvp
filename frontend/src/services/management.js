@@ -68,6 +68,48 @@ export const managementService = {
       ...heartbeatData
     }, { headers });
     return response.data;
+  },
+
+  async getAssetCriticalities() {
+    const response = await api.get('/management/assets/criticality');
+    return response.data;
+  },
+
+  async upsertAssetCriticality(payload) {
+    const response = await api.put('/management/assets/criticality', payload);
+    return response.data;
+  },
+
+  async runValidation(slaThresholdMs = 5000.0) {
+    const response = await api.post('/management/validation/run', {
+      sla_threshold_ms: slaThresholdMs
+    });
+    return response.data;
+  },
+
+  async getLatestValidation() {
+    const response = await api.get('/management/validation/latest');
+    return response.data;
+  },
+
+  async listDecoys() {
+    const response = await api.get('/management/decoys');
+    return response.data;
+  },
+
+  async createDecoy(payload) {
+    const response = await api.post('/management/decoys', payload);
+    return response.data;
+  },
+
+  async deleteDecoy(decoyIp) {
+    const response = await api.delete(`/management/decoys/${encodeURIComponent(decoyIp)}`);
+    return response.data;
+  },
+
+  async ingestExternalAlert(payload) {
+    const response = await api.post('/events/external-alerts', payload);
+    return response.data;
   }
 };
 

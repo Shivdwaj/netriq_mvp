@@ -36,6 +36,7 @@ class DeviceActivityTracker:
         self.c2_attempts: List[Dict[str, Any]] = []
         self.suspicious_processes: List[Dict[str, Any]] = []
         self.identity_anomalies: List[Dict[str, Any]] = []
+        self.decoy_hits: List[Dict[str, Any]] = []
         self.active_incident_id: Optional[str] = None
         self.last_updated: float = time.time()
 
@@ -52,6 +53,7 @@ class DeviceActivityTracker:
         self.c2_attempts = [e for e in self.events if e.get("stage") == "c2_exfil"]
         self.suspicious_processes = [e for e in self.events if e.get("stage") == "malicious_process"]
         self.identity_anomalies = [e for e in self.events if e.get("stage") == "identity_anomaly"]
+        self.decoy_hits = [e for e in self.events if e.get("stage") == "decoy_interaction"]
 
 class MultiTenantTrackerMap(dict):
     """
@@ -507,6 +509,70 @@ class CorrelationEngine:
             async def _claim_guard() -> None:
                 await self._assert_claim_still_owned(event, claim_token, lost_evt)
 
+            tid = getattr(event, "tenant_id", None) or "default"
+            # Check Deception / Canary Decoy Interaction FIRST before any Layer 3 short-circuit
+            try:
+                from backend.self_defense.deception import decoy_manager
+                early_decoy_hit = await decoy_manager.is_decoy_hit(
+                    tid,
+                    getattr(event, "destination_ip", None),
+                    getattr(event, "destination_port", None),
+                )
+            except Exception:
+                early_decoy_hit = None
+
+            if early_decoy_hit is not None:
+                now = time.time()
+                tracker = await self._get_tracker(device_key, tid)
+                ev_source_str = getattr(event.detection_source, "value", event.detection_source)
+                ev_vendor = str((event.evidence or {}).get("vendor") or ev_source_str)
+                trust_weight = await self._get_sensor_trust_weight(getattr(event, "sensor_id", None), tid)
+                dst_ip = str(event.destination_ip)
+                dst_port = int(event.destination_port or 0)
+                decoy_ev = {
+                    "event_id": event.event_id,
+                    "sensor_id": getattr(event, "sensor_id", None),
+                    "sensor_trust_score": trust_weight,
+                    "timestamp": now,
+                    "type": getattr(event.event_type, "value", event.event_type),
+                    "source": ev_source_str,
+                    "source_vendor": ev_vendor,
+                    "src_ip": event.source_ip,
+                    "dst_ip": dst_ip,
+                    "dst_port": dst_port,
+                    "protocol": event.protocol,
+                    "stage": "decoy_interaction",
+                    "decoy_hit": True,
+                    "decoy_info": early_decoy_hit,
+                    "mitre": "T1046 / T1083 Network Deception Canary",
+                    "summary": (
+                        f"Deception canary trap triggered: unauthorized probe to decoy {dst_ip}:{dst_port} "
+                        f"({early_decoy_hit.get('decoy_type', 'canary_host')})"
+                    ),
+                }
+                try:
+                    from backend.self_defense.audit_ledger import audit_ledger
+                    await audit_ledger.append_entry(
+                        action="DECOY_CANARY_TRIGGERED",
+                        resource_type="deception",
+                        resource_id=dst_ip,
+                        tenant_id=tid,
+                        details={
+                            "src_ip": event.source_ip,
+                            "dst_ip": dst_ip,
+                            "dst_port": dst_port,
+                            "decoy_type": early_decoy_hit.get("decoy_type"),
+                        },
+                        status="ALERT",
+                    )
+                except Exception:
+                    pass
+                tracker.events.append(decoy_ev)
+                tracker.prune(now)
+                await self._evaluate_and_synthesize_incident(tracker, event, claim_guard=_claim_guard)
+                await self._complete_event_claim(event, claim_token, lost_evt=lost_evt)
+                return
+
             # 0. Dispatch to Layer 3 Detection Engines (Signature, Rule, Behaviour)
             try:
                 from backend.detection import detection_manager
@@ -671,6 +737,7 @@ class CorrelationEngine:
         has_c2 = len(tracker.c2_attempts) > 0
         has_malicious_proc = len(tracker.suspicious_processes) > 0
         has_identity_anomaly = len(tracker.identity_anomalies) > 0
+        has_decoy_hit = len(getattr(tracker, "decoy_hits", [])) > 0
 
         all_sources = {
             str(e.get("source_vendor") or e.get("source"))
@@ -696,6 +763,9 @@ class CorrelationEngine:
         if has_identity_anomaly:
             stages.append("identity_anomaly")
             attack_chain.append("Stage 0: Identity / Endpoint Signal (T1078) - Unusual authentication or external alert")
+        if has_decoy_hit:
+            stages.append("decoy_interaction")
+            attack_chain.append("Deception Canary Triggered (T1046): Interaction with controlled decoy host")
         if is_port_scan:
             stages.append("reconnaissance")
             attack_chain.append(f"Stage 1: Discovery (T1046) - Probed {unique_ports} ports across {unique_ips} hosts")
@@ -716,6 +786,7 @@ class CorrelationEngine:
         obs_count = len(tracker.events)
         should_trigger = (
             len(attack_chain) >= 2 or
+            has_decoy_hit or
             has_malicious_proc or
             is_port_scan or
             obs_count >= self.config.min_observations_for_incident
@@ -755,8 +826,15 @@ class CorrelationEngine:
 
         final_confidence = risk.confidence_score
         final_conf_label = risk.confidence_label
+        final_severity = risk.severity_label
         final_why = explanation.why_connected
         final_reasoning = explanation.risk_reasoning
+
+        if has_decoy_hit:
+            final_severity = "CRITICAL"
+            final_confidence = max(final_confidence, 0.96)
+            final_conf_label = "CONFIRMED"
+            final_reasoning = f"{final_reasoning} Deception Canary Triggered: Unauthorized interaction with decoy asset."
 
         if cross_sensor_confirmed:
             attack_chain.append(
@@ -766,7 +844,7 @@ class CorrelationEngine:
             if final_confidence >= 0.85:
                 final_conf_label = "CONFIRMED"
             final_why = f"{final_why} Corroborated independently across sensors: {', '.join(sorted(trusted_sources))}."
-        elif all_sources and not trusted_sources:
+        elif all_sources and not trusted_sources and not has_decoy_hit:
             final_confidence = min(final_confidence, 0.45)
             final_conf_label = "NEEDS_VALIDATION"
             final_reasoning = f"{final_reasoning} Down-weighted: contributing sensors currently untrusted (< 0.50)."
@@ -775,8 +853,8 @@ class CorrelationEngine:
             tracker=tracker,
             event=latest_event,
             title=explanation.title,
-            incident_type=explanation.incident_type,
-            severity=risk.severity_label,
+            incident_type="Deception Canary Triggered" if has_decoy_hit else explanation.incident_type,
+            severity=final_severity,
             confidence=final_confidence,
             confidence_label=final_conf_label,
             attack_chain=attack_chain,
@@ -789,6 +867,7 @@ class CorrelationEngine:
                 "contributing_sources": sorted(all_sources),
                 "trusted_sources": sorted(trusted_sources),
                 "cross_sensor_confirmed": cross_sensor_confirmed,
+                "decoy_triggered": has_decoy_hit,
             },
             claim_guard=claim_guard,
         )

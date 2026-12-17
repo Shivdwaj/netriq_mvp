@@ -96,4 +96,13 @@ export const incidentService = {
     const response = await api.get(`/incidents/${incidentId}/countermeasures`);
     return response.data;
   },
+
+  /**
+   * Retrieves unified attack evidence, sensor trust weights, adaptive policy rationale,
+   * post-containment verification status, and sealed audit proofs.
+   */
+  async getEvidenceChain(incidentId) {
+    const response = await api.get(`/incidents/${incidentId}/evidence-chain`);
+    return response.data;
+  },
 };

@@ -68,17 +68,32 @@ export const Sensors = () => {
     loading: false,
   });
 
+  // Assurance / Deception / Asset Criticality state
+  const [validationReport, setValidationReport] = useState(null);
+  const [runningValidation, setRunningValidation] = useState(false);
+  const [assetCriticalities, setAssetCriticalities] = useState([]);
+  const [assetForm, setAssetForm] = useState({ asset_ip: '', criticality: 'crown_jewel', asset_name: '' });
+  const [decoys, setDecoys] = useState([]);
+  const [decoyForm, setDecoyForm] = useState({ decoy_ip: '', decoy_type: 'canary_host', description: '' });
+  const [extAlertStatus, setExtAlertStatus] = useState(null);
+
   // Load sensors and fleet telemetry
   const fetchFleet = useCallback(async () => {
     try {
       setIsLoading(true);
       setError(null);
-      const [sensorList, matrix] = await Promise.all([
+      const [sensorList, matrix, latestVal, critList, decoyList] = await Promise.all([
         managementService.getSensors(),
         managementService.getFleetVersionMatrix().catch(() => null),
+        managementService.getLatestValidation().catch(() => null),
+        managementService.getAssetCriticalities().catch(() => []),
+        managementService.listDecoys().catch(() => []),
       ]);
       setSensors(sensorList || []);
       setVersionMatrix(matrix);
+      setValidationReport(latestVal);
+      setAssetCriticalities(critList || []);
+      setDecoys(decoyList || []);
     } catch (err) {
       console.error('Failed to fetch software sensor fleet:', err);
       setError('Unable to load software sensor fleet. Please check backend connection.');
@@ -331,6 +346,26 @@ export const Sensors = () => {
           }`}
         >
           Tenant & Organisation Profile
+        </button>
+        <button
+          onClick={() => setActiveTab('assurance')}
+          className={`px-3 py-1.5 rounded-lg font-medium transition-colors cursor-pointer ${
+            activeTab === 'assurance'
+              ? 'bg-[#202D36] text-[#E7ECEF] border border-[#2A3944]'
+              : 'text-[#9AA8B2] hover:text-[#E7ECEF]'
+          }`}
+        >
+          Adversarial Validation (BAS)
+        </button>
+        <button
+          onClick={() => setActiveTab('deception')}
+          className={`px-3 py-1.5 rounded-lg font-medium transition-colors cursor-pointer ${
+            activeTab === 'deception'
+              ? 'bg-[#202D36] text-[#E7ECEF] border border-[#2A3944]'
+              : 'text-[#9AA8B2] hover:text-[#E7ECEF]'
+          }`}
+        >
+          Criticality &amp; Deception Canaries
         </button>
       </div>
 
@@ -638,6 +673,266 @@ export const Sensors = () => {
             </div>
           </div>
         </Card>
+      )}
+
+      {/* TAB E: CONTINUOUS ADVERSARIAL VALIDATION & EXTERNAL ALERT PROBE */}
+      {activeTab === 'assurance' && (
+        <Card className="bg-[#19242E] border border-[#2A3944] shadow-none rounded-lg p-5 space-y-5">
+          <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-[#2A3944]">
+            <div>
+              <h3 className="text-sm font-semibold text-[#E7ECEF] flex items-center gap-2">
+                <ShieldCheck className="w-4 h-4 text-[#50C878]" />
+                Continuous Adversarial Validation Scorecard
+              </h3>
+              <p className="text-xs text-[#9AA8B2]">
+                Safely validates cross-sensor correlation, adaptive policy selection, and containment verification in an isolated sandbox.
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              {role === 'admin' && (
+                <Button
+                  size="sm"
+                  disabled={runningValidation}
+                  onClick={async () => {
+                    try {
+                      setRunningValidation(true);
+                      const res = await managementService.runValidation(5000);
+                      setValidationReport(res);
+                    } catch (err) {
+                      alert(err.response?.data?.detail || 'Failed to execute validation suite');
+                    } finally {
+                      setRunningValidation(false);
+                    }
+                  }}
+                  className="bg-[#cc5500] hover:bg-[#b54800] text-white text-xs"
+                >
+                  {runningValidation ? 'Running Probes...' : 'Run Validation Suite'}
+                </Button>
+              )}
+              {role === 'admin' && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={async () => {
+                    try {
+                      const res = await managementService.ingestExternalAlert({
+                        sensor_id: 'external-ui-probe',
+                        alerts: [
+                          {
+                            vendor: 'entra_id',
+                            title: 'UEBA Suspicious Sign-In Probe',
+                            severity: 'HIGH',
+                            category: 'auth_anomaly',
+                            source_ip: '198.51.100.240',
+                            user: 'probe@corp.local',
+                          },
+                        ],
+                      });
+                      setExtAlertStatus(`Accepted ${res.accepted_count} external alert(s) into correlation.`);
+                    } catch (err) {
+                      setExtAlertStatus(err.response?.data?.detail || 'External alert ingest failed');
+                    }
+                  }}
+                  className="border-[#2A3944] text-[#E7ECEF] text-xs"
+                >
+                  Test External SIEM/UEBA Ingest
+                </Button>
+              )}
+            </div>
+          </div>
+
+          {extAlertStatus && (
+            <div className="p-2.5 rounded bg-[#101820] border border-[#2A3944] text-xs font-mono text-[#50C878]">
+              {extAlertStatus}
+            </div>
+          )}
+
+          {validationReport && validationReport.overall_status !== 'NOT_RUN' ? (
+            <div className="space-y-4">
+              <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs">
+                <div className="p-3 rounded bg-[#101820] border border-[#2A3944]">
+                  <span className="text-[10px] font-mono text-[#9AA8B2]">OVERALL STATUS</span>
+                  <div className={`text-base font-bold font-mono ${validationReport.overall_status === 'PASS' ? 'text-[#50C878]' : 'text-[#b83a2e]'}`}>
+                    {validationReport.overall_status}
+                  </div>
+                </div>
+                <div className="p-3 rounded bg-[#101820] border border-[#2A3944]">
+                  <span className="text-[10px] font-mono text-[#9AA8B2]">CHECKS PASSED</span>
+                  <div className="text-base font-bold font-mono text-[#E7ECEF]">
+                    {validationReport.passed_checks} / {validationReport.total_checks}
+                  </div>
+                </div>
+                <div className="p-3 rounded bg-[#101820] border border-[#2A3944]">
+                  <span className="text-[10px] font-mono text-[#9AA8B2]">LATENCY / SLA</span>
+                  <div className="text-base font-bold font-mono text-[#E7ECEF]">
+                    {validationReport.total_latency_ms}ms
+                  </div>
+                </div>
+                <div className="p-3 rounded bg-[#101820] border border-[#2A3944]">
+                  <span className="text-[10px] font-mono text-[#9AA8B2]">BACKGROUND SCHEDULER</span>
+                  <div className="text-base font-bold font-mono text-[#cc8833]">
+                    {validationReport.scheduler_active ? 'ACTIVE' : 'ON_DEMAND'}
+                  </div>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                {(validationReport.checks || []).map((chk) => (
+                  <div key={chk.name} className="p-3 rounded bg-[#101820] border border-[#2A3944] text-xs space-y-1">
+                    <div className="flex items-center justify-between font-mono">
+                      <span className="font-bold text-[#E7ECEF]">{chk.name}</span>
+                      <span className={chk.passed ? 'text-[#50C878] font-bold' : 'text-[#b83a2e] font-bold'}>
+                        {chk.passed ? 'PASS' : 'FAIL'} ({chk.latency_ms}ms)
+                      </span>
+                    </div>
+                    {chk.error && <div className="text-[#b83a2e] font-mono text-[11px]">{chk.error}</div>}
+                  </div>
+                ))}
+              </div>
+            </div>
+          ) : (
+            <div className="p-6 text-center text-xs text-[#9AA8B2]">
+              No validation run recorded yet for this tenant. Click &quot;Run Validation Suite&quot; to test end-to-end resilience.
+            </div>
+          )}
+        </Card>
+      )}
+
+      {/* TAB F: ASSET CRITICALITY & NETWORK DECEPTION CANARIES */}
+      {activeTab === 'deception' && (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <Card className="bg-[#19242E] border border-[#2A3944] shadow-none rounded-lg p-5 space-y-4">
+            <div>
+              <h3 className="text-sm font-semibold text-[#E7ECEF] flex items-center gap-2">
+                <Server className="w-4 h-4 text-[#cc8833]" />
+                Risk-Based Asset Criticality Tiers
+              </h3>
+              <p className="text-xs text-[#9AA8B2]">
+                Governs adaptive containment: workstations isolate fast, servers block surgically at L3, and crown jewels require dual approval.
+              </p>
+            </div>
+            {role === 'admin' && (
+              <div className="flex flex-wrap gap-2">
+                <input
+                  type="text"
+                  placeholder="Asset IP (e.g. 10.0.1.10)"
+                  value={assetForm.asset_ip}
+                  onChange={(e) => setAssetForm({ ...assetForm, asset_ip: e.target.value })}
+                  className="bg-[#101820] border border-[#2A3944] rounded px-2.5 py-1.5 text-xs text-[#E7ECEF] flex-1 min-w-[140px]"
+                />
+                <select
+                  value={assetForm.criticality}
+                  onChange={(e) => setAssetForm({ ...assetForm, criticality: e.target.value })}
+                  className="bg-[#101820] border border-[#2A3944] rounded px-2.5 py-1.5 text-xs text-[#E7ECEF]"
+                >
+                  <option value="workstation">workstation</option>
+                  <option value="server">server</option>
+                  <option value="crown_jewel">crown_jewel</option>
+                  <option value="infrastructure">infrastructure</option>
+                </select>
+                <Button
+                  size="sm"
+                  onClick={async () => {
+                    if (!assetForm.asset_ip.trim()) return;
+                    try {
+                      await managementService.upsertAssetCriticality(assetForm);
+                      setAssetForm({ asset_ip: '', criticality: 'crown_jewel', asset_name: '' });
+                      fetchFleet();
+                    } catch (err) {
+                      alert(err.response?.data?.detail || 'Failed to save asset criticality');
+                    }
+                  }}
+                  className="bg-[#cc5500] hover:bg-[#b54800] text-white text-xs"
+                >
+                  Save Tier
+                </Button>
+              </div>
+            )}
+            <div className="space-y-2 max-h-64 overflow-y-auto">
+              {assetCriticalities.length === 0 ? (
+                <div className="text-xs text-[#9AA8B2]">No explicit asset tiers registered; defaults to workstation.</div>
+              ) : (
+                assetCriticalities.map((a) => (
+                  <div key={a.asset_ip} className="p-2.5 rounded bg-[#101820] border border-[#2A3944] flex items-center justify-between text-xs font-mono">
+                    <span className="text-[#E7ECEF]">{a.asset_ip}</span>
+                    <span className="text-[#cc8833] uppercase font-bold">{a.criticality}</span>
+                  </div>
+                ))
+              )}
+            </div>
+          </Card>
+
+          <Card className="bg-[#19242E] border border-[#2A3944] shadow-none rounded-lg p-5 space-y-4">
+            <div>
+              <h3 className="text-sm font-semibold text-[#E7ECEF] flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 text-[#b83a2e]" />
+                Network Deception &amp; Decoy Canaries
+              </h3>
+              <p className="text-xs text-[#9AA8B2]">
+                Controlled canary host IPs that legitimate users never touch. Any probe triggers a CRITICAL deception alert.
+              </p>
+            </div>
+            {role === 'admin' && (
+              <div className="flex flex-wrap gap-2">
+                <input
+                  type="text"
+                  placeholder="Decoy IP (e.g. 10.0.99.250)"
+                  value={decoyForm.decoy_ip}
+                  onChange={(e) => setDecoyForm({ ...decoyForm, decoy_ip: e.target.value })}
+                  className="bg-[#101820] border border-[#2A3944] rounded px-2.5 py-1.5 text-xs text-[#E7ECEF] flex-1 min-w-[140px]"
+                />
+                <input
+                  type="text"
+                  placeholder="Description"
+                  value={decoyForm.description}
+                  onChange={(e) => setDecoyForm({ ...decoyForm, description: e.target.value })}
+                  className="bg-[#101820] border border-[#2A3944] rounded px-2.5 py-1.5 text-xs text-[#E7ECEF] flex-1 min-w-[140px]"
+                />
+                <Button
+                  size="sm"
+                  onClick={async () => {
+                    if (!decoyForm.decoy_ip.trim()) return;
+                    try {
+                      await managementService.createDecoy(decoyForm);
+                      setDecoyForm({ decoy_ip: '', decoy_type: 'canary_host', description: '' });
+                      fetchFleet();
+                    } catch (err) {
+                      alert(err.response?.data?.detail || 'Failed to register decoy');
+                    }
+                  }}
+                  className="bg-[#cc5500] hover:bg-[#b54800] text-white text-xs"
+                >
+                  Deploy Canary
+                </Button>
+              </div>
+            )}
+            <div className="space-y-2 max-h-64 overflow-y-auto">
+              {decoys.length === 0 ? (
+                <div className="text-xs text-[#9AA8B2]">No deception canaries deployed for this tenant.</div>
+              ) : (
+                decoys.map((d) => (
+                  <div key={d.decoy_ip} className="p-2.5 rounded bg-[#101820] border border-[#2A3944] flex items-center justify-between text-xs font-mono">
+                    <div>
+                      <span className="text-[#E7ECEF] font-bold">{d.decoy_ip}</span>
+                      <span className="text-[#9AA8B2] ml-2">{d.description}</span>
+                    </div>
+                    {role === 'admin' && (
+                      <button
+                        onClick={async () => {
+                          await managementService.deleteDecoy(d.decoy_ip);
+                          fetchFleet();
+                        }}
+                        className="text-[#b83a2e] hover:underline text-[11px] cursor-pointer"
+                      >
+                        Remove
+                      </button>
+                    )}
+                  </div>
+                ))
+              )}
+            </div>
+          </Card>
+        </div>
       )}
 
       {/* ========================================================= */}

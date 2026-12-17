@@ -79,6 +79,8 @@ export const IncidentDetailDrawer = ({
   const [isSavingNotes, setIsSavingNotes] = useState(false);
   const [blockedComputers, setBlockedComputers] = useState([]);
   const [selectedDeviceActivityIp, setSelectedDeviceActivityIp] = useState(null);
+  const [evidenceChain, setEvidenceChain] = useState(null);
+  const [isLoadingEvidenceChain, setIsLoadingEvidenceChain] = useState(false);
 
   // Investigation & Notes state
   const [newNoteContent, setNewNoteContent] = useState('');
@@ -219,8 +221,31 @@ export const IncidentDetailDrawer = ({
     if (incident) {
       setNotesText(incident.notes || '');
       setActiveTab('incident_overview');
+      setEvidenceChain(null);
     }
   }, [incident]);
+
+  // Load unified evidence & explainability chain
+  useEffect(() => {
+    if (!isOpen || !incident?.id) return;
+    let active = true;
+    setIsLoadingEvidenceChain(true);
+    incidentService
+      .getEvidenceChain(incident.id)
+      .then((chain) => {
+        if (active) setEvidenceChain(chain || null);
+      })
+      .catch((err) => {
+        console.error('Failed to load evidence chain:', err);
+        if (active) setEvidenceChain(null);
+      })
+      .finally(() => {
+        if (active) setIsLoadingEvidenceChain(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [isOpen, incident?.id]);
 
   // Load real traffic flows for affected host from database
   useEffect(() => {
@@ -534,6 +559,24 @@ export const IncidentDetailDrawer = ({
               </div>
               <span className="text-[11px] font-mono text-[#a08070]">
                 {investigationNotes.length} notes • {assignedTo || 'Unassigned'}
+              </span>
+            </button>
+
+            {/* Tab 3b: Evidence & Trust Chain Explainability */}
+            <button
+              onClick={() => setActiveTab('evidence_chain')}
+              className={`w-full text-left px-3 py-2.5 rounded-lg transition-all flex flex-col gap-1 cursor-pointer ${
+                activeTab === 'evidence_chain'
+                  ? 'bg-[#5c3d38] text-[#f8f4e7] border border-[#6b4c45] shadow-sm'
+                  : 'text-[#d4bfb0] hover:text-[#f8f4e7] hover:bg-[#5c3d38]/50'
+              }`}
+            >
+              <div className="flex items-center gap-2">
+                <ShieldAlert className="w-4 h-4 text-[#cc8833]" />
+                <span className="text-xs font-semibold font-sans">Evidence &amp; Trust Chain</span>
+              </div>
+              <span className="text-[11px] font-mono text-[#a08070]">
+                {evidenceChain?.contributing_sensors?.length || 0} sensors • {evidenceChain?.asset_criticality || 'tier'}
               </span>
             </button>
 
@@ -1699,6 +1742,120 @@ export const IncidentDetailDrawer = ({
                     </div>
                   )}
                 </div>
+              </div>
+            )}
+
+            {/* ========================================================= */}
+            {/* VIEW 7: UNIFIED EVIDENCE, TRUST & ADAPTIVE EXPLAINABILITY */}
+            {/* ========================================================= */}
+            {activeTab === 'evidence_chain' && (
+              <div className="flex-1 p-6 overflow-y-auto space-y-4">
+                {isLoadingEvidenceChain ? (
+                  <div className="p-10 text-center text-xs text-[#d4bfb0] font-mono">
+                    Synthesizing multi-sensor evidence chain and cryptographic audit proofs...
+                  </div>
+                ) : !evidenceChain ? (
+                  <div className="p-8 text-center text-xs text-[#a08070] bg-[#4a3330] border border-[#6b4c45] rounded-lg">
+                    Evidence explainability chain unavailable for this record.
+                  </div>
+                ) : (
+                  <div className="space-y-4">
+                    {/* Summary Badges */}
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                      <div className="bg-[#4a3330] border border-[#6b4c45] rounded-lg p-3.5 space-y-1">
+                        <div className="text-[10px] font-mono uppercase text-[#a08070]">Asset Criticality Tier</div>
+                        <div className="text-sm font-bold font-mono uppercase text-[#f8f4e7]">
+                          {evidenceChain.asset_criticality || 'workstation'}
+                        </div>
+                        <div className="text-[11px] text-[#d4bfb0] font-mono">Target: {evidenceChain.primary_target}</div>
+                      </div>
+                      <div className="bg-[#4a3330] border border-[#6b4c45] rounded-lg p-3.5 space-y-1">
+                        <div className="text-[10px] font-mono uppercase text-[#a08070]">Adaptive Posture</div>
+                        <div className="text-sm font-bold font-mono text-[#cc8833]">
+                          {evidenceChain.explainability?.adaptive_posture || 'BLOCK_IP'}
+                        </div>
+                        <div className="text-[11px] text-[#d4bfb0]">
+                          {evidenceChain.cross_sensor_confirmed ? 'Cross-Sensor Confirmed' : 'Single-Plane Detection'}
+                        </div>
+                      </div>
+                      <div className="bg-[#4a3330] border border-[#6b4c45] rounded-lg p-3.5 space-y-1">
+                        <div className="text-[10px] font-mono uppercase text-[#a08070]">Outcome Verification</div>
+                        <div className="text-sm font-bold font-mono text-[#50C878]">
+                          {evidenceChain.post_containment_verification?.outcome || 'pending'}
+                        </div>
+                        <div className="text-[11px] text-[#d4bfb0]">
+                          Confidence: {evidenceChain.confidence_pct}%
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Why Flagged & Adaptive Rationale */}
+                    <div className="bg-[#4a3330] border border-[#6b4c45] rounded-lg p-4 space-y-2.5 text-xs">
+                      <h4 className="text-[11px] font-bold uppercase tracking-wider text-[#f8f4e7]">
+                        Detection &amp; Response Rationale
+                      </h4>
+                      <div className="bg-[#3b2a27] border border-[#6b4c45] rounded p-3 text-[#f8f4e7]">
+                        <span className="font-mono text-[10px] text-[#a08070] block mb-0.5">WHY FLAGGED</span>
+                        {evidenceChain.explainability?.why_flagged}
+                      </div>
+                      <div className="bg-[#3b2a27] border border-[#6b4c45] rounded p-3 text-[#d4bfb0]">
+                        <span className="font-mono text-[10px] text-[#a08070] block mb-0.5">WHY CONNECTED</span>
+                        {evidenceChain.explainability?.why_connected}
+                      </div>
+                      <div className="bg-[#3b2a27] border border-[#6b4c45] rounded p-3 text-[#cc8833]">
+                        <span className="font-mono text-[10px] text-[#a08070] block mb-0.5">ADAPTIVE DECISION RATIONALE</span>
+                        {evidenceChain.explainability?.adaptive_rationale}
+                      </div>
+                    </div>
+
+                    {/* Contributing Sensors & Trust Weights */}
+                    <div className="bg-[#4a3330] border border-[#6b4c45] rounded-lg p-4 space-y-2.5">
+                      <h4 className="text-[11px] font-bold uppercase tracking-wider text-[#f8f4e7]">
+                        Contributing Sensors &amp; Trust Weights ({evidenceChain.contributing_sensors?.length || 0})
+                      </h4>
+                      {(!evidenceChain.contributing_sensors || evidenceChain.contributing_sensors.length === 0) ? (
+                        <div className="text-xs text-[#a08070]">No external or sensor-specific provenance attached.</div>
+                      ) : (
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                          {evidenceChain.contributing_sensors.map((sensor) => (
+                            <div key={sensor.source_id} className="p-3 rounded bg-[#3b2a27] border border-[#6b4c45] text-xs space-y-1">
+                              <div className="flex items-center justify-between">
+                                <span className="font-mono font-bold text-[#f8f4e7]">{sensor.source_id}</span>
+                                <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-[#4a3330] text-[#cc8833]">
+                                  Weight {Math.round((sensor.effective_weight ?? 1) * 100)}%
+                                </span>
+                              </div>
+                              <div className="flex items-center justify-between text-[11px] text-[#a08070] font-mono">
+                                <span>Type: {sensor.sensor_type}</span>
+                                <span>Status: {sensor.blind_spot_suspected ? 'BLIND_SPOT' : sensor.status}</span>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Sealed Cryptographic Audit Proofs */}
+                    <div className="bg-[#4a3330] border border-[#6b4c45] rounded-lg p-4 space-y-2.5">
+                      <h4 className="text-[11px] font-bold uppercase tracking-wider text-[#f8f4e7]">
+                        Sealed Audit Ledger Proofs ({evidenceChain.sealed_audit_records?.length || 0})
+                      </h4>
+                      {(!evidenceChain.sealed_audit_records || evidenceChain.sealed_audit_records.length === 0) ? (
+                        <div className="text-xs text-[#a08070]">No sealed containment/outcome audit records matched this target.</div>
+                      ) : (
+                        <div className="space-y-2">
+                          {evidenceChain.sealed_audit_records.map((aud, i) => (
+                            <div key={aud.entry_id || i} className="p-2.5 rounded bg-[#3b2a27] border border-[#6b4c45] text-[11px] font-mono flex flex-wrap items-center justify-between gap-2">
+                              <span className="text-[#f8f4e7] font-bold">#{aud.sequence_number ?? i + 1} {aud.action}</span>
+                              <span className="text-[#50C878]">{aud.status}</span>
+                              <span className="text-[#a08070] truncate max-w-[240px]">Hash: {aud.entry_hash || 'sealed'}</span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
               </div>
             )}
           </div>

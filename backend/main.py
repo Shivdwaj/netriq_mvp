@@ -108,6 +108,10 @@ async def lifespan(app: FastAPI):
     ):
         security_watchdog.start_background()
 
+    from backend.self_defense.validation_runner import adversarial_validation_runner
+    if os.getenv("NETRIQ_BAS_SCHEDULE_ENABLED", "true").lower() in ("true", "1", "yes"):
+        adversarial_validation_runner.start_background()
+
     # Engage Layer 4 Correlation Engine on EventBus
     try:
         from backend.pipeline import event_bus
@@ -146,6 +150,11 @@ async def lifespan(app: FastAPI):
     try:
         from backend.self_defense.watchdog import security_watchdog
         await security_watchdog.stop_async()
+    except Exception:
+        pass
+    try:
+        from backend.self_defense.validation_runner import adversarial_validation_runner
+        await adversarial_validation_runner.stop_async()
     except Exception:
         pass
     await DatabaseManager.close_db()

@@ -556,9 +556,80 @@ async def get_latest_adversarial_validation(req: Request):
         return {
             "tenant_id": tenant_id,
             "overall_status": "NOT_RUN",
+            "scheduler_active": bool(
+                adversarial_validation_runner._running
+                and adversarial_validation_runner._task is not None
+                and not adversarial_validation_runner._task.done()
+            ),
+            "interval_seconds": adversarial_validation_runner._interval_seconds,
             "message": "No continuous adversarial validation run recorded yet for this tenant.",
         }
+    report["scheduler_active"] = bool(
+        adversarial_validation_runner._running
+        and adversarial_validation_runner._task is not None
+        and not adversarial_validation_runner._task.done()
+    )
+    report["interval_seconds"] = adversarial_validation_runner._interval_seconds
     return report
+
+
+class DecoyCreateReq(BaseModel):
+    decoy_ip: str
+    decoy_type: str = "canary_host"
+    description: str = ""
+    decoy_ports: List[int] = []
+
+
+@router.get(
+    "/decoys",
+    response_model=List[Dict[str, Any]],
+    dependencies=[Depends(require_permission(Capabilities.VIEW_SMART_SUMMARY))],
+)
+async def list_decoys(req: Request):
+    """Lists tenant-scoped deception canary hosts & ports."""
+    from backend.self_defense.deception import decoy_manager
+
+    tenant_id = _get_request_tenant(req)
+    return await decoy_manager.list_decoys(tenant_id)
+
+
+@router.post(
+    "/decoys",
+    response_model=Dict[str, Any],
+    dependencies=[Depends(require_permission(Capabilities.MANAGE_ORGANIZATIONS))],
+)
+async def create_decoy(body: DecoyCreateReq, req: Request):
+    """Registers a controlled deception canary IP/port trap for high-confidence intrusion detection."""
+    from backend.self_defense.deception import decoy_manager
+
+    tenant_id = _get_request_tenant(req)
+    auth_user = getattr(req.state, "user", {}) or {}
+    actor = str(auth_user.get("sub") or auth_user.get("email") or "admin")
+    return await decoy_manager.register_decoy(
+        tenant_id=tenant_id,
+        decoy_ip=body.decoy_ip,
+        decoy_type=body.decoy_type,
+        description=body.description,
+        decoy_ports=body.decoy_ports,
+        updated_by=actor,
+    )
+
+
+@router.delete(
+    "/decoys/{decoy_ip}",
+    response_model=Dict[str, Any],
+    dependencies=[Depends(require_permission(Capabilities.MANAGE_ORGANIZATIONS))],
+)
+async def delete_decoy(decoy_ip: str, req: Request):
+    """Removes a registered deception canary asset for the current tenant."""
+    from backend.self_defense.deception import decoy_manager
+
+    tenant_id = _get_request_tenant(req)
+    deleted = await decoy_manager.remove_decoy(tenant_id, decoy_ip)
+    if not deleted:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Decoy '{decoy_ip}' not found.")
+    return {"success": True, "decoy_ip": decoy_ip, "tenant_id": tenant_id}
+
 
 
 

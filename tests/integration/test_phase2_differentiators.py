@@ -305,3 +305,94 @@ async def test_phase2_3_continuous_adversarial_validation_runner():
         assert latest.status_code == 200
         assert latest.json()["run_id"] == scorecard["run_id"]
         assert latest.json()["overall_status"] == "PASS"
+
+
+@pytest.mark.asyncio
+async def test_phase3_network_deception_canary_detection_and_isolation():
+    from backend.pipeline.schemas import DetectionSource, EventType, NormalizedSecurityEvent, SeverityLevel
+    from backend.self_defense.deception import decoy_manager
+    from backend.services.correlation_service import CorrelationEngine
+
+    DatabaseManager.db = InMemoryDatabase()
+    await PostgresManager.close()
+    decoy_manager._cache.clear()
+
+    admin_a = create_access_token("decoy-admin-a", Role.ADMIN.value, tenant_id="tenant-decoy-a")
+    admin_b = create_access_token("decoy-admin-b", Role.ADMIN.value, tenant_id="tenant-decoy-b")
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        res = await client.post(
+            "/api/v1/management/decoys",
+            json={
+                "decoy_ip": "10.99.99.250",
+                "decoy_type": "canary_smb_trap",
+                "description": "Honeypot Finance Share",
+                "decoy_ports": [445],
+            },
+            headers={"Authorization": f"Bearer {admin_a}"},
+        )
+        assert res.status_code == 200
+        assert res.json()["decoy_ip"] == "10.99.99.250"
+
+        list_a = await client.get("/api/v1/management/decoys", headers={"Authorization": f"Bearer {admin_a}"})
+        assert list_a.status_code == 200
+        assert len(list_a.json()) == 1
+
+        list_b = await client.get("/api/v1/management/decoys", headers={"Authorization": f"Bearer {admin_b}"})
+        assert list_b.status_code == 200
+        assert list_b.json() == []
+
+    corr = CorrelationEngine()
+    probe = NormalizedSecurityEvent(
+        event_id="decoy-probe-001",
+        tenant_id="tenant-decoy-a",
+        sensor_id="sen-suricata-01",
+        source_ip="10.99.1.44",
+        destination_ip="10.99.99.250",
+        destination_port=445,
+        event_type=EventType.CONNECTION,
+        detection_source=DetectionSource.SURICATA,
+        severity=SeverityLevel.MEDIUM,
+    )
+    await corr.process_event(probe)
+
+    created = await incidents_repo.list({"tenant_id": "tenant-decoy-a"}, limit=10)
+    assert len(created) == 1
+    assert created[0]["severity"] == "CRITICAL"
+    assert created[0]["confidence"] >= 0.96
+    assert created[0]["incident_type"] == "Deception Canary Triggered"
+
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        del_res = await client.delete(
+            "/api/v1/management/decoys/10.99.99.250",
+            headers={"Authorization": f"Bearer {admin_a}"},
+        )
+        assert del_res.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_phase3_scheduled_validation_lifecycle():
+    from backend.self_defense.validation_runner import adversarial_validation_runner
+
+    DatabaseManager.db = InMemoryDatabase()
+    await PostgresManager.close()
+
+    adversarial_validation_runner.start_background(tenant_id="tenant-sched")
+    assert adversarial_validation_runner._running is True
+    assert adversarial_validation_runner._task is not None
+
+    analyst_tok = create_access_token("sched-analyst", Role.ANALYST.value, tenant_id="tenant-sched")
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        res = await client.get(
+            "/api/v1/management/validation/latest",
+            headers={"Authorization": f"Bearer {analyst_tok}"},
+        )
+        assert res.status_code == 200
+        assert res.json()["scheduler_active"] is True
+
+    await adversarial_validation_runner.stop_async()
+    assert adversarial_validation_runner._running is False
+    assert adversarial_validation_runner._task is None
+
