@@ -298,8 +298,6 @@ def get_verified_client_ip(conn: Any) -> str:
                 continue
             if not _is_trusted_proxy(hop):
                 return hop
-        if hops:
-            return hops[-1]
 
     if real_ip:
         try:
@@ -309,3 +307,50 @@ def get_verified_client_ip(conn: Any) -> str:
             pass
 
     return peer_ip
+
+
+def is_csrf_origin_valid(conn: Any, *, require_header_when_cookie: bool = False) -> bool:
+    """
+    Validates Origin / Referer / Sec-Fetch-Site headers for cookie-authenticated
+    HTTP mutations and WebSocket upgrades, enforcing exact scheme + host matching.
+    """
+    from urllib.parse import urlparse
+    from backend.middleware.cors import get_allowed_origins
+
+    headers = getattr(conn, "headers", None) or {}
+    sec_fetch = str(headers.get("sec-fetch-site") or headers.get("Sec-Fetch-Site") or "").strip().lower()
+    if sec_fetch == "cross-site":
+        return False
+
+    origin = str(headers.get("origin") or headers.get("Origin") or "").strip()
+    if not origin:
+        referer = str(headers.get("referer") or headers.get("Referer") or "").strip()
+        if referer:
+            parsed_ref = urlparse(referer)
+            if parsed_ref.scheme and parsed_ref.netloc:
+                origin = f"{parsed_ref.scheme}://{parsed_ref.netloc}"
+
+    if not origin:
+        return not require_header_when_cookie
+
+    parsed_orig = urlparse(origin)
+    orig_scheme = (parsed_orig.scheme or "").lower()
+    orig_netloc = (parsed_orig.netloc or "").lower()
+    if not orig_scheme or not orig_netloc:
+        return False
+
+    allowed = {o.strip().lower() for o in get_allowed_origins() if o}
+    if f"{orig_scheme}://{orig_netloc}" in allowed:
+        return True
+
+    host_hdr = str(headers.get("host") or headers.get("Host") or "").strip().lower()
+    proto = str(headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    if not proto:
+        url_obj = getattr(conn, "url", None)
+        proto = str(getattr(url_obj, "scheme", "https") or "https").lower()
+        if proto == "wss":
+            proto = "https"
+        elif proto == "ws":
+            proto = "http"
+
+    return bool(host_hdr and orig_netloc == host_hdr and orig_scheme == proto)

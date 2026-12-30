@@ -416,7 +416,7 @@ async def list_sensors(req: Request):
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to list sensors")
 
 
-@router.get("/{sensor_id}/pcap", dependencies=[Depends(require_permission(Capabilities.VIEW_SMART_SUMMARY))])
+@router.get("/{sensor_id}/pcap", dependencies=[Depends(require_permission(Capabilities.VIEW_RAW_LOGS))])
 async def get_selective_pcap(
     sensor_id: str,
     req: Request,
@@ -440,6 +440,7 @@ async def get_selective_pcap(
     try:
         tenant_id = _get_request_tenant(req)
         user = _get_request_user(req)
+        bounded_packets = min(max(1, max_packets), 500)
         pcap_data = await central_management_service.retrieve_selective_pcap(
             sensor_id=sensor_id,
             tenant_id=tenant_id,
@@ -448,7 +449,7 @@ async def get_selective_pcap(
             flow_id=flow_id,
             start_time=start_time,
             end_time=end_time,
-            max_packets=max_packets
+            max_packets=bounded_packets
         )
 
         # If incident_id is provided, save evidence and audit
@@ -735,8 +736,9 @@ async def _handle_raw_sensor_ingest(
                 else f"raw:{source_tag}:{hashlib.sha256(raw_body).hexdigest()[:24]}"
             )
 
-            # Snapshot adapter deduplicator state so failed persistence (503) can be cleanly retried
-            dedup_snapshot = dict(deduplicator._seen_signatures)
+            # Track only deduplicator signatures added by THIS coroutine so concurrent batches are untouched on rollback
+            before_keys = set(deduplicator._seen_signatures.keys())
+            newly_added_keys: List[Any] = []
             normalized_events = []
             try:
                 for idx, rec in enumerate(filtered_records):
@@ -756,6 +758,8 @@ async def _handle_raw_sensor_ingest(
                             event.evidence["sensor_trust_tier"] = trust_tag
                         normalized_events.append(event)
 
+                newly_added_keys = [k for k in deduplicator._seen_signatures.keys() if k not in before_keys]
+
                 ingest_res = await ingest_normalized_events_durable(
                     tenant_id=tenant_id,
                     sensor_id=sensor_id,
@@ -767,9 +771,9 @@ async def _handle_raw_sensor_ingest(
                 )
                 durable_committed = True
             except Exception:
-                # Roll back ephemeral deduplicator entries recorded during this failed attempt
-                deduplicator._seen_signatures.clear()
-                deduplicator._seen_signatures.update(dedup_snapshot)
+                # Roll back only ephemeral deduplicator entries added during this attempt
+                for k in newly_added_keys:
+                    deduplicator._seen_signatures.pop(k, None)
                 raise
         finally:
             if not durable_committed:

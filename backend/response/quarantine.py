@@ -16,7 +16,7 @@ from backend.response.firewall import parse_strict_bool
 logger = get_logger(__name__)
 
 QUARANTINE_API_URL = os.getenv("QUARANTINE_API_URL", "https://sdn-controller.local/api/isolate")
-QUARANTINE_API_KEY = os.getenv("QUARANTINE_API_KEY", "secret")
+QUARANTINE_API_KEY = os.getenv("QUARANTINE_API_KEY", "")
 QUARANTINE_MODE = os.getenv("QUARANTINE_MODE", "noop").lower()
 
 
@@ -29,12 +29,11 @@ class QuarantineService:
     def __init__(self):
         self.base_url = os.getenv("QUARANTINE_API_URL", QUARANTINE_API_URL)
         resolved_key = os.getenv("QUARANTINE_API_KEY", QUARANTINE_API_KEY)
-        self.headers = {
-            "Authorization": f"Bearer {resolved_key}",
-            "Content-Type": "application/json"
-        }
+        self.headers = {"Content-Type": "application/json"}
+        if resolved_key:
+            self.headers["Authorization"] = f"Bearer {resolved_key}"
         self.timeout = httpx.Timeout(3.0, connect=1.0)
-        self.client = httpx.AsyncClient(headers=self.headers, timeout=self.timeout)
+        self.client = httpx.AsyncClient(headers=self.headers, timeout=self.timeout, follow_redirects=False)
         self._isolated_devices: set[str] = set()
         self._seen_keys: set[str] = set()
 
@@ -52,11 +51,17 @@ class QuarantineService:
         """
         Calls the SDN API to move the device to an isolation VLAN.
         """
+        clean_idem: Optional[str] = None
+        if idempotency_key:
+            clean_idem = str(idempotency_key)
+            if "\r" in clean_idem or "\n" in clean_idem:
+                raise ValueError("Invalid characters in idempotency_key.")
+
         if get_quarantine_mode() == "noop":
-            if idempotency_key and idempotency_key in self._seen_keys:
+            if clean_idem and clean_idem in self._seen_keys:
                 return True
-            if idempotency_key:
-                self._seen_keys.add(idempotency_key)
+            if clean_idem:
+                self._seen_keys.add(clean_idem)
             self._isolated_devices.add(self._device_key(ip_address, mac_address))
             logger.info(f"[NoOp Quarantine] MOCK ISOLATE issued for IP {ip_address} / MAC {mac_address} (Reason: {reason})")
             return True
@@ -69,9 +74,9 @@ class QuarantineService:
             "vlan": "ISOLATION_VLAN"
         }
         headers = dict(self.headers)
-        if idempotency_key:
-            payload["idempotency_key"] = idempotency_key
-            headers["Idempotency-Key"] = idempotency_key
+        if clean_idem:
+            payload["idempotency_key"] = clean_idem
+            headers["Idempotency-Key"] = clean_idem
         
         try:
             response = await self.client.post(url, json=payload, headers=headers)

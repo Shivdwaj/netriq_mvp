@@ -162,7 +162,11 @@ class PostgresIncidentsRepository(PostgresBaseRepository):
         audit_entry: Dict[str, Any],
     ) -> None:
         async with PostgresManager.session() as sess:
-            obj = await sess.get(IncidentModel, str(incident_id))
+            obj = (
+                await sess.execute(
+                    select(IncidentModel).where(IncidentModel.id == str(incident_id)).with_for_update()
+                )
+            ).scalar_one_or_none()
             if obj is None:
                 raise DocumentNotFoundError(f"Incident {incident_id} not found")
             for k, v in updates.items():
@@ -182,7 +186,11 @@ class PostgresIncidentsRepository(PostgresBaseRepository):
         audit_entry: Dict[str, Any],
     ) -> None:
         async with PostgresManager.session() as sess:
-            obj = await sess.get(IncidentModel, str(incident_id))
+            obj = (
+                await sess.execute(
+                    select(IncidentModel).where(IncidentModel.id == str(incident_id)).with_for_update()
+                )
+            ).scalar_one_or_none()
             if obj is None:
                 raise DocumentNotFoundError(f"Incident {incident_id} not found")
             obj.updated_at = updated_at
@@ -203,7 +211,11 @@ class PostgresIncidentsRepository(PostgresBaseRepository):
         audit_entry: Dict[str, Any],
     ) -> None:
         async with PostgresManager.session() as sess:
-            obj = await sess.get(IncidentModel, str(incident_id))
+            obj = (
+                await sess.execute(
+                    select(IncidentModel).where(IncidentModel.id == str(incident_id)).with_for_update()
+                )
+            ).scalar_one_or_none()
             if obj is None:
                 raise DocumentNotFoundError(f"Incident {incident_id} not found")
             obj.updated_at = updated_at
@@ -223,22 +235,24 @@ class PostgresDeviceBehaviorRepository(PostgresBaseRepository):
     async def ensure_indexes(self) -> None:
         return None
 
-    async def get_by_mac(self, mac: str) -> Optional[Dict[str, Any]]:
+    async def get_by_mac(self, mac: str, tenant_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
         if not mac:
             return None
         async with PostgresManager.session() as sess:
-            row = (
-                await sess.execute(select(DeviceBehaviorModel).where(DeviceBehaviorModel.mac == mac.upper()))
-            ).scalar_one_or_none()
+            stmt = select(DeviceBehaviorModel).where(DeviceBehaviorModel.mac == mac.upper())
+            if tenant_id and tenant_id != "global":
+                stmt = stmt.where(DeviceBehaviorModel.tenant_id == str(tenant_id))
+            row = (await sess.execute(stmt)).scalar_one_or_none()
             return self._to_dict(row) if row else None
 
-    async def get_by_ip(self, ip: str) -> Optional[Dict[str, Any]]:
+    async def get_by_ip(self, ip: str, tenant_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
         if not ip:
             return None
         async with PostgresManager.session() as sess:
-            row = (
-                await sess.execute(select(DeviceBehaviorModel).where(DeviceBehaviorModel.current_ip == ip))
-            ).scalar_one_or_none()
+            stmt = select(DeviceBehaviorModel).where(DeviceBehaviorModel.current_ip == ip)
+            if tenant_id and tenant_id != "global":
+                stmt = stmt.where(DeviceBehaviorModel.tenant_id == str(tenant_id))
+            row = (await sess.execute(stmt)).scalar_one_or_none()
             return self._to_dict(row) if row else None
 
     async def upsert_device(self, mac: str, profile_data: Dict[str, Any]) -> Dict[str, Any]:

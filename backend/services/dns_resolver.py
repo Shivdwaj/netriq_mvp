@@ -29,9 +29,17 @@ class DynamicDnsResolver:
             return True
         try:
             import ipaddress
-            return ipaddress.ip_address(ip).is_private
+            ip_obj = ipaddress.ip_address(str(ip).strip())
+            return (
+                ip_obj.is_private
+                or ip_obj.is_loopback
+                or ip_obj.is_link_local
+                or ip_obj.is_multicast
+                or ip_obj.is_reserved
+                or ip_obj.is_unspecified
+            )
         except ValueError:
-            return False
+            return True
 
     def _clean_domain(self, raw_domain: Optional[str]) -> Optional[str]:
         if not raw_domain:
@@ -125,10 +133,20 @@ class DynamicDnsResolver:
     def _do_reverse_lookup(self, ip: str) -> Optional[str]:
         """
         Performs high-speed reverse lookup with zero hardcoded mappings:
-        1. Fast DNS PTR query via dnspython (0.01s - 0.05s)
-        2. Dynamic registered network ownership / ASN registry for external IPs (MongoDB, Microsoft, etc.)
-        3. Dynamic local LAN host / gateway / subnet naming for private IPs
+        1. Validates IP syntax first (refuses arbitrary strings before subprocess/HTTP calls)
+        2. Fast DNS PTR query via dnspython (0.01s - 0.05s)
+        3. Dynamic registered network ownership / ASN registry for external IPs
+        4. Dynamic local LAN host / gateway / subnet naming for private IPs
         """
+        try:
+            import ipaddress
+            ip_obj = ipaddress.ip_address(str(ip).strip())
+            if ip_obj.is_link_local or ip_obj.is_multicast or ip_obj.is_unspecified or ip_obj.is_reserved:
+                return None
+            ip = str(ip_obj)
+        except ValueError:
+            return None
+
         # A. Handle Private / Local LAN IPs
         if self.is_private_ip(ip):
             try:
@@ -227,13 +245,29 @@ class DynamicDnsResolver:
             except Exception:
                 pass
 
-        # 2. For external IPs without PTR records (e.g. Azure, MongoDB Atlas, AWS),
-        # query real-time dynamic network ownership / ASN registry
+        # 2. Validate that ip is a real, publicly routable IP literal before any outbound HTTP call
+        try:
+            import ipaddress
+            ip_obj = ipaddress.ip_address(str(ip).strip())
+            if (
+                ip_obj.is_private
+                or ip_obj.is_loopback
+                or ip_obj.is_link_local
+                or ip_obj.is_multicast
+                or ip_obj.is_reserved
+                or ip_obj.is_unspecified
+            ):
+                return None
+            clean_ip = str(ip_obj)
+        except ValueError:
+            return None
+
+        # Query real-time dynamic network ownership / ASN registry for public IPs without PTR records
         try:
             import urllib.request
             import json
             req = urllib.request.Request(
-                f"http://ip-api.com/json/{ip}?fields=status,org,isp,as",
+                f"http://ip-api.com/json/{clean_ip}?fields=status,org,isp,as",
                 headers={"User-Agent": "NetrIQ-Network-Security/1.0"}
             )
             with urllib.request.urlopen(req, timeout=1.4) as resp:
@@ -250,7 +284,7 @@ class DynamicDnsResolver:
             import urllib.request
             import json
             req2 = urllib.request.Request(
-                f"https://ipwhois.app/json/{ip}?objects=org,isp",
+                f"https://ipwhois.app/json/{clean_ip}?objects=org,isp",
                 headers={"User-Agent": "NetrIQ-Network-Security/1.0"}
             )
             with urllib.request.urlopen(req2, timeout=1.4) as resp2:

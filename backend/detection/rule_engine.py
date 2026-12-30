@@ -74,7 +74,8 @@ class RuleEngine:
         self.dns_burst_threshold = dns_burst_threshold
         self.failed_conn_threshold = failed_conn_threshold
         self.cooldown_seconds = cooldown_seconds
-        self._states: Dict[str, HostRuleState] = {}
+        self._max_states = 2000
+        self._states: collections.OrderedDict[str, HostRuleState] = collections.OrderedDict()
 
     def get_configuration_state(self) -> Dict[str, Any]:
         """Returns active rule engine threshold configuration for cryptographic integrity verification."""
@@ -87,10 +88,15 @@ class RuleEngine:
             "cooldown_seconds": self.cooldown_seconds,
         }
 
-    def _get_state(self, source_ip: str, now: float) -> HostRuleState:
-        if source_ip not in self._states:
-            self._states[source_ip] = HostRuleState(source_ip=source_ip, window_seconds=self.window_seconds)
-        state = self._states[source_ip]
+    def _get_state(self, source_ip: str, now: float, tenant_id: str = "default") -> HostRuleState:
+        key = f"{tenant_id or 'default'}:{source_ip}"
+        if key not in self._states:
+            if len(self._states) >= self._max_states:
+                self._states.popitem(last=False)
+            self._states[key] = HostRuleState(source_ip=source_ip, window_seconds=self.window_seconds)
+        else:
+            self._states.move_to_end(key)
+        state = self._states[key]
         state.prune(now)
         return state
 
@@ -101,7 +107,8 @@ class RuleEngine:
             return findings
 
         now = time.time()
-        state = self._get_state(src_ip, now)
+        tenant_id = getattr(event, "tenant_id", None) or "default"
+        state = self._get_state(src_ip, now, tenant_id=tenant_id)
         state.recent_event_ids.append(event.event_id)
 
         # Record connection attempt

@@ -9,5 +9,15 @@ frontend/node_modules
 frontend/dist
 .vscode
 .pytest_cache
+.env
+.env.*
+**/.env
+**/.env.*
+*.pem
+*.key
+*.db
+*.sqlite*
+docker/ssl
+.agents
 scratch
 tests

@@ -165,9 +165,12 @@ class ClickHouseEventsRepository:
         skip: int = 0,
         sort_by: Optional[List[Any]] = None,
     ) -> List[Dict[str, Any]]:
+        clean_tid = (tenant_id or "").strip() if tenant_id is not None else ""
+        if not clean_tid:
+            raise ValueError("Explicit tenant_id is required for list_by_tenant.")
         query = dict(filter_query) if filter_query else {}
-        if tenant_id and tenant_id != "global":
-            query["tenant_id"] = tenant_id
+        if clean_tid != "global":
+            query["tenant_id"] = clean_tid
         return await self.list(query, limit=limit, skip=skip, sort_by=sort_by)
 
     async def list_by_field_in(
@@ -196,6 +199,17 @@ class ClickHouseEventsRepository:
     async def clear_all(self) -> int:
         cnt = await self.count()
         await ClickHouseManager.command(f"TRUNCATE TABLE IF EXISTS {self.TABLE}")
+        return cnt
+
+    async def clear_by_tenant(self, tenant_id: str) -> int:
+        clean_tenant = str(tenant_id or "").strip()
+        if not clean_tenant or clean_tenant == "global":
+            raise ValueError("Explicit tenant_id is required for clear_by_tenant.")
+        cnt = await self.count({"tenant_id": clean_tenant})
+        await ClickHouseManager.command(
+            f"ALTER TABLE {self.TABLE} DELETE WHERE tenant_id = {{tid:String}}",
+            {"tid": clean_tenant},
+        )
         return cnt
 
 
@@ -297,6 +311,20 @@ class ClickHouseAlertsRepository:
             raise DocumentNotFoundError(f"Alert {doc_id} not found in ClickHouse")
         return self._row_to_doc(rows[0])
 
+    async def get_by_tenant(self, tenant_id: str, doc_id: str) -> Dict[str, Any]:
+        clean_tid = (tenant_id or "").strip() if tenant_id is not None else ""
+        if not clean_tid:
+            raise ValueError("Explicit tenant_id is required for get_by_tenant.")
+        if clean_tid == "global":
+            return await self.get(doc_id)
+        rows = await ClickHouseManager.query_rows(
+            f"SELECT * FROM {self.TABLE} WHERE id = {{id:String}} AND tenant_id = {{tid:String}} LIMIT 1",
+            {"id": str(doc_id), "tid": clean_tid},
+        )
+        if not rows:
+            raise DocumentNotFoundError(f"Alert {doc_id} not found in ClickHouse for tenant {clean_tid}")
+        return self._row_to_doc(rows[0])
+
     async def list(
         self,
         filter_query: Optional[Dict[str, Any]] = None,
@@ -322,9 +350,12 @@ class ClickHouseAlertsRepository:
         skip: int = 0,
         sort_by: Optional[List[Any]] = None,
     ) -> List[Dict[str, Any]]:
+        clean_tid = (tenant_id or "").strip() if tenant_id is not None else ""
+        if not clean_tid:
+            raise ValueError("Explicit tenant_id is required for list_by_tenant.")
         query = dict(filter_query) if filter_query else {}
-        if tenant_id and tenant_id != "global":
-            query["tenant_id"] = tenant_id
+        if clean_tid != "global":
+            query["tenant_id"] = clean_tid
         return await self.list(query, limit=limit, skip=skip, sort_by=sort_by)
 
     async def list_by_field_in(
@@ -343,12 +374,16 @@ class ClickHouseAlertsRepository:
         time_range_start: float,
         time_range_end: float,
         severity: Optional[str] = None,
+        tenant_id: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         clauses = ["timestamp >= {start_ts:Float64}", "timestamp <= {end_ts:Float64}"]
         params: Dict[str, Any] = {"start_ts": float(time_range_start), "end_ts": float(time_range_end)}
         if severity:
             clauses.append("severity = {sev:String}")
             params["sev"] = severity.lower()
+        if tenant_id and tenant_id != "global":
+            clauses.append("tenant_id = {tid:String}")
+            params["tid"] = str(tenant_id)
         sql = f"SELECT * FROM {self.TABLE} WHERE {' AND '.join(clauses)} ORDER BY timestamp DESC LIMIT 100"
         rows = await ClickHouseManager.query_rows(sql, params)
         return [self._row_to_doc(r) for r in rows]
@@ -421,18 +456,31 @@ class ClickHouseAlertsRepository:
         return [self._row_to_doc(r) for r in rows]
 
     async def count(self, filter_query: Optional[Dict[str, Any]] = None) -> int:
-        clauses = []
-        params: Dict[str, Any] = {}
-        if filter_query and "tenant_id" in filter_query:
-            clauses.append("tenant_id = {tid:String}")
-            params["tid"] = str(filter_query["tenant_id"])
-        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        where_sql, params = _build_string_filters(
+            filter_query,
+            ("tenant_id", "severity", "src_ip", "dst_ip", "sensor_id", "event_id"),
+            limit=1,
+            skip=0,
+        )
+        params.pop("limit", None)
+        params.pop("offset", None)
         rows = await ClickHouseManager.query_rows(f"SELECT count() AS cnt FROM {self.TABLE} {where_sql}", params)
         return int(rows[0]["cnt"]) if rows else 0
 
     async def clear_all(self) -> int:
         cnt = await self.count()
         await ClickHouseManager.command(f"TRUNCATE TABLE IF EXISTS {self.TABLE}")
+        return cnt
+
+    async def clear_by_tenant(self, tenant_id: str) -> int:
+        clean_tenant = str(tenant_id or "").strip()
+        if not clean_tenant or clean_tenant == "global":
+            raise ValueError("Explicit tenant_id is required for clear_by_tenant.")
+        cnt = await self.count({"tenant_id": clean_tenant})
+        await ClickHouseManager.command(
+            f"ALTER TABLE {self.TABLE} DELETE WHERE tenant_id = {{tid:String}}",
+            {"tid": clean_tenant},
+        )
         return cnt
 
 
@@ -506,10 +554,15 @@ class ClickHousePredictionsRepository:
         await ClickHouseManager.insert_rows(self.TABLE, self.COLUMNS, [row])
         return pid
 
-    async def get_prediction(self, prediction_id: str) -> Dict[str, Any]:
+    async def get_prediction(self, prediction_id: str, tenant_id: Optional[str] = None) -> Dict[str, Any]:
+        clauses = ["id = {id:String}"]
+        params: Dict[str, Any] = {"id": str(prediction_id)}
+        if tenant_id and tenant_id != "global":
+            clauses.append("tenant_id = {tid:String}")
+            params["tid"] = str(tenant_id)
         rows = await ClickHouseManager.query_rows(
-            f"SELECT * FROM {self.TABLE} WHERE id = {{id:String}} LIMIT 1",
-            {"id": str(prediction_id)},
+            f"SELECT * FROM {self.TABLE} WHERE {' AND '.join(clauses)} LIMIT 1",
+            params,
         )
         if not rows:
             raise DocumentNotFoundError(f"Prediction {prediction_id} not found in ClickHouse")

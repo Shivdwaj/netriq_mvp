@@ -1,6 +1,8 @@
+import os
+import re
 import time
 from typing import List
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import Response
 from backend.schemas.report import ReportGenerateReq, ReportMetadata
 from backend.auth.roles import Capabilities, Role, get_request_role
@@ -26,8 +28,18 @@ def _extract_authenticated_tenant(req: Request) -> str:
     return "default"
 
 
+def _safe_pdf_filename(filename: str) -> str:
+    base = os.path.basename(str(filename or "report.pdf").strip())
+    clean = re.sub(r"[^A-Za-z0-9._-]", "_", base)[:96]
+    return clean or "report.pdf"
+
+
 @router.get("", response_model=List[ReportMetadata], dependencies=[Depends(require_permission(Capabilities.VIEW_SMART_SUMMARY))])
-async def list_reports(request: Request, limit: int = 50, skip: int = 0):
+async def list_reports(
+    request: Request,
+    limit: int = Query(default=50, ge=1, le=200),
+    skip: int = Query(default=0, ge=0, le=10000),
+):
     """
     Retrieves generated historical reports scoped strictly to the caller's organisation.
     """
@@ -81,16 +93,17 @@ async def download_report_by_filename(filename: str, request: Request):
         role = get_request_role(request)
         tenant_id = _extract_authenticated_tenant(request)
         pdf_bytes, _ = await report_service.build_pdf(report_id="export", role=role, tenant_id=tenant_id)
+        safe_name = _safe_pdf_filename(filename)
         return Response(
             content=pdf_bytes,
             media_type="application/pdf",
-            headers={"Content-Disposition": f'attachment; filename="{filename}"'}
+            headers={"Content-Disposition": f'attachment; filename="{safe_name}"'}
         )
     except PermissionError as perm_err:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(perm_err))
     except Exception as e:
         logger.error(f"Failed to download report {filename}: {e}", exc_info=True)
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Failed to download PDF: {e}")
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to download PDF report")
 
 
 @router.get("/{report_id}/download", dependencies=[Depends(require_permission(Capabilities.VIEW_SMART_SUMMARY))])
@@ -102,16 +115,17 @@ async def download_report_by_id(report_id: str, request: Request):
         role = get_request_role(request)
         tenant_id = _extract_authenticated_tenant(request)
         pdf_bytes, filename = await report_service.build_pdf(report_id=report_id, role=role, tenant_id=tenant_id)
+        safe_name = _safe_pdf_filename(filename)
         return Response(
             content=pdf_bytes,
             media_type="application/pdf",
-            headers={"Content-Disposition": f'attachment; filename="{filename}"'}
+            headers={"Content-Disposition": f'attachment; filename="{safe_name}"'}
         )
     except PermissionError as perm_err:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(perm_err))
     except Exception as e:
         logger.error(f"Failed to build PDF report {report_id}: {e}", exc_info=True)
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Failed to generate PDF: {e}")
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to generate PDF report")
 
 
 @router.get("/{report_id}", response_model=ReportMetadata, dependencies=[Depends(require_permission(Capabilities.VIEW_SMART_SUMMARY))])

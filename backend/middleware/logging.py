@@ -2,6 +2,7 @@ import time
 import uuid
 from fastapi import Request
 from starlette.middleware.base import BaseHTTPMiddleware
+from backend.config.security import get_verified_client_ip
 from backend.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -13,7 +14,7 @@ class LoggingMiddleware(BaseHTTPMiddleware):
     """
     async def dispatch(self, request: Request, call_next):
         start_time = time.time()
-        client_ip = request.client.host if request.client else "unknown"
+        client_ip = get_verified_client_ip(request)
         request_id = request.headers.get("X-Request-ID") or f"req-{uuid.uuid4().hex[:12]}"
         request.state.request_id = request_id
         

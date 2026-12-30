@@ -1,4 +1,4 @@
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
 from backend.utils.logger import get_logger
 from backend.auth.roles import Role
 from backend.database.collections import threats_repo
@@ -87,7 +87,14 @@ class HistoryService:
 
         return docs
 
-    async def get_raw_logs(self, role: Role, filters: Dict[str, Any], limit: int = 50, skip: int = 0) -> List[Dict[str, Any]]:
+    async def get_raw_logs(
+        self,
+        role: Role,
+        filters: Dict[str, Any],
+        limit: int = 50,
+        skip: int = 0,
+        tenant_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
         """
         Query engine for raw logs and historical threats.
         Defense in Depth:
@@ -95,7 +102,10 @@ class HistoryService:
         - Targeted Device Trail (src_ip specified): Viewers can view connection metadata, but raw_data and internal telemetry are stripped.
         - Admin & Analyst receive full log details.
         """
-        is_targeted_device_query = bool(filters.get("src_ip")) or bool(filters.get("dst_ip")) or bool(filters.get("$or"))
+        scoped_filters = dict(filters or {})
+        if tenant_id and tenant_id != "global":
+            scoped_filters["tenant_id"] = tenant_id
+        is_targeted_device_query = bool(scoped_filters.get("src_ip")) or bool(scoped_filters.get("dst_ip")) or bool(scoped_filters.get("$or"))
 
         if role == Role.VIEWER and not is_targeted_device_query:
             logger.warning("Viewer role attempted to access bulk raw logs. Denied at service layer.")
@@ -104,7 +114,7 @@ class HistoryService:
         try:
             sort_order = [("timestamp", -1)]
             docs = await threats_repo.list(
-                filter_query=filters,
+                filter_query=scoped_filters,
                 limit=limit,
                 skip=skip,
                 sort_by=sort_order

@@ -14,6 +14,7 @@ Performance:
   (_explainer_cache) keyed by model identity. They are NOT reconstructed per request.
 """
 
+import math
 import time
 import threading
 from typing import Any, Dict, List, Optional
@@ -35,9 +36,9 @@ shap = None
 try:
     import shap
     SHAP_AVAILABLE = True
-except ImportError:
+except (ImportError, OSError) as shap_err:
     SHAP_AVAILABLE = False
-    logger.warning("[ExplainabilityEngine] shap library not installed. SHAP path will raise ExplanationError.")
+    logger.warning(f"[ExplainabilityEngine] shap unavailable ({shap_err}). SHAP path will raise ExplanationError.")
 
 # Module-level TreeExplainer cache: keyed by id(model_object) → shap.TreeExplainer
 # Populated on first explain() call per model; reused for all subsequent calls.
@@ -151,11 +152,22 @@ class ExplainabilityEngine:
             traffic_type = _infer_traffic_type(model_used)
             model = self._model_manager.get_model(traffic_type)
 
-            # Encode + scale features exactly as Predictor does
+            # Encode + scale features in exact canonical order matching Predictor
             encoder = FeatureEncoder(self._model_manager.get_encoder())
             encoded_dict = encoder.encode(raw_features)
-            feature_names = list(encoded_dict.keys())
-            feature_vector = np.array([list(encoded_dict.values())])
+            canonical_names = (
+                self._model_manager.get_feature_names(traffic_type)
+                if hasattr(self._model_manager, "get_feature_names")
+                else []
+            )
+            feature_names = list(canonical_names) if canonical_names else list(encoded_dict.keys())
+            vec_values = []
+            for name in feature_names:
+                val = float(encoded_dict.get(name, 0.0))
+                if not math.isfinite(val):
+                    raise ExplanationError(f"Non-finite feature value for '{name}'.")
+                vec_values.append(val)
+            feature_vector = np.array([vec_values])
 
             scaler = self._model_manager.get_scaler()
             scaled_vector = scaler.transform(feature_vector) if scaler else feature_vector

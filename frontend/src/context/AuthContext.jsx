@@ -5,30 +5,9 @@ import { setAccessToken, setUnauthenticatedHandler } from '../services/api';
 const AuthContext = createContext(null);
 
 export const AuthProvider = ({ children }) => {
-  const [user, setUser] = useState(() => {
-    try {
-      const saved = localStorage.getItem('netriq_user');
-      return saved ? JSON.parse(saved) : null;
-    } catch {
-      return null;
-    }
-  });
-  const [role, setRole] = useState(() => {
-    try {
-      const saved = localStorage.getItem('netriq_user');
-      return saved ? (JSON.parse(saved).role || 'viewer').toLowerCase() : null;
-    } catch {
-      return null;
-    }
-  });
-  const [capabilities, setCapabilities] = useState(() => {
-    try {
-      const saved = localStorage.getItem('netriq_user');
-      return saved ? (JSON.parse(saved).capabilities || []) : [];
-    } catch {
-      return [];
-    }
-  });
+  const [user, setUser] = useState(null);
+  const [role, setRole] = useState(null);
+  const [capabilities, setCapabilities] = useState([]);
   const [accessToken, setAccessTokenState] = useState(null);
   const [isLoading, setIsLoading] = useState(true);
 
@@ -69,7 +48,7 @@ export const AuthProvider = ({ children }) => {
           setUser(userData);
           setRole(userData.role?.toLowerCase() || 'viewer');
           setCapabilities(userData.capabilities || []);
-          localStorage.setItem('netriq_user', JSON.stringify(userData));
+          localStorage.removeItem('netriq_user');
         }
       } catch (err) {
         if (!isCancelled) clearSession();
@@ -91,7 +70,7 @@ export const AuthProvider = ({ children }) => {
     setUser(userData);
     setRole((userData.role || 'viewer').toLowerCase());
     setCapabilities(userData.capabilities || []);
-    localStorage.setItem('netriq_user', JSON.stringify(userData));
+    localStorage.removeItem('netriq_user');
     return userData;
   }, []);
 

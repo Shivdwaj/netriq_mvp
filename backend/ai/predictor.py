@@ -1,3 +1,4 @@
+import math
 import time
 import asyncio
 import numpy as np
@@ -53,7 +54,13 @@ class Predictor:
                 if missing:
                     logger.error(f"[SCHEMA_MISMATCH] Missing features for {traffic_type}: {missing[:5]}")
                     raise PredictionError(f"[SCHEMA_MISMATCH] Missing {len(missing)} required features for {traffic_type}.")
-                feature_vector = np.array([[float(raw_features[f]) for f in feature_names]])
+                vec_vals = []
+                for f in feature_names:
+                    v = float(raw_features[f])
+                    if not math.isfinite(v):
+                        raise PredictionError(f"[INVALID_FEATURE] Non-finite numeric value for feature '{f}'.")
+                    vec_vals.append(v)
+                feature_vector = np.array([vec_vals])
 
             # Predict using the model's calibrated threshold
             if hasattr(model, "predict_proba"):

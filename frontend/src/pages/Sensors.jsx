@@ -16,6 +16,8 @@ import {
   Copy,
   Check,
   X,
+  Eye,
+  EyeOff,
   FileCode,
   Radio,
   Sliders,
@@ -47,6 +49,7 @@ export const Sensors = () => {
   });
   const [registrationResult, setRegistrationResult] = useState(null);
   const [copiedKey, setCopiedKey] = useState(false);
+  const [showApiKey, setShowApiKey] = useState(false);
   const [isRegistering, setIsRegistering] = useState(false);
 
   // Config Update Modal state
@@ -1044,13 +1047,23 @@ export const Sensors = () => {
                   </label>
                   <div className="flex items-center gap-2">
                     <input
-                      type="text"
+                      type={showApiKey ? 'text' : 'password'}
                       readOnly
                       value={registrationResult.api_key}
                       className="w-full bg-[#101820] border border-[#2A3944] rounded-lg p-2.5 font-mono text-xs text-[#50C878] select-all"
                     />
                     <button
+                      type="button"
+                      onClick={() => setShowApiKey((v) => !v)}
+                      aria-label={showApiKey ? 'Hide API key' : 'Reveal API key'}
+                      className="px-3 py-2.5 rounded-lg bg-[#202D36] hover:bg-[#2A3944] text-[#E7ECEF] text-xs flex items-center gap-1 border border-[#2A3944] cursor-pointer"
+                    >
+                      {showApiKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                    <button
+                      type="button"
                       onClick={handleCopyKey}
+                      aria-label="Copy API key"
                       className="px-3 py-2.5 rounded-lg bg-[#202D36] hover:bg-[#2A3944] text-[#E7ECEF] text-xs flex items-center gap-1 border border-[#2A3944] cursor-pointer"
                     >
                       {copiedKey ? <Check className="w-4 h-4 text-[#50C878]" /> : <Copy className="w-4 h-4" />}
@@ -1060,12 +1073,13 @@ export const Sensors = () => {
 
                 <div className="p-3 rounded-lg bg-[#101820] border border-[#2A3944] text-xs font-mono text-[#9AA8B2] space-y-1">
                   <div className="text-[#cc5500] font-semibold">Daemon Ingestion Header Instruction:</div>
-                  <div>Pass <code className="text-[#E7ECEF]">X-Sensor-Key: {registrationResult.api_key.slice(0, 14)}...</code> on all HTTP requests.</div>
+                  <div>Pass <code className="text-[#E7ECEF]">X-Sensor-Key: {registrationResult.api_key.slice(0, 6)}••••</code> on all HTTP requests.</div>
                 </div>
 
                 <div className="flex justify-end pt-2">
                   <button
                     onClick={() => {
+                      setShowApiKey(false);
                       setRegistrationResult(null);
                       setRegisterModalOpen(false);
                     }}

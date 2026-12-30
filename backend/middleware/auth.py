@@ -34,6 +34,19 @@ class AuthMiddleware(BaseHTTPMiddleware):
         auth_header = request.headers.get("Authorization")
         x_sensor_key = request.headers.get("X-Sensor-Key")
 
+        # Enforce CSRF check on ANY cookie-authenticated unsafe request BEFORE public prefix fast-path
+        # (protects /api/v1/auth/refresh and /api/v1/auth/logout cookie requests from cross-origin CSRF).
+        if not auth_header and not x_sensor_key and request.method not in ("GET", "HEAD", "OPTIONS"):
+            cookie_tok_pre = request.cookies.get("netriq_access_token") if hasattr(request, "cookies") else None
+            refresh_cookie_pre = request.cookies.get("netriq_refresh_token") if hasattr(request, "cookies") else None
+            if cookie_tok_pre or refresh_cookie_pre:
+                from backend.config.security import is_csrf_origin_valid
+                if not is_csrf_origin_valid(request):
+                    return JSONResponse(
+                        status_code=403,
+                        content={"error": "Forbidden", "message": "Cross-site cookie request blocked (CSRF protection)."},
+                    )
+
         # For public endpoints without auth headers, bypass auth extraction
         if (any(path.startswith(prefix) for prefix in self._PUBLIC_PREFIXES) or path in ("/health", "/api/v1/health")) and not auth_header and not x_sensor_key:
             request.state.user = None
@@ -83,23 +96,20 @@ class AuthMiddleware(BaseHTTPMiddleware):
 
         if not auth_header:
             cookie_tok = request.cookies.get("netriq_access_token") if hasattr(request, "cookies") else None
+            refresh_cookie_tok = request.cookies.get("netriq_refresh_token") if hasattr(request, "cookies") else None
+            # Enforce CSRF check on ANY cookie-authenticated unsafe method (including /auth/refresh)
+            if (cookie_tok or (refresh_cookie_tok and request.url.path.endswith("/auth/refresh"))) and request.method not in ("GET", "HEAD", "OPTIONS"):
+                from backend.config.security import is_csrf_origin_valid
+
+                if not is_csrf_origin_valid(request):
+                    return JSONResponse(
+                        status_code=403,
+                        content={"error": "Forbidden", "message": "Cross-site cookie request blocked (CSRF protection)."},
+                    )
             if not cookie_tok:
                 # Anonymous request — let protected routes enforce auth via dependencies
                 request.state.user = None
                 return await call_next(request)
-            # Enforce basic CSRF origin check on unsafe cookie-authenticated requests
-            if request.method not in ("GET", "HEAD", "OPTIONS"):
-                origin = request.headers.get("Origin")
-                if origin:
-                    from backend.middleware.cors import get_allowed_origins
-                    host_hdr = request.headers.get("Host", "")
-                    allowed = set(get_allowed_origins())
-                    same_host = host_hdr and (origin.endswith(f"://{host_hdr}"))
-                    if origin not in allowed and not same_host:
-                        return JSONResponse(
-                            status_code=403,
-                            content={"error": "Forbidden", "message": "Cross-site cookie request blocked (CSRF protection)."},
-                        )
             token = cookie_tok
         elif not auth_header.startswith("Bearer "):
             # Malformed Authorization header

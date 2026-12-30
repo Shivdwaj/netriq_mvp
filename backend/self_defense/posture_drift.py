@@ -13,6 +13,7 @@ import os
 import time
 from typing import Any, Dict, List, Optional
 
+from backend.config.security import is_production_env
 from backend.database.collections import sensors_repo, settings_repo
 from backend.pipeline.schemas import get_utc_iso_now
 from backend.response.firewall import get_firewall_adapter_type
@@ -42,7 +43,7 @@ class SecurityPostureDriftDetector:
         # 1. Check enforcement posture
         fw_mode = get_firewall_adapter_type()
         sdn_mode = get_quarantine_mode()
-        is_prod = os.getenv("NETRIQ_ENV", "").strip().lower() in ("prod", "production")
+        is_prod = is_production_env()
         if fw_mode == "noop" or sdn_mode == "noop":
             findings.append({
                 "code": "ENFORCEMENT_SIMULATED",
@@ -71,9 +72,15 @@ class SecurityPostureDriftDetector:
         # 3. Inspect tenant sensors for blind spots or deactivated visibility
         sensors = []
         try:
-            sensors = await sensors_repo.list_by_tenant(clean_tenant, limit=500)
+            sensors = await sensors_repo.list_by_tenant(clean_tenant, limit=5000)
         except Exception as se:
-            logger.debug(f"[PostureDrift] Sensor lookup note: {se}")
+            logger.warning(f"[PostureDrift] Sensor verification failed for {clean_tenant}: {se}")
+            findings.append({
+                "code": "SENSOR_INVENTORY_UNAVAILABLE",
+                "severity": "HIGH",
+                "category": "telemetry_visibility",
+                "message": "Unable to query sensor inventory to verify blind-spot posture.",
+            })
 
         blind_sensors = [
             s.get("sensor_id") for s in sensors

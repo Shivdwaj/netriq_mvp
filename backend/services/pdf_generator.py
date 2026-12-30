@@ -2,6 +2,7 @@ import io
 import time
 import hashlib
 from typing import List, Dict, Any, Optional
+from xml.sax.saxutils import escape as _xml_escape
 
 from reportlab.lib.pagesizes import letter
 from reportlab.platypus import (
@@ -131,14 +132,14 @@ def build_soc_pdf_report(
     # 1. Header Banner
     story.append(Paragraph('NETRIQ SECURITY OPERATIONS PLATFORM • AUTONOMOUS NIDS', subtitle_style))
     story.append(Spacer(1, 3))
-    story.append(Paragraph(report_title, title_style))
+    story.append(Paragraph(_xml_escape(str(report_title)), title_style))
     story.append(Spacer(1, 4))
     
     gen_time_str = time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime())
     start_str = time.strftime('%Y-%m-%d %H:%M', time.gmtime(start_time / 1000 if start_time > 10000000000 else start_time))
     end_str = time.strftime('%Y-%m-%d %H:%M', time.gmtime(end_time / 1000 if end_time > 10000000000 else end_time))
 
-    meta_text = f"<b>Report ID:</b> {report_id} &nbsp;|&nbsp; <b>Generated:</b> {gen_time_str} &nbsp;|&nbsp; <b>Scope Window:</b> {start_str} to {end_str} &nbsp;|&nbsp; <b>Classification:</b> INTERNAL SOC USE ONLY"
+    meta_text = f"<b>Report ID:</b> {_xml_escape(str(report_id))} &nbsp;|&nbsp; <b>Generated:</b> {gen_time_str} &nbsp;|&nbsp; <b>Scope Window:</b> {start_str} to {end_str} &nbsp;|&nbsp; <b>Classification:</b> INTERNAL SOC USE ONLY"
     story.append(Paragraph(meta_text, body_style))
     story.append(Spacer(1, 8))
     story.append(HRFlowable(width='100%', thickness=1.5, color=c_olive, spaceAfter=12))
@@ -276,8 +277,17 @@ def build_soc_pdf_report(
         elif dst_ip == "192.168.1.1":
             dst_domain = "Wi-Fi Gateway"
 
-        src_cell = f"<b>{src_domain}</b><br/><font size='6' color='#5A5D5B'>{src_ip}</font>" if src_domain else f"<b>{src_ip}</b>"
-        dst_cell = f"<b>{dst_domain}</b><br/><font size='6' color='#5A5D5B'>{dst_ip}:{port} ({proto})</font>" if dst_domain else f"<b>{dst_ip}:{port} ({proto})</b>"
+        safe_src_ip = _xml_escape(src_ip)
+        safe_dst_ip = _xml_escape(dst_ip)
+        safe_port = _xml_escape(port)
+        safe_proto = _xml_escape(proto)
+        safe_sev = _xml_escape(sev)
+        safe_act = _xml_escape(act)
+        safe_src_domain = _xml_escape(str(src_domain)) if src_domain else ""
+        safe_dst_domain = _xml_escape(str(dst_domain)) if dst_domain else ""
+
+        src_cell = f"<b>{safe_src_domain}</b><br/><font size='6' color='#5A5D5B'>{safe_src_ip}</font>" if safe_src_domain else f"<b>{safe_src_ip}</b>"
+        dst_cell = f"<b>{safe_dst_domain}</b><br/><font size='6' color='#5A5D5B'>{safe_dst_ip}:{safe_port} ({safe_proto})</font>" if safe_dst_domain else f"<b>{safe_dst_ip}:{safe_port} ({safe_proto})</b>"
 
         conf = t.get('confidence') or 90.0
         conf_str = f"{conf:.0f}%" if isinstance(conf, (int, float)) else "90%"
@@ -285,6 +295,7 @@ def build_soc_pdf_report(
         reason = str(t.get('reason') or f"Internal host {src_ip} isolated due to anomalous behavior.")
         if len(reason) > 65:
             reason = reason[:62] + '...'
+        safe_reason = _xml_escape(reason)
 
         sev_color = '#C95F5F' if sev == 'CRITICAL' else '#D27C62' if sev == 'HIGH' else '#D0A05C'
 
@@ -292,10 +303,10 @@ def build_soc_pdf_report(
             Paragraph(t_time, cell_style),
             Paragraph(src_cell, cell_style),
             Paragraph(dst_cell, cell_style),
-            Paragraph(f"<font color='{sev_color}'><b>{sev}</b></font>", cell_style),
-            Paragraph(f"<b>{act}</b>", cell_style),
+            Paragraph(f"<font color='{sev_color}'><b>{safe_sev}</b></font>", cell_style),
+            Paragraph(f"<b>{safe_act}</b>", cell_style),
             Paragraph(conf_str, cell_bold),
-            Paragraph(reason, cell_style),
+            Paragraph(safe_reason, cell_style),
         ])
 
     threats_table = Table(

@@ -119,6 +119,11 @@ class InMemoryCollection:
                     for sk, sv in update["$set"].items():
                         d[sk] = sv
                         modified += 1
+                if "$unset" in update:
+                    for uk in update["$unset"].keys():
+                        if uk in d:
+                            d.pop(uk, None)
+                            modified += 1
                 if "$push" in update:
                     for pk, pv in update["$push"].items():
                         if pk not in d or not isinstance(d[pk], list):

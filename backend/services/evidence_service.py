@@ -11,6 +11,7 @@ Architectural Mandates:
 """
 
 import os
+import re
 import time
 import uuid
 import hashlib
@@ -41,6 +42,7 @@ logger = get_logger(__name__)
 
 # Base storage directory for external raw PCAP and log artifacts
 EVIDENCE_STORAGE_DIR = Path(os.getenv("EVIDENCE_STORAGE_DIR", "storage/evidence")).resolve()
+_SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
 class EvidenceService:
@@ -50,6 +52,35 @@ class EvidenceService:
     def __init__(self, base_storage_dir: Optional[Path] = None):
         self.storage_dir = base_storage_dir or EVIDENCE_STORAGE_DIR
         self.storage_dir.mkdir(parents=True, exist_ok=True)
+
+    @staticmethod
+    def _validate_safe_segment(value: str, field_name: str) -> str:
+        clean = str(value or "").strip()
+        if not clean or clean in (".", "..") or "/" in clean or "\\" in clean or not _SAFE_SEGMENT_RE.match(clean):
+            raise ValueError(f"Invalid {field_name} segment for local evidence path.")
+        return clean
+
+    def _resolve_safe_local_pcap_paths(self, tenant_id: str, incident_id: str, evidence_id: str) -> tuple[Path, Path]:
+        safe_tid = self._validate_safe_segment(tenant_id, "tenant_id")
+        safe_inc = self._validate_safe_segment(incident_id, "incident_id")
+        safe_ev = self._validate_safe_segment(evidence_id, "evidence_id")
+        storage_root = self.storage_dir.resolve()
+        incident_dir = (storage_root / safe_tid / safe_inc).resolve()
+        file_path = (incident_dir / f"{safe_ev}.pcap").resolve()
+        if not incident_dir.is_relative_to(storage_root) or not file_path.is_relative_to(storage_root):
+            raise PermissionError("Refusing evidence storage write outside evidence root directory.")
+        return incident_dir, file_path
+
+    def _resolve_existing_local_path(self, file_path_str: str) -> Path:
+        clean_path = str(file_path_str or "").strip()
+        if not clean_path or clean_path.startswith("/") or clean_path.startswith("\\") or ".." in Path(clean_path).parts:
+            raise PermissionError("Invalid evidence file path reference.")
+        storage_root = self.storage_dir.resolve()
+        base_dir = self.storage_dir.parent.resolve()
+        full_path = (base_dir / clean_path).resolve()
+        if not full_path.is_relative_to(storage_root):
+            raise PermissionError("Refusing evidence access outside evidence root directory.")
+        return full_path
 
     def _build_pcap_bytes(self, packets: List[Dict[str, Any]]) -> bytes:
         """
@@ -154,13 +185,12 @@ class EvidenceService:
             stored_path = object_key
         else:
             # Local disk fallback only when MinIO is not enabled (e.g. offline unit tests)
-            incident_dir = self.storage_dir / tenant_id / incident_id
+            incident_dir, file_path = self._resolve_safe_local_pcap_paths(tenant_id, incident_id, evidence_id)
             incident_dir.mkdir(parents=True, exist_ok=True)
-            file_path = incident_dir / f"{evidence_id}.pcap"
             with open(file_path, "wb") as f:
                 f.write(pcap_bytes)
             storage_backend = "local_disk"
-            stored_path = str(file_path.relative_to(self.storage_dir.parent)).replace("\\", "/")
+            stored_path = str(file_path.relative_to(self.storage_dir.parent.resolve())).replace("\\", "/")
 
         evidence = Evidence(
             evidence_id=evidence_id,
@@ -217,7 +247,7 @@ class EvidenceService:
                     "storage_backend": storage_backend,
                 }
         else:
-            full_path = self.storage_dir.parent / file_path_str
+            full_path = self._resolve_existing_local_path(file_path_str)
             if not full_path.exists():
                 return {
                     "evidence_id": evidence_id,
@@ -344,7 +374,7 @@ class EvidenceService:
         if storage_backend in ("minio", "s3"):
             await MinioManager.delete_object(file_path_str)
         else:
-            full_path = self.storage_dir.parent / file_path_str
+            full_path = self._resolve_existing_local_path(file_path_str)
             if full_path.exists():
                 full_path.unlink()
 

@@ -1,4 +1,5 @@
 import time
+from collections import OrderedDict
 from typing import Dict, Any, Optional, List
 from backend.utils.logger import get_logger
 from backend.auth.roles import Role
@@ -7,23 +8,40 @@ from backend.database.collections import threats_repo, responses_repo, incidents
 logger = get_logger(__name__)
 
 class AnalyticsService:
+    _MAX_CACHE_ENTRIES = 256
+
     def __init__(self):
-        self._cache = {}
+        self._cache: OrderedDict[str, Dict[str, Any]] = OrderedDict()
         self._cache_ttl = 30  # Refresh every 30 seconds
 
     def clear_cache(self):
         """Clears in-memory KPI and trend caches."""
         self._cache.clear()
 
+    def _cache_get(self, key: str, now: float) -> Optional[Dict[str, Any]]:
+        entry = self._cache.get(key)
+        if entry is None:
+            return None
+        if now - entry["timestamp"] >= self._cache_ttl:
+            self._cache.pop(key, None)
+            return None
+        self._cache.move_to_end(key)
+        return entry["data"]
+
+    def _cache_set(self, key: str, now: float, data: Dict[str, Any]) -> None:
+        self._cache[key] = {"timestamp": now, "data": data}
+        self._cache.move_to_end(key)
+        while len(self._cache) > self._MAX_CACHE_ENTRIES:
+            self._cache.popitem(last=False)
+
     async def get_kpis(self, role: Role, tenant_id: Optional[str] = None) -> Dict[str, Any]:
         """Calculates real-time KPIs dynamically from live PostgreSQL & ClickHouse stores with tenant isolation."""
         now = time.time()
         tid = tenant_id or "global"
         cache_key = f"kpis:{tid}"
-        if cache_key in self._cache:
-            entry = self._cache[cache_key]
-            if now - entry["timestamp"] < self._cache_ttl:
-                return entry["data"]
+        cached = self._cache_get(cache_key, now)
+        if cached is not None:
+            return cached
 
         try:
             filter_q = {"tenant_id": tenant_id} if tenant_id and tenant_id != "global" else None
@@ -105,15 +123,16 @@ class AnalyticsService:
     ) -> Dict[str, Any]:
         """Aggregates threat trend points over the requested time window with tenant isolation."""
         now = time.time()
-        start = start_time if start_time is not None else (now - 86400.0)
         end = end_time if end_time is not None else now
+        start = start_time if start_time is not None else (end - 86400.0)
+        if end <= start:
+            start = end - 86400.0
         tid = tenant_id or "global"
         cache_key = f"trends:{tid}:{int(start)}:{int(end)}"
 
-        if cache_key in self._cache:
-            entry = self._cache[cache_key]
-            if now - entry["timestamp"] < self._cache_ttl:
-                return entry["data"]
+        cached = self._cache_get(cache_key, now)
+        if cached is not None:
+            return cached
         
         step = (end - start) / 10
         points = []
@@ -140,7 +159,7 @@ class AnalyticsService:
             "series_name": "Threats Blocked",
             "data": points
         }
-        self._cache[cache_key] = {"timestamp": now, "data": result}
+        self._cache_set(cache_key, now, result)
         return result
 
 analytics_service = AnalyticsService()

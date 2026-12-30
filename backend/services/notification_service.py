@@ -9,6 +9,7 @@ import asyncio
 import ipaddress
 import os
 import smtplib
+import socket
 import urllib.parse
 from email.message import EmailMessage
 from typing import Any, Dict, Optional
@@ -41,16 +42,32 @@ def _validate_webhook_url(raw_url: str) -> Optional[str]:
     host = (parsed.hostname or "").strip().lower()
     if not host:
         return None
-    if host in ("169.254.169.254", "metadata.google.internal"):
+    if (
+        host in ("localhost", "169.254.169.254", "metadata.google.internal", "metadata.azure.internal")
+        or host.endswith((".local", ".internal", ".localhost"))
+    ):
         return None
+
+    def _is_disallowed_ip(ip_obj: ipaddress._BaseAddress) -> bool:
+        if ip_obj.is_link_local or ip_obj.is_unspecified or ip_obj.is_multicast or ip_obj.is_reserved:
+            return True
+        if is_production_env() and (ip_obj.is_private or ip_obj.is_loopback) and not allow_insecure:
+            return True
+        return False
+
     try:
         ip_obj = ipaddress.ip_address(host)
-        if ip_obj.is_link_local or ip_obj.is_unspecified:
-            return None
-        if is_production_env() and (ip_obj.is_private or ip_obj.is_loopback) and not allow_insecure:
+        if _is_disallowed_ip(ip_obj):
             return None
     except ValueError:
-        pass
+        try:
+            addr_infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+            for info in addr_infos:
+                resolved_ip_raw = info[4][0].split("%")[0]
+                if _is_disallowed_ip(ipaddress.ip_address(resolved_ip_raw)):
+                    return None
+        except socket.gaierror:
+            pass
     return url
 
 
@@ -112,7 +129,7 @@ class NotificationService:
             **payload,
         }
         try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(3.0, connect=1.5)) as client:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(3.0, connect=1.5), follow_redirects=False) as client:
                 resp = await client.post(webhook_url, json=body, headers=headers)
                 resp.raise_for_status()
             return True

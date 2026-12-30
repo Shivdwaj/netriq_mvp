@@ -23,7 +23,11 @@ class EventDeduplicator:
         - Endpoint connection: device mac/ip, remote_ip, remote_port, connection_state
         - Endpoint auth: device mac/ip, user, auth_status
         """
-        parts = [str(event.event_type), str(event.detection_source)]
+        parts = [
+            str(getattr(event, "tenant_id", None) or "default"),
+            str(event.event_type),
+            str(event.detection_source),
+        ]
 
         if event.source_ip and event.destination_ip and event.destination_port:
             parts.extend([
@@ -36,6 +40,7 @@ class EventDeduplicator:
             parts.extend([
                 str((event.device.mac if event.device else None) or event.source_ip),
                 str(event.endpoint.process_name or ""),
+                str(event.endpoint.command_line or ""),
                 str(event.endpoint.remote_ip or ""),
                 str(event.endpoint.remote_port or ""),
                 str(event.endpoint.connection_state or ""),

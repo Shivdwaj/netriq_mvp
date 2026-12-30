@@ -11,8 +11,14 @@ from backend.schemas.incident import (
     IncidentEvidenceAttachReq,
     AuditEntry
 )
-from backend.auth.roles import Capabilities, get_request_role
+from backend.auth.roles import Capabilities, Role, get_request_role
 from backend.auth.permissions import require_permission
+from backend.config.security import is_production_env
+from backend.self_defense.management_monitor import (
+    FailClosedAuditError,
+    ManagementSecurityError,
+    management_monitor,
+)
 from backend.services.incident_service import incident_service
 from backend.utils.logger import get_logger
 
@@ -29,11 +35,17 @@ def _get_request_user(req: Request) -> str:
     return "analyst@netriq.local"
 
 def _get_request_tenant(req: Request) -> Optional[str]:
-    """Extracts tenant_id from auth state or X-Tenant-ID header."""
+    """Extracts verified tenant_id; restricts X-Tenant-ID override strictly to global admins."""
     auth_user = getattr(req.state, "user", None)
-    if isinstance(auth_user, dict) and auth_user.get("tenant_id"):
-        return auth_user.get("tenant_id")
-    return req.headers.get("X-Tenant-ID", "default")
+    if isinstance(auth_user, dict):
+        tok_tenant = str(auth_user.get("tenant_id") or "").strip()
+        if tok_tenant and tok_tenant != "global":
+            return tok_tenant
+        if tok_tenant == "global" and str(auth_user.get("role") or "").lower() == Role.ADMIN.value:
+            return (req.headers.get("X-Tenant-ID") or "global").strip()
+    if is_production_env():
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Missing tenant assignment.")
+    return (req.headers.get("X-Tenant-ID") or "default").strip() or "default"
 
 @router.get("", response_model=List[IncidentItem], dependencies=[Depends(require_permission(Capabilities.VIEW_SMART_SUMMARY))])
 async def list_incidents(req: Request):
@@ -180,20 +192,33 @@ async def get_incident_audit_history(incident_id: str, req: Request):
 
 @router.patch("/{incident_id}", response_model=IncidentItem, dependencies=[Depends(require_permission(Capabilities.REVERSE_RESPONSE_ACTION))])
 async def update_incident(incident_id: str, req: IncidentUpdateReq, request: Request):
-    """Legacy update endpoint maintaining backward compatibility."""
+    """Legacy update endpoint enforcing tenant ownership and audit history."""
     try:
         tenant_id = _get_request_tenant(request)
+        user = _get_request_user(request)
         updates = req.model_dump(exclude_unset=True)
-        updated = await incident_service.update(incident_id, updates, tenant_id=tenant_id)
+        updated = await incident_service.update(incident_id, updates, tenant_id=tenant_id, user=user)
         return IncidentItem(**updated)
+    except ValueError as val_err:
+        detail = str(val_err)
+        code = status.HTTP_404_NOT_FOUND if "not found" in detail.lower() else status.HTTP_400_BAD_REQUEST
+        raise HTTPException(status_code=code, detail=detail)
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Failed to update incident {incident_id}: {e}")
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to update incident")
 
 @router.get("/{incident_id}/countermeasures", dependencies=[Depends(require_permission(Capabilities.VIEW_SMART_SUMMARY))])
-async def get_incident_countermeasures(incident_id: str):
+async def get_incident_countermeasures(incident_id: str, req: Request):
     try:
-        return await incident_service.get_countermeasures(incident_id)
+        tenant_id = _get_request_tenant(req)
+        inc = await incident_service.get(incident_id, tenant_id=tenant_id)
+        if not inc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Incident not found")
+        return await incident_service.get_countermeasures(incident_id, tenant_id=tenant_id)
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Failed to get countermeasures for {incident_id}: {e}")
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to generate countermeasures")
@@ -293,14 +318,39 @@ async def verify_incident_evidence(incident_id: str, evidence_id: str, req: Requ
         logger.error(f"Failed to verify evidence {evidence_id}: {e}", exc_info=True)
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to verify evidence")
 
-@router.delete("/clear-all", dependencies=[Depends(require_permission(Capabilities.TRIGGER_QUARANTINE))])
-async def clear_all_incidents():
-    """Wipes historical test incident records so the live SOC console starts completely fresh."""
+@router.delete("/clear-all", dependencies=[Depends(require_permission(Capabilities.MANAGE_ORGANIZATIONS))])
+async def clear_all_incidents(req: Request):
+    """Wipes non-production test incident records strictly for the caller's tenant. Admin only."""
+    if is_production_env():
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Bulk incident wipe is disabled in production environments.",
+        )
     try:
+        tenant_id = _get_request_tenant(req)
+        actor = getattr(req.state, "user", {}) or {}
+        actor_id = _get_request_user(req)
+        management_monitor.check_admin_rate_limits(actor_id=actor_id, action="CLEAR_INCIDENTS", tenant_id=tenant_id or "default")
+        await management_monitor.enforce_mutation_audit(
+            action="CLEAR_INCIDENTS",
+            actor=actor,
+            resource_type="incident",
+            resource_id="*",
+            details={"tenant_id": tenant_id},
+            tenant_id=tenant_id or "default",
+        )
         from backend.database.collections import incidents_repo
-        deleted_count = await incidents_repo.clear_all()
-        logger.info(f"Cleared {deleted_count} historical incidents.")
-        return {"status": "success", "deleted_count": deleted_count}
+        deleted_count = (
+            await incidents_repo.clear_by_tenant(tenant_id)
+            if tenant_id and tenant_id != "global"
+            else await incidents_repo.clear_all()
+        )
+        logger.info(f"Cleared {deleted_count} historical incidents for tenant={tenant_id}.")
+        return {"status": "success", "deleted_count": deleted_count, "tenant_id": tenant_id}
+    except HTTPException:
+        raise
+    except (ManagementSecurityError, FailClosedAuditError) as mse:
+        raise HTTPException(status_code=mse.status_code, detail=str(mse))
     except Exception as e:
         logger.error(f"Failed to clear incidents: {e}", exc_info=True)
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to clear incidents")

@@ -108,14 +108,15 @@ export const Login = () => {
   };
 
   const handleQuickFill = (userType) => {
+    if (!import.meta.env.DEV) return;
     setMfaRequired(false);
     setMfaCode('');
     if (userType === 'admin') {
-      setUsername('admin@netriq.local');
-      setPassword('AdminPassword123!');
+      setUsername(import.meta.env.VITE_DEV_ADMIN_EMAIL || 'admin@netriq.local');
+      setPassword(import.meta.env.VITE_DEV_ADMIN_PASSWORD || '');
     } else if (userType === 'analyst') {
-      setUsername('analyst@netriq.local');
-      setPassword('AnalystPassword123!');
+      setUsername(import.meta.env.VITE_DEV_ANALYST_EMAIL || 'analyst@netriq.local');
+      setPassword(import.meta.env.VITE_DEV_ANALYST_PASSWORD || '');
     }
   };
 

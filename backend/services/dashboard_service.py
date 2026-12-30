@@ -1,5 +1,5 @@
 import time
-from typing import Dict, Any
+from typing import Dict, Any, Optional
 from backend.utils.logger import get_logger
 from backend.auth.roles import Role
 from backend.services.incident_service import incident_service
@@ -10,14 +10,14 @@ from backend.database.collections import threats_repo
 logger = get_logger(__name__)
 
 class DashboardService:
-    async def get_summary(self, role: Role) -> Dict[str, Any]:
+    async def get_summary(self, role: Role, tenant_id: Optional[str] = None) -> Dict[str, Any]:
         """
         Composes dashboard data based on role scope.
         Viewer: Plain-English summary.
         Analyst/Admin: Full technical payload.
         """
         # Fetch active incidents via service (not DB directly)
-        active_incidents = await incident_service.list(role, limit=10)
+        active_incidents = await incident_service.list(role, limit=10, tenant_id=tenant_id)
 
         # Determine monitoring status
         status = "active" if monitoring_service._is_running else "stopped"
@@ -28,7 +28,8 @@ class DashboardService:
         recent_threats = await threats_repo.get_dashboard_stats(
             time_range_start=last_24h,
             time_range_end=now,
-            severity=None
+            severity=None,
+            tenant_id=tenant_id,
         )
         threats_blocked = sum(1 for t in recent_threats if str(t.get("action", "")).upper() in ["RECOMMEND_BLOCK", "QUARANTINE", "BLOCK"])
 
@@ -58,7 +59,7 @@ class DashboardService:
             }
         else:
             # Analyst / Admin: full technical payload
-            raw_logs = await history_service.get_raw_logs(role, filters={}, limit=5)
+            raw_logs = await history_service.get_raw_logs(role, filters={}, limit=5, tenant_id=tenant_id)
             return {
                 "total_threats_blocked": threats_blocked,
                 "active_incidents": len(active_incidents),

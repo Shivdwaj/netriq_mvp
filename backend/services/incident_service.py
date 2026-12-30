@@ -421,15 +421,47 @@ class IncidentService:
         inc = await self.get_required(incident_id, tenant_id=tenant_id)
         return inc.get("audit_history", [])
 
-    async def update(self, incident_id: str, updates: Dict[str, Any], tenant_id: Optional[str] = None) -> Dict[str, Any]:
-        """General patch update handler with legacy support."""
-        updates["updated_at"] = time.time()
-        await incidents_repo.update(incident_id, updates)
+    async def update(
+        self,
+        incident_id: str,
+        updates: Dict[str, Any],
+        tenant_id: Optional[str] = None,
+        user: str = "system:api",
+    ) -> Dict[str, Any]:
+        """General patch update handler enforcing tenant ownership, state transitions, and audit logging."""
+        inc = await self.get_required(incident_id, tenant_id=tenant_id)
+        clean_updates = dict(updates or {})
+        clean_updates.pop("id", None)
+        clean_updates.pop("_id", None)
+        clean_updates.pop("tenant_id", None)
+
+        if "status" in clean_updates and clean_updates["status"] is not None:
+            new_status = str(clean_updates["status"]).lower()
+            curr_status = str(inc.get("status") or IncidentStatus.NEW.value).lower()
+            if new_status != curr_status:
+                allowed = ALLOWED_TRANSITIONS.get(curr_status, [])
+                if new_status not in allowed:
+                    raise ValueError(
+                        f"Invalid state transition from '{curr_status}' to '{new_status}'. Allowed transitions: {allowed}"
+                    )
+            clean_updates["status"] = new_status
+
+        now = time.time()
+        clean_updates["updated_at"] = now
+        audit_entry = {
+            "audit_id": str(uuid.uuid4()),
+            "timestamp": get_utc_iso_now(),
+            "user": user,
+            "action": "INCIDENT_UPDATED",
+            "details": {k: v for k, v in clean_updates.items() if k != "updated_at"},
+            "reason": clean_updates.pop("reason", None) or "Incident updated via patch endpoint",
+        }
+        await incidents_repo.update_with_audit(incident_id, clean_updates, audit_entry)
         return await self.get_required(incident_id, tenant_id=tenant_id)
 
-    async def get_countermeasures(self, incident_id: str) -> Dict[str, Any]:
-        """Generates tailored SOC countermeasures for a specific incident."""
-        incident = await incidents_repo.get(incident_id)
+    async def get_countermeasures(self, incident_id: str, tenant_id: Optional[str] = None) -> Dict[str, Any]:
+        """Generates tailored SOC countermeasures for a specific tenant-owned incident."""
+        incident = await self.get(incident_id, tenant_id=tenant_id) if tenant_id else await incidents_repo.get(incident_id)
         threat_type = "Network Flow Anomaly"
         confidence = 0.92
         is_internal = False

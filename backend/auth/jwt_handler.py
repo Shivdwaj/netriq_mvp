@@ -69,11 +69,12 @@ def create_access_token(
     encoded_jwt = jwt.encode(to_encode, JWT_SECRET_KEY, algorithm=JWT_ALGORITHM)
     return encoded_jwt
 
-def create_refresh_token(user_id: str) -> str:
+def create_refresh_token(user_id: str, token_version: int = 0) -> str:
     """
     Creates a long-lived refresh token.
-    Claims: sub, iat, exp, nbf, jti, iss, aud, type.
-    - jti: unique ID stored as SHA-256 hash in DB for revocation.
+    Claims: sub, iat, exp, nbf, jti, tv, iss, aud, type.
+    - jti: unique ID stored for revocation.
+    - tv: token_version bound to user session state.
     """
     now = datetime.now(timezone.utc)
     expire = now + timedelta(days=JWT_REFRESH_EXPIRY_DAYS)
@@ -83,6 +84,7 @@ def create_refresh_token(user_id: str) -> str:
         "nbf": now,
         "exp": expire,
         "jti": secrets.token_hex(16),
+        "tv": int(token_version),
         "iss": JWT_ISSUER,
         "aud": JWT_AUDIENCE,
         "type": "refresh"

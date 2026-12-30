@@ -105,10 +105,17 @@ class NeonService:
             raise ValueError("NEON_AUTH_JWKS_URL is not configured.")
         jwk_client = jwt.PyJWKClient(jwks_url)
         signing_key = jwk_client.get_signing_key_from_jwt(token)
+        expected_aud = (os.getenv("NEON_AUTH_AUDIENCE") or "").strip() or None
+        expected_iss = (os.getenv("NEON_AUTH_ISSUER") or cfg.get("auth_base_url") or "").strip() or None
         decode_kwargs: Dict[str, Any] = {
             "algorithms": ["EdDSA", "RS256", "ES256"],
-            "options": {"verify_aud": False},
+            "options": {"verify_aud": bool(expected_aud)},
+            "leeway": 10,
         }
+        if expected_aud:
+            decode_kwargs["audience"] = expected_aud
+        if expected_iss:
+            decode_kwargs["issuer"] = expected_iss
         return jwt.decode(token, signing_key.key, **decode_kwargs)
 
     async def invoke_function(self, slug: str = "hello", path: str = "/") -> Dict[str, Any]:

@@ -82,11 +82,17 @@ class RuleBasedCorrelator:
         self.config = config or intelligence_config
         self._trackers: Dict[str, DeviceActivityTracker] = {}
 
-    def get_tracker(self, key: str) -> DeviceActivityTracker:
+    def get_tracker(self, key: str, tenant_id: str = "default") -> DeviceActivityTracker:
         now = time.time()
-        if key not in self._trackers:
-            self._trackers[key] = DeviceActivityTracker(key, self.config.window_seconds)
-        tracker = self._trackers[key]
+        scoped_key = key if ":" in key else f"{tenant_id or 'default'}:{key}"
+        if len(self._trackers) > 2000:
+            stale_cutoff = now - (self.config.window_seconds * 2.0)
+            stale_keys = [k for k, t in self._trackers.items() if t.last_updated < stale_cutoff]
+            for sk in stale_keys:
+                self._trackers.pop(sk, None)
+        if scoped_key not in self._trackers:
+            self._trackers[scoped_key] = DeviceActivityTracker(scoped_key, self.config.window_seconds)
+        tracker = self._trackers[scoped_key]
         tracker.prune(now)
         tracker.last_updated = now
         return tracker

@@ -18,15 +18,16 @@ class SandboxManager:
         """
         Instructs the network to mirror/redirect specific traffic to the sandbox environment.
         """
-        if SANDBOX_MODE == "noop":
+        mode = os.getenv("SANDBOX_MODE", SANDBOX_MODE).strip().lower()
+        if mode == "noop":
             logger.info(f"[NoOp Sandbox] MOCK REDIRECT issued for IP {ip_address} (Type: {traffic_type})")
             return True
 
-        # Example implementation would call a routing API or BGP controller
-        logger.info(f"Routing traffic for {ip_address} to Sandbox for Deep Packet Inspection.")
-        try:
-            # Trigger real SDN/routing API here
-            return True
-        except Exception as e:
-            logger.error(f"Failed to route {ip_address} to sandbox: {e}")
-            raise SandboxRoutingError(f"Sandbox routing failed for {ip_address}") from e
+        sandbox_url = (os.getenv("SANDBOX_API_URL") or "").strip()
+        if not sandbox_url:
+            raise SandboxRoutingError(
+                f"Sandbox mode '{mode}' requested for {ip_address} but SANDBOX_API_URL is not configured."
+            )
+        raise SandboxRoutingError(
+            f"Sandbox mode '{mode}' transport is not enabled in this build for {ip_address}."
+        )

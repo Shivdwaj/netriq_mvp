@@ -355,7 +355,7 @@ async def list_tenant_asset_criticalities(tenant_id: str) -> List[Dict[str, Any]
 
     clean_tenant = str(tenant_id or "default").strip() or "default"
     prefix = f"asset_criticality:{clean_tenant}:"
-    rows = await settings_repo.list({}, limit=500)
+    rows = await settings_repo.list({}, limit=5000)
     results: List[Dict[str, Any]] = []
     for row in rows or []:
         key = str(row.get("key") or "")

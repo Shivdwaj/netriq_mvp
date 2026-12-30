@@ -354,13 +354,16 @@ class IntelligenceIntegrityGuard:
         target_rules = rules_dict if rules_dict is not None else DEFAULT_RULES
 
         for rule_category, expected_hash in self.manifest.rule_hashes.items():
-            if rule_category in target_rules:
-                cat_json = json.dumps(target_rules[rule_category], sort_keys=True).encode("utf-8")
-                actual_hash = hashlib.sha256(cat_json).hexdigest()
-                if actual_hash.lower() != expected_hash.lower():
-                    msg = f"Unauthorized detection rule alteration in '{rule_category}'!"
-                    self.activate_safe_mode(msg, IntelligenceAnomalyType.UNAUTHORIZED_RULE_CHANGE)
-                    raise RuleTamperingError(msg)
+            if rule_category not in target_rules:
+                msg = f"Detection rule category '{rule_category}' missing or deleted from active rules!"
+                self.activate_safe_mode(msg, IntelligenceAnomalyType.UNAUTHORIZED_RULE_CHANGE)
+                raise RuleTamperingError(msg)
+            cat_json = json.dumps(target_rules[rule_category], sort_keys=True).encode("utf-8")
+            actual_hash = hashlib.sha256(cat_json).hexdigest()
+            if actual_hash.lower() != expected_hash.lower():
+                msg = f"Unauthorized detection rule alteration in '{rule_category}'!"
+                self.activate_safe_mode(msg, IntelligenceAnomalyType.UNAUTHORIZED_RULE_CHANGE)
+                raise RuleTamperingError(msg)
         return True
 
     async def run_integrity_sweep(self) -> IntelligenceIntegrityVerdict:

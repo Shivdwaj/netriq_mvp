@@ -119,7 +119,7 @@ export const useWebSocket = (customPath = '/ws') => {
 
         if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
         reconnectTimerRef.current = setTimeout(() => {
-          if (isMounted && isAuthenticated && accessToken) {
+          if (isMounted && isAuthenticated) {
             connect();
           }
         }, delayMs);

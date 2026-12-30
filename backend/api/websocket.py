@@ -212,9 +212,15 @@ async def websocket_endpoint(websocket: WebSocket):
                 await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
                 return
 
-            token = auth_msg.get("token") or (
-                websocket.cookies.get("netriq_access_token") if hasattr(websocket, "cookies") else None
-            )
+            body_tok = auth_msg.get("token")
+            cookie_tok = websocket.cookies.get("netriq_access_token") if hasattr(websocket, "cookies") else None
+            token = body_tok or cookie_tok
+            if not body_tok and cookie_tok:
+                from backend.config.security import is_csrf_origin_valid
+                if not is_csrf_origin_valid(websocket):
+                    logger.warning("WebSocket cookie handshake rejected due to invalid/cross-site Origin")
+                    await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+                    return
             if not token:
                 logger.warning("WebSocket: auth handshake missing token and cookie")
                 await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
@@ -293,24 +299,37 @@ async def websocket_endpoint(websocket: WebSocket):
 
     try:
         while True:
-            # Receive raw text frame to enforce size limit before JSON deserialization
-            raw_text = await websocket.receive_text()
-            if len(raw_text.encode("utf-8")) > MAX_PAYLOAD_BYTES:
-                logger.warning(f"[WebSocket] Message payload too large ({len(raw_text)} bytes) from user {user_id}")
-                await websocket.close(code=1009)  # WS_1009_MESSAGE_TOO_BIG
-                break
-
+            # Receive raw text frame with bounded timeout so passive connections still re-validate session state
             try:
-                data = json.loads(raw_text)
-            except Exception:
-                continue
+                raw_text = await asyncio.wait_for(
+                    websocket.receive_text(),
+                    timeout=float(SESSION_CHECK_INTERVAL_SECONDS),
+                )
+            except asyncio.TimeoutError:
+                raw_text = None
 
-            # Keep-alive: echo pings
-            if data.get("type") == "ping":
-                await websocket.send_json({"type": "pong"})
+            if raw_text is not None:
+                if len(raw_text.encode("utf-8")) > MAX_PAYLOAD_BYTES:
+                    logger.warning(f"[WebSocket] Message payload too large ({len(raw_text)} bytes) from user {user_id}")
+                    await websocket.close(code=1009)  # WS_1009_MESSAGE_TOO_BIG
+                    break
 
-            # Periodic active session / role re-validation
+                try:
+                    data = json.loads(raw_text)
+                except Exception:
+                    data = None
+
+                # Keep-alive: echo pings
+                if isinstance(data, dict) and data.get("type") == "ping":
+                    await websocket.send_json({"type": "pong"})
+
+            # Periodic active session, expiry & role re-validation (runs even on passive sockets)
             now = time.time()
+            exp_ts = float(payload.get("exp") or 0)
+            if exp_ts and now >= exp_ts:
+                logger.warning(f"[WebSocket] Access token expired mid-session for user {user_id}.")
+                await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+                break
             if now - last_session_check > SESSION_CHECK_INTERVAL_SECONDS:
                 last_session_check = now
                 rev_status = await check_jti_revocation(token_jti)

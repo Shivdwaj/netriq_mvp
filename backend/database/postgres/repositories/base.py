@@ -138,9 +138,21 @@ class PostgresBaseRepository:
                 raise DuplicateKeyError(f"Duplicate key error inserting into {self.collection_name}") from exc
             return str(obj.id)
 
-    async def update(self, doc_id: str, data: Dict[str, Any]) -> bool:
+    _EXPLICIT_NULLABLE_FIELDS = frozenset({"active_refresh_token_hash", "mfa_secret", "pending_mfa_secret"})
+
+    async def update(
+        self,
+        doc_id: str,
+        data: Dict[str, Any],
+        *,
+        null_fields: Optional[List[str]] = None,
+    ) -> bool:
+        explicit_nulls = set(null_fields or [])
+        for nf in self._EXPLICIT_NULLABLE_FIELDS:
+            if nf in data and data[nf] is None:
+                explicit_nulls.add(nf)
         clean = {k: v for k, v in data.items() if k not in ("id", "_id") and v is not None}
-        if not clean:
+        if not clean and not explicit_nulls:
             return False
         async with PostgresManager.session() as sess:
             obj = await sess.get(self.model_cls, str(doc_id))
@@ -157,6 +169,16 @@ class PostgresBaseRepository:
                     if extra.get(k) != v:
                         extra[k] = v
                         changed = True
+            for nk in explicit_nulls:
+                if nk in ("id", "_id"):
+                    continue
+                if nk in self._column_names:
+                    if getattr(obj, nk) is not None:
+                        setattr(obj, nk, None)
+                        changed = True
+                elif "extra_metadata" in self._column_names and nk in extra:
+                    extra.pop(nk, None)
+                    changed = True
             if "extra_metadata" in self._column_names:
                 obj.extra_metadata = extra
             try:
@@ -208,10 +230,13 @@ class PostgresBaseRepository:
             return filtered[skip : skip + limit]
 
     async def get_by_tenant(self, tenant_id: str, doc_id: str) -> Dict[str, Any]:
+        clean_tid = (tenant_id or "").strip() if tenant_id is not None else ""
+        if not clean_tid:
+            raise ValueError("Explicit tenant_id is required for get_by_tenant.")
         doc = await self.get(doc_id)
-        if tenant_id and tenant_id != "global" and doc.get("tenant_id") != tenant_id:
+        if clean_tid != "global" and doc.get("tenant_id") != clean_tid:
             raise DocumentNotFoundError(
-                f"Document with ID {doc_id} not found in {self.collection_name} for tenant {tenant_id}"
+                f"Document with ID {doc_id} not found in {self.collection_name} for tenant {clean_tid}"
             )
         return doc
 
@@ -223,9 +248,12 @@ class PostgresBaseRepository:
         skip: int = 0,
         sort_by: Optional[List[Any]] = None,
     ) -> List[Dict[str, Any]]:
+        clean_tid = (tenant_id or "").strip() if tenant_id is not None else ""
+        if not clean_tid:
+            raise ValueError("Explicit tenant_id is required for list_by_tenant.")
         query = dict(filter_query) if filter_query else {}
-        if tenant_id and tenant_id != "global":
-            query["tenant_id"] = tenant_id
+        if clean_tid != "global":
+            query["tenant_id"] = clean_tid
         return await self.list(query, limit=limit, skip=skip, sort_by=sort_by)
 
     async def update_by_tenant(self, tenant_id: str, doc_id: str, data: Dict[str, Any]) -> bool:
@@ -300,6 +328,19 @@ class PostgresBaseRepository:
     async def clear_all(self) -> int:
         async with PostgresManager.session() as sess:
             res = await sess.execute(delete(self.model_cls))
+            await sess.commit()
+            return int(res.rowcount or 0)
+
+    async def clear_by_tenant(self, tenant_id: str) -> int:
+        clean_tenant = str(tenant_id or "").strip()
+        if not clean_tenant or clean_tenant == "global":
+            raise ValueError("Explicit tenant_id is required for clear_by_tenant.")
+        if "tenant_id" not in self._column_names:
+            raise ValueError(f"Repository {self.collection_name} does not support tenant_id scoping.")
+        async with PostgresManager.session() as sess:
+            res = await sess.execute(
+                delete(self.model_cls).where(self.model_cls.tenant_id == clean_tenant)
+            )
             await sess.commit()
             return int(res.rowcount or 0)
 

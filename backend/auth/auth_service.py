@@ -15,14 +15,19 @@ from backend.auth.exceptions import (
     InvalidTokenError,
 )
 from backend.auth.password import verify_password, hash_password, validate_password_policy
-from backend.auth.totp import generate_totp_secret, verify_totp_code, build_otpauth_uri
+from backend.auth.totp import generate_totp_secret, verify_totp_code_with_step, build_otpauth_uri
 from backend.auth.jwt_handler import (
     create_access_token,
     create_refresh_token,
     verify_token,
 )
 from backend.auth.roles import Role
-from backend.config.security import is_production_env, revoke_jti
+from backend.config.security import (
+    RevocationStatus,
+    check_jti_revocation,
+    is_production_env,
+    revoke_jti,
+)
 from backend.database.collections import settings_repo, users_repo
 
 logger = get_logger(__name__)
@@ -41,6 +46,9 @@ class MfaRequiredError(InvalidCredentialsError):
 class InvalidMfaCodeError(InvalidCredentialsError):
     """Raised when an MFA-enrolled user supplies an invalid TOTP verification code."""
     pass
+
+
+_DUMMY_BCRYPT_HASH = hash_password("DummyConstantTime!2026#Guard")
 
 
 class AuthService:
@@ -110,16 +118,18 @@ class AuthService:
         else:
             users = users_res
         if not users:
-            # We use generic exception to prevent user enumeration
+            # Constant-cost dummy check to mitigate account-existence timing side-channel
+            verify_password(password, _DUMMY_BCRYPT_HASH)
             raise InvalidCredentialsError("Invalid email or password.")
             
         user = users[0]
         user_id = user["id"]
 
-        # 1b. Reject disabled/deactivated accounts
+        # 1b. Reject disabled/deactivated accounts uniformly
         if user.get("is_active") is False or str(user.get("status", "active")).lower() in ("disabled", "inactive", "suspended", "revoked"):
+            verify_password(password, _DUMMY_BCRYPT_HASH)
             logger.warning(f"Login attempt on disabled account: {email}")
-            raise InvalidCredentialsError("Account is inactive or disabled.")
+            raise InvalidCredentialsError("Invalid email or password.")
 
         # 2. Check Lockout Status
         now = time.time()
@@ -131,59 +141,31 @@ class AuthService:
             
         # 3. Verify Password
         if not verify_password(password, user.get("hashed_password", "")):
-            lockout_secs = LOGIN_LOCKOUT_MINUTES * 60
-            from backend.database.postgres.connection import PostgresManager
-
-            if PostgresManager.is_connected():
-                from sqlalchemy import case, update
-                from backend.database.postgres.models import UserModel
-
-                async with PostgresManager.session() as sess:
-                    new_count_expr = UserModel.failed_login_attempts + 1
-                    stmt = (
-                        update(UserModel)
-                        .where(UserModel.id == user_id)
-                        .values(
-                            failed_login_attempts=new_count_expr,
-                            locked_until=case(
-                                (new_count_expr >= LOGIN_MAX_ATTEMPTS, now + lockout_secs),
-                                else_=UserModel.locked_until,
-                            ),
-                            updated_at=now,
-                        )
-                        .returning(UserModel.failed_login_attempts)
-                    )
-                    res = await sess.execute(stmt)
-                    failed_attempts = int(res.scalar_one_or_none() or 1)
-                    await sess.commit()
-                if failed_attempts >= LOGIN_MAX_ATTEMPTS:
-                    logger.warning(f"Account {email} locked due to too many failed attempts.")
-            else:
-                async with _USER_OP_LOCKS[user_id]:
-                    get_res = users_repo.get(user_id)
-                    fresh_res = (await get_res) if (asyncio.iscoroutine(get_res) or hasattr(get_res, "__await__")) else get_res
-                    fresh_user = fresh_res if isinstance(fresh_res, dict) else user
-                    failed_attempts = int(fresh_user.get("failed_login_attempts", 0)) + 1
-                    updates: Dict[str, Any] = {"failed_login_attempts": failed_attempts}
-                    if failed_attempts >= LOGIN_MAX_ATTEMPTS:
-                        updates["locked_until"] = now + lockout_secs
-                        logger.warning(f"Account {email} locked due to too many failed attempts.")
-                    upd_res = users_repo.update(user_id, updates)
-                    if asyncio.iscoroutine(upd_res) or hasattr(upd_res, "__await__"):
-                        await upd_res
+            await self._record_failed_auth_attempt(user_id=user_id, email=email, user=user, now=now)
             raise InvalidCredentialsError("Invalid email or password.")
             
-        # 3b. Enforce TOTP MFA when enabled on user profile
+        # 3b. Enforce TOTP MFA when enabled on user profile (with lockout + step-replay protection)
+        matched_login_step: Optional[int] = None
         if bool(user.get("mfa_enabled")) and user.get("mfa_secret"):
             if not (mfa_code or "").strip():
                 raise MfaRequiredError("MFA verification code required.")
-            if not verify_totp_code(str(user["mfa_secret"]), mfa_code):
-                logger.warning(f"Invalid MFA verification code for user: {email}")
+            mfa_ok, matched_step = verify_totp_code_with_step(str(user["mfa_secret"]), mfa_code)
+            last_step = user.get("last_login_totp_step")
+            if not mfa_ok or (last_step is not None and matched_step <= int(last_step)):
+                await self._record_failed_auth_attempt(user_id=user_id, email=email, user=user, now=now)
+                logger.warning(f"Invalid or replayed MFA verification code for user: {email}")
                 raise InvalidMfaCodeError("Invalid MFA verification code.")
+            matched_login_step = matched_step
 
-        # 4. Success: Reset lockout counters
+        # 4. Success: Reset lockout counters and record anti-replay TOTP step
+        post_login_updates: Dict[str, Any] = {}
         if user.get("failed_login_attempts", 0) > 0 or user.get("locked_until", 0) > 0:
-            await users_repo.update(user_id, {"failed_login_attempts": 0, "locked_until": 0})
+            post_login_updates["failed_login_attempts"] = 0
+            post_login_updates["locked_until"] = 0
+        if matched_login_step is not None:
+            post_login_updates["last_login_totp_step"] = matched_login_step
+        if post_login_updates:
+            await users_repo.update(user_id, post_login_updates)
             
         # 5. Issue Tokens (with persisted tenant_id and token_version)
         role = user.get("role", Role.VIEWER.value)
@@ -194,7 +176,7 @@ class AuthService:
             tenant_id = "default"
         token_version = int(user.get("token_version", 0))
         access_token = create_access_token(user_id, role, tenant_id=tenant_id, token_version=token_version)
-        refresh_token = create_refresh_token(user_id)
+        refresh_token = create_refresh_token(user_id, token_version=token_version)
         
         # Store hashed refresh token for revocation — never store plaintext
         await users_repo.update(user_id, {"active_refresh_token_hash": self._hash_token(refresh_token)})
@@ -209,11 +191,63 @@ class AuthService:
             "mfa_enabled": bool(user.get("mfa_enabled", False)),
         }
 
+    async def _record_failed_auth_attempt(
+        self,
+        *,
+        user_id: str,
+        email: str,
+        user: Dict[str, Any],
+        now: float,
+    ) -> None:
+        """Atomically increments failed auth/MFA counter and enforces account lockout."""
+        lockout_secs = LOGIN_LOCKOUT_MINUTES * 60
+        from backend.database.postgres.connection import PostgresManager
+
+        if PostgresManager.is_connected():
+            from sqlalchemy import case, update
+            from backend.database.postgres.models import UserModel
+
+            async with PostgresManager.session() as sess:
+                new_count_expr = UserModel.failed_login_attempts + 1
+                stmt = (
+                    update(UserModel)
+                    .where(UserModel.id == user_id)
+                    .values(
+                        failed_login_attempts=new_count_expr,
+                        locked_until=case(
+                            (new_count_expr >= LOGIN_MAX_ATTEMPTS, now + lockout_secs),
+                            else_=UserModel.locked_until,
+                        ),
+                        updated_at=now,
+                    )
+                    .returning(UserModel.failed_login_attempts)
+                )
+                res = await sess.execute(stmt)
+                failed_attempts = int(res.scalar_one_or_none() or 1)
+                await sess.commit()
+            if failed_attempts >= LOGIN_MAX_ATTEMPTS:
+                logger.warning(f"Account {email} locked due to too many failed attempts.")
+        else:
+            async with _USER_OP_LOCKS[user_id]:
+                get_res = users_repo.get(user_id)
+                fresh_res = (await get_res) if (asyncio.iscoroutine(get_res) or hasattr(get_res, "__await__")) else get_res
+                fresh_user = fresh_res if isinstance(fresh_res, dict) else user
+                failed_attempts = int(fresh_user.get("failed_login_attempts", 0)) + 1
+                updates: Dict[str, Any] = {"failed_login_attempts": failed_attempts}
+                if failed_attempts >= LOGIN_MAX_ATTEMPTS:
+                    updates["locked_until"] = now + lockout_secs
+                    logger.warning(f"Account {email} locked due to too many failed attempts.")
+                upd_res = users_repo.update(user_id, updates)
+                if asyncio.iscoroutine(upd_res) or hasattr(upd_res, "__await__"):
+                    await upd_res
+
     async def setup_mfa(self, user_id: str) -> Dict[str, str]:
-        """Generates a pending TOTP secret & otpauth URI for enrollment."""
+        """Generates a pending TOTP secret & otpauth URI when MFA is not yet enabled."""
         user = await users_repo.get(user_id)
         if not user:
             raise InvalidCredentialsError("User not found.")
+        if bool(user.get("mfa_enabled")) and user.get("mfa_secret"):
+            raise InvalidCredentialsError("MFA is already enabled. Disable active MFA before re-enrolling.")
         secret = generate_totp_secret()
         await users_repo.update(user_id, {"pending_mfa_secret": secret})
         account_label = user.get("email") or user.get("username") or user_id
@@ -228,18 +262,27 @@ class AuthService:
         user = await users_repo.get(user_id)
         if not user:
             raise InvalidCredentialsError("User not found.")
+        if bool(user.get("mfa_enabled")) and user.get("mfa_secret"):
+            raise InvalidCredentialsError("MFA is already enabled. Disable active MFA before re-enrolling.")
         pending_secret = user.get("pending_mfa_secret")
         if not pending_secret:
             raise InvalidCredentialsError("No pending MFA setup found. Start MFA setup first.")
-        if not verify_totp_code(str(pending_secret), code):
+        matched, _ = verify_totp_code_with_step(str(pending_secret), code)
+        if not matched:
+            await self._record_failed_auth_attempt(
+                user_id=user_id,
+                email=str(user.get("email") or user_id),
+                user=user,
+                now=time.time(),
+            )
             raise InvalidMfaCodeError("Invalid MFA verification code.")
         await users_repo.update(
             user_id,
             {
                 "mfa_enabled": True,
                 "mfa_secret": pending_secret,
-                "pending_mfa_secret": None,
             },
+            null_fields=["pending_mfa_secret"],
         )
         logger.info(f"[AuthService] TOTP MFA enabled for user {user_id}")
         return True
@@ -249,18 +292,29 @@ class AuthService:
         user = await users_repo.get(user_id)
         if not user:
             raise InvalidCredentialsError("User not found.")
+        now = time.time()
         if not verify_password(password, user.get("hashed_password", "")):
+            await self._record_failed_auth_attempt(
+                user_id=user_id,
+                email=str(user.get("email") or user_id),
+                user=user,
+                now=now,
+            )
             raise InvalidCredentialsError("Current password is invalid.")
         if bool(user.get("mfa_enabled")) and user.get("mfa_secret"):
-            if not verify_totp_code(str(user["mfa_secret"]), code):
+            matched, _ = verify_totp_code_with_step(str(user["mfa_secret"]), code)
+            if not matched:
+                await self._record_failed_auth_attempt(
+                    user_id=user_id,
+                    email=str(user.get("email") or user_id),
+                    user=user,
+                    now=now,
+                )
                 raise InvalidMfaCodeError("Invalid MFA verification code.")
         await users_repo.update(
             user_id,
-            {
-                "mfa_enabled": False,
-                "mfa_secret": None,
-                "pending_mfa_secret": None,
-            },
+            {"mfa_enabled": False},
+            null_fields=["mfa_secret", "pending_mfa_secret"],
         )
         logger.info(f"[AuthService] TOTP MFA disabled for user {user_id}")
         return True
@@ -312,7 +366,7 @@ class AuthService:
 
     async def refresh_token(self, old_refresh_token: str) -> Dict[str, str]:
         """Validates refresh token, issues new access token & rotates refresh token."""
-        # 1. Verify token signature and expiry
+        # 1. Verify token signature, expiry, and revocation status
         try:
             payload = verify_token(old_refresh_token, expected_type="refresh")
         except (TokenExpiredError, InvalidTokenError) as e:
@@ -322,7 +376,7 @@ class AuthService:
         user_id = payload.get("sub")
         if not user_id:
             raise InvalidTokenError("Refresh token missing subject (user_id).")
-            
+
         # 2 & 3. Validate and rotate refresh token atomically (CAS against active_refresh_token_hash)
         # Track active in-flight refresh execution so simultaneous legitimate requests do not
         # trigger false reuse family-revocation, while sequential replays revoke atomically.
@@ -345,6 +399,11 @@ class AuthService:
 
         _INFLIGHT_REFRESHES[presented_hash] += 1
         try:
+            refresh_jti = payload.get("jti")
+            if refresh_jti:
+                rev_status = await check_jti_revocation(str(refresh_jti))
+                if rev_status != RevocationStatus.NOT_REVOKED:
+                    raise InvalidTokenError("Refresh token has been revoked or revocation store unavailable.")
             async with _USER_OP_LOCKS[user_id]:
                 get_res = users_repo.get(user_id)
                 user = (await get_res) if (asyncio.iscoroutine(get_res) or hasattr(get_res, "__await__")) else get_res
@@ -362,9 +421,11 @@ class AuthService:
                         raise InvalidTokenError("User account missing tenant assignment.")
                     tenant_id = "default"
                 token_version = int(user.get("token_version", 0))
+                if "tv" in payload and int(payload.get("tv", 0)) != token_version:
+                    raise InvalidTokenError("Refresh token version invalidated.")
 
                 new_access_token = create_access_token(user_id, role, tenant_id=tenant_id, token_version=token_version)
-                new_refresh_token = create_refresh_token(user_id)
+                new_refresh_token = create_refresh_token(user_id, token_version=token_version)
                 new_hash = self._hash_token(new_refresh_token)
 
                 if PostgresManager.is_connected():
@@ -438,20 +499,43 @@ class AuthService:
             "tenant_id": tenant_id,
         }
 
-    async def logout(self, user_id: str, access_jti: Optional[str] = None) -> bool:
+    async def logout(
+        self,
+        user_id: str,
+        access_jti: Optional[str] = None,
+        refresh_jti: Optional[str] = None,
+    ) -> bool:
         """
-        Invalidates both active refresh token and all issued access tokens immediately.
+        Invalidates both active refresh token and all issued access/WebSocket sessions immediately.
         Returns False if durable JTI revocation or session version update fails.
         """
         try:
             if access_jti:
                 jti_ok = await revoke_jti(access_jti)
                 if not jti_ok:
-                    logger.error(f"[AuthService] Global JTI revocation failed during logout for {user_id}.")
+                    logger.error(f"[AuthService] Global access JTI revocation failed during logout for {user_id}.")
+                    return False
+            if refresh_jti:
+                rjti_ok = await revoke_jti(refresh_jti)
+                if not rjti_ok:
+                    logger.error(f"[AuthService] Global refresh JTI revocation failed during logout for {user_id}.")
                     return False
             user = await users_repo.get(user_id)
             next_tv = (int(user.get("token_version", 0)) + 1) if user else 1
-            await users_repo.update(user_id, {"active_refresh_token_hash": None, "token_version": next_tv})
+            await users_repo.update(
+                user_id,
+                {"token_version": next_tv},
+                null_fields=["active_refresh_token_hash"],
+            )
+            try:
+                from backend.websocket.manager import manager as ws_manager
+                await ws_manager.force_disconnect_user(
+                    user_id=user_id,
+                    tenant_id=(user.get("tenant_id") if user else None),
+                    reason="User logged out",
+                )
+            except Exception:
+                pass
             logger.info(f"User logged out successfully: {user_id}")
             return True
         except Exception as e:
@@ -459,12 +543,11 @@ class AuthService:
             return False
 
     async def revoke_user_sessions(self, user_id: str, *, disable: Optional[bool] = None, new_role: Optional[Role] = None) -> None:
-        """Immediately revokes all existing access and refresh tokens when deactivating or modifying roles."""
+        """Immediately revokes all existing access, refresh, and WebSocket sessions."""
         user = await users_repo.get(user_id)
         if not user:
             return
         updates: Dict[str, Any] = {
-            "active_refresh_token_hash": None,
             "token_version": int(user.get("token_version", 0)) + 1,
         }
         if disable is True:
@@ -475,4 +558,13 @@ class AuthService:
             updates["status"] = "active"
         if new_role is not None:
             updates["role"] = new_role.value
-        await users_repo.update(user_id, updates)
+        await users_repo.update(user_id, updates, null_fields=["active_refresh_token_hash"])
+        try:
+            from backend.websocket.manager import manager as ws_manager
+            await ws_manager.force_disconnect_user(
+                user_id=user_id,
+                tenant_id=user.get("tenant_id"),
+                reason="Account sessions revoked",
+            )
+        except Exception:
+            pass

@@ -1,4 +1,5 @@
 import asyncio
+import re
 from typing import Any, Dict, List, Optional
 from bson import ObjectId
 from backend.database.database import DatabaseManager
@@ -82,23 +83,37 @@ class BaseRepository:
         except MongoDuplicateKeyError as e:
             raise DuplicateKeyError(f"Duplicate key error inserting into {self.collection_name}") from e
 
-    async def update(self, doc_id: str, data: dict) -> bool:
-        """Updates a document by ID."""
+    _EXPLICIT_NULLABLE_FIELDS = frozenset({"active_refresh_token_hash", "mfa_secret", "pending_mfa_secret"})
+
+    async def update(self, doc_id: str, data: dict, *, null_fields: Optional[List[str]] = None) -> bool:
+        """Updates a document by ID, supporting explicit field nullification for security tokens."""
+        explicit_nulls = set(null_fields or [])
+        for nf in self._EXPLICIT_NULLABLE_FIELDS:
+            if nf in data and data[nf] is None:
+                explicit_nulls.add(nf)
+
         pg = self._active_pg_delegate()
         if pg is not None:
-            return await pg.update(doc_id, self._prepare_doc(data))
+            return await pg.update(doc_id, self._prepare_doc(data), null_fields=list(explicit_nulls))
         obj_id = self._parse_id(doc_id)
         clean_data = self._prepare_doc(data)
         clean_data.pop("id", None)
         clean_data.pop("_id", None)
+        unset_map = {k: "" for k in explicit_nulls if k not in ("id", "_id")}
 
-        if not clean_data:
+        if not clean_data and not unset_map:
             return False
+
+        update_ops: Dict[str, Any] = {}
+        if clean_data:
+            update_ops["$set"] = clean_data
+        if unset_map:
+            update_ops["$unset"] = unset_map
 
         try:
             result = await self.collection.update_one(
-                {"_id": obj_id}, 
-                {"$set": clean_data}
+                {"_id": obj_id},
+                update_ops,
             )
             if result.matched_count == 0:
                 raise DocumentNotFoundError(f"Document with ID {doc_id} not found in {self.collection_name}")
@@ -134,16 +149,19 @@ class BaseRepository:
     # --- Tenant-Scoped Enforcement Methods ---
     async def get_by_tenant(self, tenant_id: str, doc_id: str) -> dict:
         """Retrieves a single document by ID, strictly enforcing tenant isolation."""
-        pg = self._active_pg_delegate()
-        if pg is not None:
-            return await pg.get_by_tenant(tenant_id, doc_id)
+        clean_tid = (tenant_id or "").strip() if tenant_id is not None else ""
+        if not clean_tid:
+            raise ValueError("Explicit tenant_id is required for get_by_tenant.")
+        delegate = self._active_delegate()
+        if delegate is not None and hasattr(delegate, "get_by_tenant"):
+            return await delegate.get_by_tenant(clean_tid, doc_id)
         obj_id = self._parse_id(doc_id)
         query: Dict[str, Any] = {"_id": obj_id}
-        if tenant_id and tenant_id != "global":
-            query["tenant_id"] = tenant_id
+        if clean_tid != "global":
+            query["tenant_id"] = clean_tid
         doc = await self.collection.find_one(query)
         if not doc:
-            raise DocumentNotFoundError(f"Document with ID {doc_id} not found in {self.collection_name} for tenant {tenant_id}")
+            raise DocumentNotFoundError(f"Document with ID {doc_id} not found in {self.collection_name} for tenant {clean_tid}")
         return self._format_out(doc)
 
     async def list_by_tenant(
@@ -155,12 +173,15 @@ class BaseRepository:
         sort_by: Optional[List[Any]] = None
     ) -> List[Dict[str, Any]]:
         """Lists documents matching the filter, scoped strictly to the specified tenant."""
+        clean_tid = (tenant_id or "").strip() if tenant_id is not None else ""
+        if not clean_tid:
+            raise ValueError("Explicit tenant_id is required for list_by_tenant.")
         delegate = self._active_delegate()
         if delegate is not None and hasattr(delegate, "list_by_tenant"):
-            return await delegate.list_by_tenant(tenant_id, filter_query=filter_query, limit=limit, skip=skip, sort_by=sort_by)
+            return await delegate.list_by_tenant(clean_tid, filter_query=filter_query, limit=limit, skip=skip, sort_by=sort_by)
         query = dict(filter_query) if filter_query else {}
-        if tenant_id and tenant_id != "global":
-            query["tenant_id"] = tenant_id
+        if clean_tid != "global":
+            query["tenant_id"] = clean_tid
         return await self.list(query, limit=limit, skip=skip, sort_by=sort_by)
 
     async def update_by_tenant(self, tenant_id: str, doc_id: str, data: dict) -> bool:
@@ -225,6 +246,17 @@ class BaseRepository:
         res = await self.collection.delete_many({})
         return getattr(res, "deleted_count", 0)
 
+    async def clear_by_tenant(self, tenant_id: str) -> int:
+        """Deletes records belonging strictly to the specified tenant."""
+        clean_tenant = str(tenant_id or "").strip()
+        if not clean_tenant or clean_tenant == "global":
+            raise ValueError("Explicit tenant_id is required for clear_by_tenant.")
+        delegate = self._active_delegate()
+        if delegate is not None and hasattr(delegate, "clear_by_tenant"):
+            return await delegate.clear_by_tenant(clean_tenant)
+        res = await self.collection.delete_many({"tenant_id": clean_tenant})
+        return getattr(res, "deleted_count", 0)
+
     async def list_by_field_in(
         self,
         tenant_id: str,
@@ -261,19 +293,29 @@ class ThreatRepository(BaseRepository):
         clean.pop("reason", None)
         return clean
 
-    async def get_dashboard_stats(self, time_range_start: float, time_range_end: float, severity: Optional[str] = None) -> List[dict]:
+    async def get_dashboard_stats(
+        self,
+        time_range_start: float,
+        time_range_end: float,
+        severity: Optional[str] = None,
+        tenant_id: Optional[str] = None,
+    ) -> List[dict]:
         """
         Specialized method leveraging the compound index for the dashboard.
-        Query matches order: timestamp -> severity -> src_ip (implied).
+        Query matches order: timestamp -> severity -> src_ip (implied), scoped by tenant_id.
         """
         ch = self._active_ch_delegate()
         if ch is not None:
-            return await ch.get_dashboard_stats(time_range_start, time_range_end, severity=severity)
+            return await ch.get_dashboard_stats(
+                time_range_start, time_range_end, severity=severity, tenant_id=tenant_id
+            )
         query: Dict[str, Any] = {
             "timestamp": {"$gte": time_range_start, "$lte": time_range_end}
         }
         if severity:
             query["severity"] = severity
+        if tenant_id and tenant_id != "global":
+            query["tenant_id"] = tenant_id
             
         # Example aggregation or just raw pull
         cursor = self.collection.find(query).sort("timestamp", -1).limit(100)
@@ -329,7 +371,7 @@ class ThreatRepository(BaseRepository):
         if severity and severity.upper() != "ALL":
             filters["severity"] = severity.lower()
         if search:
-            s = search.strip()
+            s = re.escape(search.strip()[:128])
             filters["$or"] = [
                 {"src_ip": {"$regex": s, "$options": "i"}},
                 {"dst_ip": {"$regex": s, "$options": "i"}},

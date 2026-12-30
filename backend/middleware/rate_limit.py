@@ -72,9 +72,11 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         import hashlib
         keys = [f"auth:{client_ip}:{path}" if bucket == "auth" else f"{bucket}:{client_ip}"]
         if bucket == "ingest":
-            tenant_hdr = (request.headers.get("X-Tenant-ID") or "").strip()
-            if tenant_hdr:
-                keys.append(f"ingest:tenant:{tenant_hdr}")
+            # Never bucket pre-auth requests by unverified X-Tenant-ID headers (prevents cross-tenant 429 DoS).
+            # Use verified user tenant when already attached, or sensor credential SHA-256 fingerprint.
+            auth_user = getattr(request.state, "user", None)
+            if isinstance(auth_user, dict) and auth_user.get("tenant_id"):
+                keys.append(f"ingest:tenant:{auth_user['tenant_id']}")
             skey = request.headers.get("X-Sensor-Key")
             if skey:
                 skey_fp = hashlib.sha256(skey.encode("utf-8")).hexdigest()[:16]

@@ -1,3 +1,4 @@
+import asyncio
 import ipaddress
 import os
 import platform
@@ -15,7 +16,7 @@ logger = get_logger(__name__)
 # Config
 FIREWALL_ADAPTER_TYPE = os.getenv("FIREWALL_ADAPTER_TYPE", "noop").lower()
 FIREWALL_API_URL = os.getenv("FIREWALL_API_URL", "https://firewall.local/api/v1")
-FIREWALL_API_KEY = os.getenv("FIREWALL_API_KEY", "secret")
+FIREWALL_API_KEY = os.getenv("FIREWALL_API_KEY", "")
 FIREWALL_FAIL_MODE = os.getenv("FIREWALL_FAIL_MODE", "fail_open").lower()  # Options: fail_open, fail_closed
 
 
@@ -76,24 +77,26 @@ class GenericRESTFirewallAdapter(FirewallAdapter):
     """
     def __init__(self, base_url: Optional[str] = None, api_key: Optional[str] = None):
         self.base_url = base_url or os.getenv("FIREWALL_API_URL", FIREWALL_API_URL)
-        resolved_key = api_key or os.getenv("FIREWALL_API_KEY", FIREWALL_API_KEY)
-        self.headers = {
-            "Authorization": f"Bearer {resolved_key}",
-            "Content-Type": "application/json"
-        }
+        resolved_key = api_key if api_key is not None else os.getenv("FIREWALL_API_KEY", FIREWALL_API_KEY)
+        self.headers = {"Content-Type": "application/json"}
+        if resolved_key:
+            self.headers["Authorization"] = f"Bearer {resolved_key}"
         # Short timeout to avoid blocking the pipeline
         self.timeout = httpx.Timeout(2.0, connect=1.0)
         
-        # httpx AsyncClient handles connection pooling for us
-        self.client = httpx.AsyncClient(headers=self.headers, timeout=self.timeout)
+        # httpx AsyncClient handles connection pooling for us (disallow redirects to prevent SSRF)
+        self.client = httpx.AsyncClient(headers=self.headers, timeout=self.timeout, follow_redirects=False)
 
     async def block_ip(self, ip_address: str, reason: str, idempotency_key: Optional[str] = None) -> bool:
         url = f"{self.base_url}/block"
         payload: Dict[str, Any] = {"ip": ip_address, "reason": reason}
         headers = dict(self.headers)
         if idempotency_key:
-            payload["idempotency_key"] = idempotency_key
-            headers["Idempotency-Key"] = idempotency_key
+            clean_idem = str(idempotency_key)
+            if "\r" in clean_idem or "\n" in clean_idem:
+                raise FirewallApiError("Invalid characters in idempotency_key.")
+            payload["idempotency_key"] = clean_idem
+            headers["Idempotency-Key"] = clean_idem
         
         try:
             response = await self.client.post(url, json=payload, headers=headers)
@@ -213,7 +216,7 @@ class LocalHostFirewallAdapter(FirewallAdapter):
             ]
         else:
             cmd = ["iptables", "-I", "INPUT", "-s", clean_ip, "-j", "DROP"]
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+        res = await asyncio.to_thread(subprocess.run, cmd, capture_output=True, text=True, timeout=5)
         if res.returncode != 0:
             raise FirewallApiError(f"Host firewall rule failed ({res.returncode}): {res.stderr.strip()}")
         self._blocked_ips.add(clean_ip)
@@ -229,7 +232,7 @@ class LocalHostFirewallAdapter(FirewallAdapter):
             cmd = ["netsh", "advfirewall", "firewall", "delete", "rule", f"name={rule_name}"]
         else:
             cmd = ["iptables", "-D", "INPUT", "-s", clean_ip, "-j", "DROP"]
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+        res = await asyncio.to_thread(subprocess.run, cmd, capture_output=True, text=True, timeout=5)
         if res.returncode != 0:
             raise FirewallApiError(f"Host firewall unblock failed ({res.returncode}): {res.stderr.strip()}")
         self._blocked_ips.discard(clean_ip)

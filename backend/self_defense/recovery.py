@@ -94,11 +94,13 @@ class SensorRecoveryManager:
         approver_id = recovery_request.approver_id
         requester_id = recovery_request.requester_id
 
-        if not approver_id:
+        if not approver_id or not str(approver_id).strip():
             raise RecoveryError("Sensor recovery requires an explicit, authenticated approver identity.", status_code=403)
 
-        # 1. Two-Man Rule enforcement
-        if requester_id and requester_id == approver_id:
+        # 1. Two-Man Rule enforcement (case/whitespace normalized)
+        norm_approver = str(approver_id).strip().lower()
+        norm_requester = str(requester_id).strip().lower() if requester_id else ""
+        if norm_requester and norm_requester == norm_approver:
             raise RecoveryError("Two-man rule violation: Requester cannot approve their own sensor recovery.", status_code=403)
 
         # 2. Verify that the sensor is actually contained (fail closed on storage outage)
@@ -123,8 +125,53 @@ class SensorRecoveryManager:
         now = get_utc_now_timestamp()
         repo = self._get_repo()
 
-        # 4. Fail-Closed Audit Commit FIRST (Transaction Step 1)
-        # Never touch the database or clear containment cache unless audit record is durably sealed!
+        # 3b. Snapshot pre-recovery sensor state & enforce key rotation uniqueness BEFORE writing audit
+        try:
+            prev_docs = await repo.list(filter_query={"sensor_id": sensor_id, "tenant_id": tenant_id}, limit=1)
+        except Exception as snap_err:
+            logger.error(f"[SensorRecovery] Pre-recovery snapshot failed for {sensor_id}: {snap_err}")
+            raise RecoveryError(
+                f"Fail-closed mandate: Could not read pre-recovery state for {sensor_id} ({snap_err}). Sensor remains contained.",
+                status_code=503,
+            ) from snap_err
+
+        if not prev_docs:
+            raise RecoveryError(
+                f"Fail-closed mandate: Pre-recovery sensor record for {sensor_id} (tenant={tenant_id}) not found.",
+                status_code=503,
+            )
+
+        prev_doc = prev_docs[0]
+        if "status" not in prev_doc or "is_active" not in prev_doc:
+            raise RecoveryError(
+                f"Fail-closed mandate: Pre-recovery sensor record for {sensor_id} missing required status/is_active fields.",
+                status_code=503,
+            )
+
+        if (
+            require_key_rotation
+            and recovery_request.new_api_key_hash
+            and prev_doc.get("api_key_hash")
+            and str(recovery_request.new_api_key_hash) == str(prev_doc.get("api_key_hash"))
+        ):
+            raise RecoveryError(
+                "Security Policy Violation: Rotated API key must differ from the compromised sensor's previous key.",
+                status_code=400,
+            )
+
+        from backend.database.postgres.connection import PostgresManager
+        pg_active = PostgresManager.is_connected()
+        snapshot_fields: Dict[str, Any] = {
+            "status": prev_doc["status"],
+            "is_active": bool(prev_doc["is_active"]),
+            "recovered_at": prev_doc.get("recovered_at"),
+            "recovered_by": prev_doc.get("recovered_by"),
+            "recovery_notes": prev_doc.get("recovery_notes"),
+            # SensorModel.api_key_hash is NOT NULL in PG (default ""); preserve explicit None in non-PG stores
+            "api_key_hash": (prev_doc.get("api_key_hash") or "") if pg_active else prev_doc.get("api_key_hash"),
+        }
+
+        # 4. Fail-Closed Audit Commit FIRST before any reactivation write
         try:
             await self._audit.append_entry(
                 action="CONTAINMENT_RECOVERY_AUTHORIZED",
@@ -152,41 +199,6 @@ class SensorRecoveryManager:
         # Cancel any pending scheduled Stage 2 confirmation BEFORE reactivation so a stale timer
         # cannot revoke this sensor during or after recovery
         self.containment_manager.cancel_scheduled_revocation(sensor_id, tenant_id)
-
-        # Snapshot pre-recovery sensor state fail-closed BEFORE any reactivation mutation
-        try:
-            prev_docs = await repo.list(filter_query={"sensor_id": sensor_id, "tenant_id": tenant_id}, limit=1)
-        except Exception as snap_err:
-            logger.error(f"[SensorRecovery] Pre-recovery snapshot failed for {sensor_id}: {snap_err}")
-            raise RecoveryError(
-                f"Fail-closed mandate: Could not read pre-recovery state for {sensor_id} ({snap_err}). Sensor remains contained.",
-                status_code=503,
-            ) from snap_err
-
-        if not prev_docs:
-            raise RecoveryError(
-                f"Fail-closed mandate: Pre-recovery sensor record for {sensor_id} (tenant={tenant_id}) not found.",
-                status_code=503,
-            )
-
-        prev_doc = prev_docs[0]
-        if "status" not in prev_doc or "is_active" not in prev_doc:
-            raise RecoveryError(
-                f"Fail-closed mandate: Pre-recovery sensor record for {sensor_id} missing required status/is_active fields.",
-                status_code=503,
-            )
-
-        from backend.database.postgres.connection import PostgresManager
-        pg_active = PostgresManager.is_connected()
-        snapshot_fields: Dict[str, Any] = {
-            "status": prev_doc["status"],
-            "is_active": bool(prev_doc["is_active"]),
-            "recovered_at": prev_doc.get("recovered_at"),
-            "recovered_by": prev_doc.get("recovered_by"),
-            "recovery_notes": prev_doc.get("recovery_notes"),
-            # SensorModel.api_key_hash is NOT NULL in PG (default ""); preserve explicit None in non-PG stores
-            "api_key_hash": (prev_doc.get("api_key_hash") or "") if pg_active else prev_doc.get("api_key_hash"),
-        }
 
         async def _apply_sensor_update(fields: Dict[str, Any]) -> None:
             if hasattr(repo, "update_sensor_fields"):

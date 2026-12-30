@@ -1,4 +1,21 @@
-# Dockerfile for NETRIQ FastAPI Backend
+# Dockerfile for NETRIQ FastAPI Backend (multi-stage, non-root runtime)
+FROM python:3.11-slim AS builder
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PIP_NO_CACHE_DIR=1
+
+WORKDIR /build
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libpcap-dev \
+    gcc \
+    g++ \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY requirements.txt .
+RUN pip install --upgrade pip && \
+    pip wheel --no-cache-dir --wheel-dir /wheels -r requirements.txt
+
 FROM python:3.11-slim
 
 ENV PYTHONUNBUFFERED=1 \
@@ -7,18 +24,15 @@ ENV PYTHONUNBUFFERED=1 \
 
 WORKDIR /app
 
-# Install system dependencies for Scapy, libpcap, and compilation
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    libpcap-dev \
-    gcc \
-    g++ \
+    libpcap0.8 \
     curl \
     && rm -rf /var/lib/apt/lists/*
 
-# Install Python requirements
-COPY requirements.txt .
-RUN pip install --upgrade pip && \
-    pip install -r requirements.txt
+COPY --from=builder /wheels /wheels
+RUN pip install --no-cache-dir --no-index --find-links=/wheels /wheels/* && rm -rf /wheels
+
+RUN groupadd -r netriq && useradd -r -g netriq -d /app netriq && mkdir -p /app/storage
 
 # Copy backend application code
 COPY backend/ /app/backend/
@@ -26,6 +40,9 @@ COPY migrations/ /app/migrations/
 COPY alembic.ini /app/alembic.ini
 COPY preprocessing/ /app/preprocessing/
 COPY models/ /app/models/
+
+RUN chown -R netriq:netriq /app
+USER netriq
 
 EXPOSE 8000
 

@@ -201,9 +201,10 @@ class DetectionEfficacyBenchmark:
                     )
 
                 t0 = time.time()
-                first_src_ip: Optional[str] = None
+                seen_src_ips: List[str] = []
                 netriq_det = False
                 max_conf = 0.0
+                detected_target_ip: Optional[str] = None
 
                 for raw_ev in (sc.get("events") or []):
                     ev_dict = dict(raw_ev)
@@ -211,12 +212,14 @@ class DetectionEfficacyBenchmark:
                     ev_dict.setdefault("event_id", f"bm-{sc_id}-{uuid.uuid4().hex[:6]}")
                     ev_dict.setdefault("source_ip", "198.51.100.220")
                     ev_dict.setdefault("destination_ip", "198.51.100.10")
-                    first_src_ip = first_src_ip or str(ev_dict["source_ip"])
+                    src_ip = str(ev_dict["source_ip"])
+                    if src_ip not in seen_src_ips:
+                        seen_src_ips.append(src_ip)
                     ev_obj = NormalizedSecurityEvent(**ev_dict)
                     await corr.process_event(ev_obj)
 
-                if first_src_ip:
-                    tracker = await corr._get_tracker(first_src_ip, iso_tenant)
+                for cand_ip in seen_src_ips:
+                    tracker = await corr._get_tracker(cand_ip, iso_tenant)
                     stages = {str(e.get("stage")) for e in tracker.events if e.get("stage")}
                     has_high_signal = bool(
                         tracker.decoy_hits
@@ -226,9 +229,14 @@ class DetectionEfficacyBenchmark:
                         or len(stages) >= 2
                         or tracker.active_incident_id is not None
                     )
-                    netriq_det = has_high_signal
-                    if netriq_det:
-                        max_conf = 0.96 if tracker.decoy_hits else 0.88
+                    if has_high_signal:
+                        netriq_det = True
+                        detected_target_ip = detected_target_ip or cand_ip
+                        conf = 0.96 if tracker.decoy_hits else 0.88
+                        if conf > max_conf:
+                            max_conf = conf
+
+                first_src_ip = detected_target_ip or (seen_src_ips[0] if seen_src_ips else None)
 
                 nq_lat = round((time.time() - t0) * 1000.0, 2)
 

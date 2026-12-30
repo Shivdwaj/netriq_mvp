@@ -2,15 +2,15 @@ from pydantic import BaseModel, Field
 from typing import Optional, Any, Dict
 
 class LogQuery(BaseModel):
-    limit: int = 50
-    offset: int = 0
-    severity: Optional[str] = None
+    limit: int = Field(default=50, ge=1, le=500)
+    offset: int = Field(default=0, ge=0, le=10000)
+    severity: Optional[str] = Field(default=None, max_length=32)
     start_time: Optional[float] = None
     end_time: Optional[float] = None
-    src_ip: Optional[str] = None
-    dst_ip: Optional[str] = None
-    ip: Optional[str] = None
-    search: Optional[str] = None
+    src_ip: Optional[str] = Field(default=None, max_length=64)
+    dst_ip: Optional[str] = Field(default=None, max_length=64)
+    ip: Optional[str] = Field(default=None, max_length=64)
+    search: Optional[str] = Field(default=None, max_length=128)
 
 class RawLog(BaseModel):
     id: Optional[str] = None

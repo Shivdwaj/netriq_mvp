@@ -33,22 +33,28 @@ class DeviceBehaviorRepository(BaseRepository):
         except Exception as e:
             logger.warning(f"[DeviceBehaviorRepository] Index setup notice: {e}")
 
-    async def get_by_mac(self, mac: str) -> Optional[Dict[str, Any]]:
+    async def get_by_mac(self, mac: str, tenant_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
         pg = self._active_pg_delegate()
         if pg is not None:
-            return await pg.get_by_mac(mac)
+            return await pg.get_by_mac(mac, tenant_id=tenant_id)
         if not mac:
             return None
-        doc = await self.collection.find_one({"mac": mac.upper()})
+        query: Dict[str, Any] = {"mac": mac.upper()}
+        if tenant_id and tenant_id != "global":
+            query["tenant_id"] = tenant_id
+        doc = await self.collection.find_one(query)
         return self._format_out(doc) if doc else None
 
-    async def get_by_ip(self, ip: str) -> Optional[Dict[str, Any]]:
+    async def get_by_ip(self, ip: str, tenant_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
         pg = self._active_pg_delegate()
         if pg is not None:
-            return await pg.get_by_ip(ip)
+            return await pg.get_by_ip(ip, tenant_id=tenant_id)
         if not ip:
             return None
-        doc = await self.collection.find_one({"current_ip": ip})
+        query: Dict[str, Any] = {"current_ip": ip}
+        if tenant_id and tenant_id != "global":
+            query["tenant_id"] = tenant_id
+        doc = await self.collection.find_one(query)
         return self._format_out(doc) if doc else None
 
     async def upsert_device(self, mac: str, profile_data: Dict[str, Any]) -> Dict[str, Any]:
@@ -65,6 +71,7 @@ class DeviceBehaviorRepository(BaseRepository):
 
         # Fields to set only upon first creation
         insert_defaults = {
+            "tenant_id": profile_data.get("tenant_id", "default"),
             "mac": mac_clean,
             "created_at": now,
             "role": profile_data.get("role", "workstation"),

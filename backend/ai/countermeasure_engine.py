@@ -4,6 +4,7 @@ Translates AI model verdicts, risk levels, and SHAP feature attributions into
 actionable, NIST SP 800-61 aligned incident response playbooks for SOC analysts.
 """
 
+import re
 from enum import Enum
 from typing import Dict, Any, List, Optional
 from pydantic import BaseModel, Field
@@ -314,14 +315,12 @@ class CountermeasureEngine:
         conf_normalized = confidence if confidence <= 1.0 else confidence / 100.0
         resp_act_clean = (response_action or "").lower()
 
-        # Determine whether NETRIQ has already executed automated containment
+        # Determine whether NETRIQ has actually executed automated containment
         has_executed_automated = (
             "quarantine" in resp_act_clean
             or "block" in resp_act_clean
             or "drop" in resp_act_clean
             or "mitigated" in resp_act_clean
-            or (is_internal and conf_normalized >= 0.75)
-            or (not is_internal and conf_normalized >= 0.85)
         )
 
         for idx, template in enumerate(entry["steps"]):
@@ -339,12 +338,14 @@ class CountermeasureEngine:
                 completed = False
                 manual_count += 1
 
-            # Personalize instructions with top SHAP feature if available
+            # Personalize instructions with sanitized top SHAP feature if available
             instructions = template["instructions"]
             if idx == 0 and top_features and len(top_features) > 0:
-                top_feat = top_features[0].get("feature") or top_features[0].get("name")
-                if top_feat:
-                    instructions += f" (Triggered by anomaly in: {top_feat})"
+                raw_top_feat = top_features[0].get("feature") or top_features[0].get("name")
+                if raw_top_feat:
+                    safe_feat = re.sub(r"[^A-Za-z0-9_ ./-]", "", str(raw_top_feat))[:64].strip()
+                    if safe_feat:
+                        instructions += f" (Triggered by anomaly in: {safe_feat})"
 
             steps.append(
                 CountermeasureItem(

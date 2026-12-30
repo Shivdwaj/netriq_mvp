@@ -4,7 +4,7 @@ import os
 import secrets
 import time
 from typing import Optional
-from pydantic import BaseModel
+from pydantic import BaseModel, EmailStr
 from fastapi import APIRouter, Depends, Header, HTTPException, status, Request
 from fastapi.responses import JSONResponse
 from backend.schemas.auth import (
@@ -17,7 +17,12 @@ from backend.schemas.auth import (
 )
 from backend.schemas.response import MessageResponse
 from backend.auth.auth_service import AuthService, MfaRequiredError, InvalidMfaCodeError
-from backend.config.security import is_production_env
+from backend.auth.jwt_handler import (
+    JWT_ACCESS_EXPIRY_MINUTES,
+    JWT_REFRESH_EXPIRY_DAYS,
+    verify_token,
+)
+from backend.config.security import get_verified_client_ip, is_production_env
 from backend.database.collections import settings_repo, users_repo
 from backend.auth.roles import Capabilities, Role
 from backend.auth.permissions import require_permission
@@ -45,8 +50,8 @@ _SETUP_LOCK = asyncio.Lock()
 
 def _set_auth_cookies(response: JSONResponse, access_token: str, refresh_token: str) -> None:
     """Attaches HttpOnly SameSite=Lax authentication cookies alongside token responses."""
-    access_ttl = int(os.getenv("JWT_ACCESS_EXPIRY_MINUTES", "1440")) * 60
-    refresh_ttl = int(os.getenv("JWT_REFRESH_EXPIRY_DAYS", "7")) * 86400
+    access_ttl = JWT_ACCESS_EXPIRY_MINUTES * 60
+    refresh_ttl = JWT_REFRESH_EXPIRY_DAYS * 86400
     secure_flag = is_production_env()
     response.set_cookie(
         key="netriq_access_token",
@@ -242,7 +247,7 @@ async def initial_setup(
 
 @router.post("/login", response_model=TokenResponse)
 async def login(request: LoginRequest, req: Request):
-    client_ip = req.client.host if req.client else "unknown"
+    client_ip = get_verified_client_ip(req)
     candidate_id = request.resolved_identity
     # Management Security Monitor Canary Token Check
     is_canary = await management_monitor.check_canary_probe(
@@ -287,15 +292,37 @@ async def refresh(req: Request, request: Optional[RefreshRequest] = None):
     except (TokenExpiredError, InvalidTokenError) as e:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(e))
 
+def _require_human_user(request: Request) -> dict:
+    user = getattr(request.state, "user", None)
+    if not user or not user.get("sub"):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Not authenticated.")
+    if str(user.get("role") or "").lower() in ("sensor", "sensor_ingest"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Sensor principals are not permitted to access human user account endpoints.",
+        )
+    return user
+
+
 @router.post("/logout", response_model=MessageResponse)
 async def logout(request: Request, refresh_req: Optional[RefreshRequest] = None):
-    user = getattr(request.state, "user", None)
-    user_id = user.get("sub") if user else None
-    
-    if not user_id:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Not authenticated.")
-    
-    success = await auth_service.logout(user_id, access_jti=user.get("jti"))
+    user = _require_human_user(request)
+    user_id = str(user.get("sub"))
+
+    refresh_jti: Optional[str] = None
+    raw_refresh = (
+        (refresh_req.refresh_token if refresh_req else None)
+        or (request.cookies.get("netriq_refresh_token") if hasattr(request, "cookies") else None)
+    )
+    if raw_refresh:
+        try:
+            r_payload = verify_token(raw_refresh, expected_type="refresh")
+            if r_payload.get("sub") == user_id:
+                refresh_jti = r_payload.get("jti")
+        except Exception:
+            refresh_jti = None
+
+    success = await auth_service.logout(user_id, access_jti=user.get("jti"), refresh_jti=refresh_jti)
     if not success:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -350,9 +377,7 @@ async def register(request: RegisterRequest, req: Request):
 @router.get("/me")
 async def get_me(request: Request):
     try:
-        user = getattr(request.state, "user", None)
-        if not user or not user.get("sub"):
-            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Not authenticated.")
+        user = _require_human_user(request)
         
         user_id = user.get("sub")
         import asyncio
@@ -390,31 +415,34 @@ async def get_me(request: Request):
 
 @router.post("/mfa/setup")
 async def setup_mfa(request: Request):
-    user = getattr(request.state, "user", None)
-    if not user or not user.get("sub"):
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication required.")
-    return await auth_service.setup_mfa(str(user["sub"]))
+    user = _require_human_user(request)
+    try:
+        return await auth_service.setup_mfa(str(user["sub"]))
+    except DocumentNotFoundError:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found.")
+    except InvalidCredentialsError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
 
 
 @router.post("/mfa/enable", response_model=MessageResponse)
 async def enable_mfa(payload: MfaVerifyRequest, request: Request):
-    user = getattr(request.state, "user", None)
-    if not user or not user.get("sub"):
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication required.")
+    user = _require_human_user(request)
     try:
         await auth_service.enable_mfa(str(user["sub"]), payload.code)
         return MessageResponse(message="Multi-factor authentication (TOTP) enabled.", success=True)
+    except AccountLockedError as e:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
     except InvalidCredentialsError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
 
 
 @router.post("/mfa/disable", response_model=MessageResponse)
 async def disable_mfa(payload: MfaDisableRequest, request: Request):
-    user = getattr(request.state, "user", None)
-    if not user or not user.get("sub"):
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication required.")
+    user = _require_human_user(request)
     try:
         await auth_service.disable_mfa(str(user["sub"]), payload.password, payload.code)
         return MessageResponse(message="Multi-factor authentication (TOTP) disabled.", success=True)
+    except AccountLockedError as e:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
     except InvalidCredentialsError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))

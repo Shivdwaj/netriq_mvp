@@ -164,17 +164,17 @@ class SensorContainmentManager:
                 if isinstance(matched, int) or isinstance(modified, int):
                     updated = bool((matched or 0) > 0 or (modified or 0) > 0)
                 else:
-                    updated = True
+                    updated = None
             elif hasattr(repo, "update"):
                 res = await repo.update(
                     {"sensor_id": sensor_id, "tenant_id": tenant_id},
                     updates,
                 )
-                updated = True if res is None else bool(res)
+                updated = bool(res) if res is not None else None
             else:
                 return False, "no_supported_update_method"
 
-            if not updated:
+            if updated is False:
                 return False, "sensor_record_not_found_or_not_updated"
 
             if hasattr(repo, "list"):

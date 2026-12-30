@@ -114,6 +114,8 @@ class CorrelationEngine:
         self._trackers: MultiTenantTrackerMap = MultiTenantTrackerMap()
         self._entity_aliases: Dict[Tuple[str, str], str] = {}
         self._processed_event_ids: collections.OrderedDict = collections.OrderedDict()
+        self._in_memory_claims: Set[str] = set()
+        self._claim_lock: Optional[asyncio.Lock] = None
         self.enricher = ContextEnricher(self.config, threat_intel_feed)
         self.behaviour_analyzer = BehaviourAnalyzer(self.config)
         self.risk_engine = RiskEngine(self.config)
@@ -180,7 +182,13 @@ class CorrelationEngine:
 
         from backend.database.postgres.connection import PostgresManager
         if not PostgresManager.is_connected():
-            return True, None
+            if self._claim_lock is None:
+                self._claim_lock = asyncio.Lock()
+            async with self._claim_lock:
+                if claim_key in self._in_memory_claims:
+                    return False, None
+                self._in_memory_claims.add(claim_key)
+                return True, f"mem:{uuid.uuid4().hex}"
 
         from sqlalchemy import update
         from sqlalchemy.exc import IntegrityError
@@ -318,7 +326,7 @@ class CorrelationEngine:
         cache_key = f"{tid}:{eid}"
 
         from backend.database.postgres.connection import PostgresManager
-        if PostgresManager.is_connected() and claim_token:
+        if PostgresManager.is_connected() and claim_token and not str(claim_token).startswith("mem:"):
             from sqlalchemy import update
             from backend.database.postgres.models import IdempotencyRecordModel
 
@@ -338,13 +346,16 @@ class CorrelationEngine:
                         lost_evt.set()
                     raise RuntimeError(f"Failed to finalize durable correlation claim for {cache_key}")
 
+        self._in_memory_claims.discard(cache_key)
+        self._in_memory_claims.discard(f"corr:evt:{cache_key}")
         self._processed_event_ids[cache_key] = time.time()
+        self._processed_event_ids[f"corr:evt:{cache_key}"] = time.time()
         self._processed_event_ids.move_to_end(cache_key)
         while len(self._processed_event_ids) > 10000:
             self._processed_event_ids.popitem(last=False)
 
     async def _release_event_claim(self, event: NormalizedSecurityEvent, claim_token: Optional[str]) -> None:
-        """Releases an incomplete PostgreSQL claim on processing failure so retries can proceed."""
+        """Releases an incomplete claim on processing failure so retries can proceed."""
         if not claim_token:
             return
         eid = getattr(event, "event_id", None)
@@ -352,6 +363,9 @@ class CorrelationEngine:
             return
         tid = getattr(event, "tenant_id", None) or "default"
         claim_key = f"corr:evt:{tid}:{eid}"
+        self._in_memory_claims.discard(claim_key)
+        if str(claim_token).startswith("mem:"):
+            return
         try:
             from backend.database.postgres.connection import PostgresManager
             if PostgresManager.is_connected():

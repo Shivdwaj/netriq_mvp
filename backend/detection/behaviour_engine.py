@@ -79,15 +79,21 @@ class BehaviourEngine:
         self.z_score_threshold = z_score_threshold
         self.min_anomalous_bytes = min_anomalous_bytes
         self.alert_cooldown_seconds = alert_cooldown_seconds
-        self._profiles: Dict[str, HostBehaviorProfile] = {}
+        self._max_profiles = 2000
+        self._profiles: collections.OrderedDict[str, HostBehaviorProfile] = collections.OrderedDict()
 
-    def _get_profile(self, source_ip: str) -> HostBehaviorProfile:
-        if source_ip not in self._profiles:
-            self._profiles[source_ip] = HostBehaviorProfile(
+    def _get_profile(self, source_ip: str, tenant_id: str = "default") -> HostBehaviorProfile:
+        key = f"{tenant_id or 'default'}:{source_ip}"
+        if key not in self._profiles:
+            if len(self._profiles) >= self._max_profiles:
+                self._profiles.popitem(last=False)
+            self._profiles[key] = HostBehaviorProfile(
                 source_ip=source_ip,
                 min_learning_samples=self.min_learning_samples
             )
-        return self._profiles[source_ip]
+        else:
+            self._profiles.move_to_end(key)
+        return self._profiles[key]
 
     def _extract_ml_feature_vector(self, event: NormalizedSecurityEvent, bytes_val: int) -> Dict[str, Any]:
         """Extracts normalized feature vector for future representative ML model training."""
@@ -106,7 +112,8 @@ class BehaviourEngine:
         if not src_ip or src_ip in ("127.0.0.1", "0.0.0.0", "unknown"):
             return findings
 
-        profile = self._get_profile(src_ip)
+        tenant_id = getattr(event, "tenant_id", None) or "default"
+        profile = self._get_profile(src_ip, tenant_id=tenant_id)
         profile.total_observations += 1
         now = time.time()
 
@@ -124,10 +131,12 @@ class BehaviourEngine:
         profile.feature_samples_for_ml.append(self._extract_ml_feature_vector(event, raw_bytes))
 
         # --- 1. Egress Volume Anomaly Detection (Statistical Z-Score) ---
+        egress_anomalous = False
         if is_outbound and raw_bytes > 0:
             if profile.is_baseline_ready:
                 z = profile.egress_bytes_stats.z_score(float(raw_bytes), min_std=1000.0)
                 if z >= self.z_score_threshold and raw_bytes >= self.min_anomalous_bytes:
+                    egress_anomalous = True
                     if now - profile.last_egress_alert > self.alert_cooldown_seconds:
                         profile.last_egress_alert = now
                         anomaly_score = min(1.0, round(z / 6.0, 2))
@@ -160,15 +169,18 @@ class BehaviourEngine:
                             },
                             matched_event_ids=[event.event_id]
                         ))
-            # Continuously update statistical baseline
-            profile.egress_bytes_stats.update(float(raw_bytes))
+            # Freeze baseline learning on anomalous spikes to prevent slow baseline poisoning
+            if not egress_anomalous:
+                profile.egress_bytes_stats.update(float(raw_bytes))
 
         # --- 2. Novel Destination Port Deviation ---
         # Known high-risk novel ports commonly used by implants / reverse shells
         HIGH_RISK_PORTS = {4444, 8443, 9001, 1337, 6667, 31337, 5555, 8088}
+        novel_port_anomalous = False
         if dst_port > 0:
             if profile.is_baseline_ready:
                 if dst_port not in profile.known_dst_ports and (dst_port in HIGH_RISK_PORTS or dst_port > 1024):
+                    novel_port_anomalous = True
                     if now - profile.last_novel_port_alert > self.alert_cooldown_seconds:
                         profile.last_novel_port_alert = now
                         is_dangerous = dst_port in HIGH_RISK_PORTS
@@ -199,8 +211,9 @@ class BehaviourEngine:
                             matched_event_ids=[event.event_id]
                         ))
 
-            # Record port into profile baseline
-            profile.known_dst_ports.add(dst_port)
+            # Freeze known-port expansion for flagged anomalous high-risk ports
+            if not novel_port_anomalous:
+                profile.known_dst_ports.add(dst_port)
 
         return findings
 

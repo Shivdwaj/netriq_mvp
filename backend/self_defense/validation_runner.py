@@ -380,7 +380,25 @@ class AdversarialValidationRunner:
 
     @staticmethod
     async def _cleanup_isolated_tenant_artifacts(isolated_tenant: str) -> None:
-        """Removes synthetic validation records so BAS runs do not pollute SOC queues."""
+        """Removes synthetic validation records across operational & analytics stores so BAS runs never pollute SOC queues."""
+        try:
+            from backend.database.collections import (
+                events_repo,
+                incident_events_repo,
+                incidents_repo,
+                responses_repo,
+                threats_repo,
+            )
+
+            for repo in (incidents_repo, incident_events_repo, responses_repo, events_repo, threats_repo):
+                if hasattr(repo, "clear_by_tenant"):
+                    try:
+                        await repo.clear_by_tenant(isolated_tenant)
+                    except Exception:
+                        pass
+        except Exception as ce:
+            logger.debug(f"[ValidationRunner] Repository cleanup note for {isolated_tenant}: {ce}")
+
         try:
             from backend.database.postgres.connection import PostgresManager
 

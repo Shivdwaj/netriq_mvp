@@ -144,6 +144,70 @@ class HeuristicFallback:
 
         return None
 
+    @staticmethod
+    def _parse_tcp_flags(flags: Any) -> Optional[Dict[str, bool]]:
+        if flags is None:
+            return None
+        if isinstance(flags, dict):
+            norm = {str(k).upper(): bool(v) for k, v in flags.items()}
+            return {
+                "SYN": bool(norm.get("SYN")),
+                "FIN": bool(norm.get("FIN")),
+                "RST": bool(norm.get("RST")),
+                "PSH": bool(norm.get("PSH")),
+                "URG": bool(norm.get("URG")),
+                "ACK": bool(norm.get("ACK")),
+            }
+        if isinstance(flags, (int, float)):
+            val = int(flags)
+            return {
+                "FIN": bool(val & 0x01),
+                "SYN": bool(val & 0x02),
+                "RST": bool(val & 0x04),
+                "PSH": bool(val & 0x08),
+                "ACK": bool(val & 0x10),
+                "URG": bool(val & 0x20),
+            }
+        if isinstance(flags, (list, tuple, set)):
+            tokens = {str(t).strip().upper() for t in flags if str(t).strip()}
+            return {
+                "FIN": "FIN" in tokens or "F" in tokens,
+                "SYN": "SYN" in tokens or "S" in tokens,
+                "RST": "RST" in tokens or "R" in tokens,
+                "PSH": "PSH" in tokens or "P" in tokens,
+                "ACK": "ACK" in tokens or "A" in tokens,
+                "URG": "URG" in tokens or "U" in tokens,
+            }
+        if isinstance(flags, str):
+            raw = flags.strip()
+            if raw.lower().startswith("0x"):
+                try:
+                    return HeuristicFallback._parse_tcp_flags(int(raw, 16))
+                except ValueError:
+                    pass
+            if raw.isdigit():
+                return HeuristicFallback._parse_tcp_flags(int(raw))
+            upper = raw.upper()
+            if any(tok in upper for tok in ("SYN", "FIN", "RST", "PSH", "ACK", "URG")):
+                return {
+                    "FIN": "FIN" in upper,
+                    "SYN": "SYN" in upper,
+                    "RST": "RST" in upper,
+                    "PSH": "PSH" in upper,
+                    "ACK": "ACK" in upper,
+                    "URG": "URG" in upper,
+                }
+            # Compact Scapy-style flag characters (e.g. "FPU", "SR", "")
+            return {
+                "FIN": "F" in upper,
+                "SYN": "S" in upper,
+                "RST": "R" in upper,
+                "PSH": "P" in upper,
+                "ACK": "A" in upper,
+                "URG": "U" in upper,
+            }
+        return None
+
     # ------------------------------------------------------------------
     # Rule 3: Invalid TCP Flag Combinations
     # ------------------------------------------------------------------
@@ -156,27 +220,16 @@ class HeuristicFallback:
             if "tcp_flags" not in raw_data:
                 return None
 
-        flags = raw_data.get("tcp_flags")
-        if flags is None:
+        parsed = self._parse_tcp_flags(raw_data.get("tcp_flags"))
+        if parsed is None:
             return None
 
-        if isinstance(flags, dict):
-            syn = bool(flags.get("SYN"))
-            fin = bool(flags.get("FIN"))
-            rst = bool(flags.get("RST"))
-            psh = bool(flags.get("PSH"))
-            urg = bool(flags.get("URG"))
-            ack = bool(flags.get("ACK"))
-        elif isinstance(flags, (int, float)):
-            val = int(flags)
-            fin = bool(val & 0x01)
-            syn = bool(val & 0x02)
-            rst = bool(val & 0x04)
-            psh = bool(val & 0x08)
-            ack = bool(val & 0x10)
-            urg = bool(val & 0x20)
-        else:
-            return None
+        syn = parsed["SYN"]
+        fin = parsed["FIN"]
+        rst = parsed["RST"]
+        psh = parsed["PSH"]
+        urg = parsed["URG"]
+        ack = parsed["ACK"]
 
         # 1. NULL scan: No flags set at all
         if not (syn or fin or rst or psh or ack or urg):
@@ -200,7 +253,11 @@ class HeuristicFallback:
         Rule 4: Packet rate from single IP exceeds HEURISTIC_PACKET_RATE_THRESHOLD (default 1000 pps).
         Includes bulk file transfer protection.
         """
-        pkt_rate = raw_data.get("pkt_rate") or raw_data.get("flow_pkts_per_sec") or raw_data.get("packets_per_sec")
+        pkt_rate = raw_data.get("pkt_rate")
+        if pkt_rate is None:
+            pkt_rate = raw_data.get("flow_pkts_per_sec")
+        if pkt_rate is None:
+            pkt_rate = raw_data.get("packets_per_sec")
         if pkt_rate is None:
             return None
 
@@ -208,14 +265,23 @@ class HeuristicFallback:
             rate = float(pkt_rate)
             threshold = getattr(config, "HEURISTIC_PACKET_RATE_THRESHOLD", getattr(config, "HEURISTIC_RATE_SPIKE_THRESHOLD", 1000.0))
             if rate >= threshold:
-                avg_pkt_size = raw_data.get("avg_pkt_size") or raw_data.get("pkt_len") or raw_data.get("Average Packet Size", 0.0)
-                duration = raw_data.get("flow_duration_sec") or raw_data.get("duration_sec") or (float(raw_data.get("Flow Duration", 0.0)) / 1e6)
+                avg_pkt_size = raw_data.get("avg_pkt_size")
+                if avg_pkt_size is None:
+                    avg_pkt_size = raw_data.get("pkt_len")
+                if avg_pkt_size is None:
+                    avg_pkt_size = raw_data.get("Average Packet Size", 0.0)
+
+                duration = raw_data.get("flow_duration_sec")
+                if duration is None:
+                    duration = raw_data.get("duration_sec")
+                if duration is None and raw_data.get("Flow Duration") is not None:
+                    duration = float(raw_data.get("Flow Duration", 0.0)) / 1e6
                 sustained_req = getattr(config, "HEURISTIC_SUSTAINED_DURATION_SEC", 2.0)
 
                 try:
                     size = float(avg_pkt_size)
-                    dur = float(duration)
-                    if size >= 800.0 and dur > 0.0 and dur < sustained_req:
+                    dur = float(duration) if duration is not None else 0.0
+                    if size >= 800.0 and 0.0 < dur < sustained_req:
                         logger.debug(f"[HeuristicFallback] Suppressing Rule 4 false positive: bursty bulk transfer (size={size:.0f}B, dur={dur:.2f}s)")
                         return None
                 except (ValueError, TypeError):
@@ -234,7 +300,11 @@ class HeuristicFallback:
         """
         Rule 5: High burst count of tiny packets (<64 bytes) without payload.
         """
-        pkt_len = raw_data.get("pkt_len") or raw_data.get("raw_len") or raw_data.get("length")
+        pkt_len = raw_data.get("pkt_len")
+        if pkt_len is None:
+            pkt_len = raw_data.get("raw_len")
+        if pkt_len is None:
+            pkt_len = raw_data.get("length")
         if pkt_len is None:
             return None
 
@@ -243,16 +313,16 @@ class HeuristicFallback:
         except (ValueError, TypeError):
             return None
 
-        burst_count = raw_data.get("small_pkt_burst_count", 0)
-        pkt_rate = raw_data.get("pkt_rate", 0)
+        burst_count = float(raw_data.get("small_pkt_burst_count") or 0)
+        pkt_rate = float(raw_data.get("pkt_rate") or 0)
 
         # Micro-packet burst trigger criteria: packet length <64 AND (burst count > 50 or packet rate > 100 pps with TCP SYN/RST)
-        if length < 64:
+        if 0 <= length < 64:
             if burst_count > 50:
                 return "Rule5_SuspiciousSmallPacketBurst"
             if pkt_rate > 100:
-                flags = raw_data.get("tcp_flags")
-                if flags is not None:
+                parsed = self._parse_tcp_flags(raw_data.get("tcp_flags"))
+                if parsed is not None and (parsed["SYN"] or parsed["RST"]):
                     return "Rule5_SuspiciousSmallPacketBurst"
 
         return None

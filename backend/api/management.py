@@ -121,8 +121,8 @@ async def register_software_sensor(body: SensorRegistrationReq, req: Request):
     auth_user = getattr(req.state, "user", {}) or {}
     role = get_request_role(req)
     if role != Role.ADMIN:
-        user_tenant = auth_user.get("tenant_id")
-        if user_tenant and user_tenant != body.tenant_id:
+        user_tenant = (auth_user.get("tenant_id") or "").strip()
+        if not user_tenant or user_tenant != body.tenant_id:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Cannot register software sensor for a foreign organisation."
@@ -424,6 +424,13 @@ async def recover_sensor_endpoint(sensor_id: str, body: SensorRecoveryApiReq, re
             detail="Two-man rule violation: Requester cannot approve their own sensor recovery."
         )
 
+    # Atomically claim the pending recovery request so concurrent approvals cannot race
+    doc_record_id = str(req_doc.get("id") or setting_key)
+    claim_data = dict(req_data)
+    claim_data["status"] = "approving"
+    claim_data["claiming_approver_id"] = approver_id
+    await settings_repo.update(doc_record_id, {"value": claim_data, "updated_at": time.time()})
+
     # Derive new_api_key_hash if raw key was supplied
     new_hash = body.new_api_key_hash
     if not new_hash and body.new_api_key:
@@ -449,7 +456,7 @@ async def recover_sensor_endpoint(sensor_id: str, body: SensorRecoveryApiReq, re
         req_data["approver_id"] = approver_id
         req_data["approved_at"] = time.time()
         await settings_repo.update(
-            str(req_doc.get("id") or setting_key),
+            doc_record_id,
             {"value": req_data, "updated_at": time.time()},
         )
         return {
@@ -463,7 +470,11 @@ async def recover_sensor_endpoint(sensor_id: str, body: SensorRecoveryApiReq, re
             "trust_score": result.trust_score,
         }
     except RecoveryError as re:
+        await settings_repo.update(doc_record_id, {"value": req_data, "updated_at": time.time()})
         raise HTTPException(status_code=re.status_code, detail=str(re))
+    except Exception:
+        await settings_repo.update(doc_record_id, {"value": req_data, "updated_at": time.time()})
+        raise
 
 
 class AssetCriticalityReq(BaseModel):

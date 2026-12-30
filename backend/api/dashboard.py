@@ -15,7 +15,9 @@ async def get_dashboard_summary(req: Request):
     """
     try:
         role = get_request_role(req)
-        summary_dict = await dashboard_service.get_summary(role=role)
+        auth_user = getattr(req.state, "user", None)
+        tenant_id = auth_user.get("tenant_id", "default") if isinstance(auth_user, dict) else "default"
+        summary_dict = await dashboard_service.get_summary(role=role, tenant_id=tenant_id)
         return DashboardSummary(**summary_dict)
     except Exception as e:
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to fetch dashboard data")

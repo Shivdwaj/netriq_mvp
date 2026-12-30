@@ -40,6 +40,7 @@ class ResponseEngine:
         self.whitelist = WhitelistManager()
         self.logger = ResponseLogger()
         self._recent_quarantines: Dict[str, float] = {}
+        self._tenant_quarantines: Dict[str, Dict[str, float]] = {}
         self._max_quarantine_quota = int(os.getenv("QUARANTINE_MAX_QUOTA_PER_HOUR", "10"))
 
     @property
@@ -91,26 +92,36 @@ class ResponseEngine:
             return False
         return True
 
-    async def _verify_enforcement_active(self, adapter: Any, target_ip: str) -> bool:
+    async def _verify_enforcement_active(self, adapter: Any, target_ip: str, target_mac: Optional[str] = None) -> bool:
         """
-        Independently queries the adapter's state to verify the target IP is actively enforced.
+        Independently queries the adapter's state to verify the target IP/MAC is actively enforced.
+        Supports FirewallAdapter (is_ip_blocked/is_blocked) and QuarantineService (is_device_quarantined/is_quarantined).
         """
-        if hasattr(adapter, "is_blocked"):
-            try:
-                res = adapter.is_blocked(target_ip)
-                if asyncio.iscoroutine(res):
-                    return await res
-                return bool(res)
-            except Exception:
-                pass
-        elif hasattr(adapter, "is_quarantined"):
-            try:
-                res = adapter.is_quarantined(target_ip)
-                if asyncio.iscoroutine(res):
-                    return await res
-                return bool(res)
-            except Exception:
-                pass
+        for method_name in ("is_ip_blocked", "is_blocked"):
+            if hasattr(adapter, method_name):
+                try:
+                    res = getattr(adapter, method_name)(target_ip)
+                    if asyncio.iscoroutine(res):
+                        res = await res
+                    if res is True:
+                        return True
+                    if res is False:
+                        return False
+                except Exception:
+                    pass
+        for method_name in ("is_device_quarantined", "is_quarantined"):
+            if hasattr(adapter, method_name):
+                try:
+                    fn = getattr(adapter, method_name)
+                    res = fn(target_ip, target_mac) if method_name == "is_device_quarantined" else fn(target_ip)
+                    if asyncio.iscoroutine(res):
+                        res = await res
+                    if res is True:
+                        return True
+                    if res is False:
+                        return False
+                except Exception:
+                    pass
         return False
 
     async def _is_idempotent_success(self, exc: Exception, adapter: Any, target_ip: str) -> bool:
@@ -134,7 +145,7 @@ class ResponseEngine:
         )
 
         if is_http_409 or has_specific_msg:
-            if hasattr(adapter, "is_blocked") or hasattr(adapter, "is_quarantined"):
+            if any(hasattr(adapter, m) for m in ("is_ip_blocked", "is_blocked", "is_device_quarantined", "is_quarantined")):
                 is_active = await self._verify_enforcement_active(adapter, target_ip)
                 if not is_active:
                     logger.warning(
@@ -253,18 +264,26 @@ class ResponseEngine:
 
         return False, ""
 
-    def _check_quarantine_quota(self, target_ip: str) -> bool:
-        """Enforces sliding-window maximum quarantine quota to prevent DoS."""
+    def _check_quarantine_quota(self, target_ip: str, tenant_id: str = "default") -> bool:
+        """Enforces per-tenant sliding-window maximum quarantine quota to prevent DoS."""
         now = time.time()
+        clean_tid = str(tenant_id or "default")
         self._recent_quarantines = {ip: ts for ip, ts in self._recent_quarantines.items() if now - ts < 3600}
-        if target_ip in self._recent_quarantines:
+        bucket = {
+            ip: ts for ip, ts in self._tenant_quarantines.get(clean_tid, {}).items() if now - ts < 3600
+        }
+        self._tenant_quarantines[clean_tid] = bucket
+        if target_ip in bucket:
             return True
-        if len(self._recent_quarantines) >= self.max_quarantine_quota:
+        if len(bucket) >= self.max_quarantine_quota:
             return False
         return True
 
-    def _record_quarantine_success(self, target_ip: str):
-        self._recent_quarantines[target_ip] = time.time()
+    def _record_quarantine_success(self, target_ip: str, tenant_id: str = "default"):
+        now = time.time()
+        clean_tid = str(tenant_id or "default")
+        self._tenant_quarantines.setdefault(clean_tid, {})[target_ip] = now
+        self._recent_quarantines[target_ip] = now
 
     async def handle_verdict(self, prediction: PredictionResult, action: Action, context: Dict[str, Any]) -> bool:
         """
@@ -307,8 +326,8 @@ class ResponseEngine:
             await self.logger.log_action(action, target_ip, f"Bypassed (Core Infrastructure: {protect_reason})", True, context)
             return True
 
-        # 1. Whitelist Check (Before Enforcement)
-        if await self.whitelist.is_whitelisted(target_ip, target_mac):
+        # 1. Whitelist Check (Before Enforcement, tenant-scoped)
+        if await self.whitelist.is_whitelisted(target_ip, target_mac, tenant_id=tenant_id):
             logger.info(f"Target {target_ip} is whitelisted. Bypassing response action: {action.name}")
             await self.logger.log_action(action, target_ip, "Bypassed (Whitelisted)", True, context)
             return True
@@ -417,7 +436,7 @@ class ResponseEngine:
                         return False
 
         # Check quarantine quota before executing Layer 2 quarantine
-        if action == Action.QUARANTINE and not self._check_quarantine_quota(target_ip):
+        if action == Action.QUARANTINE and not self._check_quarantine_quota(target_ip, tenant_id=tenant_id):
             logger.critical(f"[ResponseEngine] Quarantine quota limit ({QUARANTINE_MAX_QUOTA_PER_HOUR}/hr) exceeded. Suppressing automatic quarantine for {target_ip} to prevent network denial-of-service.")
             await self.logger.log_action(action, target_ip, "Bypassed (Quarantine Quota Exceeded)", False, context)
             return False
@@ -447,7 +466,7 @@ class ResponseEngine:
                 try:
                     success = await self._execute_with_retry(self.quarantine.quarantine_device, target_ip, target_mac, reason, adapter=self.quarantine)
                     if success:
-                        self._record_quarantine_success(target_ip)
+                        self._record_quarantine_success(target_ip, tenant_id=tenant_id)
                         outcome_msg = f"Quarantined (Auto-Expires in {DEFAULT_QUARANTINE_EXPIRY_SECONDS}s)"
                     else:
                         outcome_msg = "Quarantine Failed"
@@ -482,9 +501,10 @@ class ResponseEngine:
         except Exception as e:
             logger.error(f"[ResponseEngine] Failed to create incident record for {target_ip}: {e}")
 
-    async def reverse_action(self, action: Action, target_ip: str, target_mac: Optional[str] = None) -> bool:
+    async def reverse_action(self, action: Action, target_ip: str, target_mac: Optional[str] = None, tenant_id: str = "default") -> bool:
         success = False
         outcome_msg = ""
+        clean_tid = str(tenant_id or "default")
 
         try:
             if action == Action.RECOMMEND_BLOCK:
@@ -492,8 +512,10 @@ class ResponseEngine:
                 outcome_msg = "Firewall Unblocked"
             elif action == Action.QUARANTINE:
                 success = await self.quarantine.release_device(target_ip, target_mac)
-                if success and target_ip in self._recent_quarantines:
-                    del self._recent_quarantines[target_ip]
+                if success:
+                    if clean_tid in self._tenant_quarantines:
+                        self._tenant_quarantines[clean_tid].pop(target_ip, None)
+                    self._recent_quarantines.pop(target_ip, None)
                 outcome_msg = "Quarantine Released"
             else:
                 logger.warning(f"Action {action.name} cannot be reversed.")
@@ -503,7 +525,7 @@ class ResponseEngine:
             outcome_msg = "Reversal Failed"
             success = False
 
-        await self.logger.log_action(action, target_ip, outcome_msg, success, {"reversal": True})
+        await self.logger.log_action(action, target_ip, outcome_msg, success, {"reversal": True, "tenant_id": clean_tid})
         return success
 
     async def close(self):

@@ -109,7 +109,7 @@ class DecoyManager:
     async def list_decoys(self, tenant_id: str) -> List[Dict[str, Any]]:
         clean_tenant = str(tenant_id or "default").strip() or "default"
         prefix = f"decoy_asset:{clean_tenant}:"
-        rows = await settings_repo.list({}, limit=500)
+        rows = await settings_repo.list({}, limit=5000)
         by_ip: Dict[str, Dict[str, Any]] = {}
         if clean_tenant == "default":
             by_ip.update(self._env_decoys())

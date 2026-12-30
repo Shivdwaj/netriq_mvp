@@ -44,7 +44,7 @@ async def list_neon_ai_models() -> Dict[str, Any]:
     return await neon_service.list_ai_models()
 
 
-@router.post("/ai/triage", dependencies=[Depends(require_permission(Capabilities.VIEW_SMART_SUMMARY))])
+@router.post("/ai/triage", dependencies=[Depends(require_permission(Capabilities.TRIGGER_QUARANTINE))])
 async def triage_with_neon_ai(req: NeonAITriageRequest) -> Dict[str, Any]:
     """Runs an analyst-triggered AI triage prompt through Neon AI Gateway."""
     return await neon_service.chat_completion(prompt=req.prompt, model=req.model)
@@ -62,8 +62,8 @@ async def verify_neon_auth_token(req: NeonAuthVerifyRequest) -> Dict[str, Any]:
     try:
         claims = neon_service.verify_neon_auth_jwt(req.token)
         return {"valid": True, "claims": claims}
-    except Exception as exc:
+    except Exception:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=f"Neon Auth token verification failed: {exc}",
+            detail="Neon Auth token verification failed.",
         )

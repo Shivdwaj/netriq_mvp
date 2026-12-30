@@ -39,6 +39,36 @@ def generate_totp_code(secret: str, *, for_time: Optional[float] = None, step_se
     return str(code_int % (10 ** digits)).zfill(digits)
 
 
+def verify_totp_code_with_step(
+    secret: str,
+    code: Optional[str],
+    *,
+    window: int = 1,
+    step_seconds: int = 30,
+    digits: int = 6,
+    for_time: Optional[float] = None,
+) -> tuple[bool, int]:
+    """Constant-time verification returning (matched, matched_time_step) for RFC 6238 replay prevention."""
+    if not secret or not code:
+        return False, -1
+    candidate = "".join(ch for ch in str(code).strip() if ch.isdigit())
+    if len(candidate) != digits:
+        return False, -1
+    now = time.time() if for_time is None else float(for_time)
+    base_step = int(now // max(1, step_seconds))
+    for offset_step in range(-window, window + 1):
+        step_val = base_step + offset_step
+        expected = generate_totp_code(
+            secret,
+            for_time=now + (offset_step * step_seconds),
+            step_seconds=step_seconds,
+            digits=digits,
+        )
+        if hmac.compare_digest(candidate, expected):
+            return True, step_val
+    return False, -1
+
+
 def verify_totp_code(
     secret: str,
     code: Optional[str],
@@ -49,22 +79,15 @@ def verify_totp_code(
     for_time: Optional[float] = None,
 ) -> bool:
     """Constant-time verification allowing +-window clock skew steps."""
-    if not secret or not code:
-        return False
-    candidate = "".join(ch for ch in str(code).strip() if ch.isdigit())
-    if len(candidate) != digits:
-        return False
-    now = time.time() if for_time is None else float(for_time)
-    for offset_step in range(-window, window + 1):
-        expected = generate_totp_code(
-            secret,
-            for_time=now + (offset_step * step_seconds),
-            step_seconds=step_seconds,
-            digits=digits,
-        )
-        if hmac.compare_digest(candidate, expected):
-            return True
-    return False
+    matched, _ = verify_totp_code_with_step(
+        secret,
+        code,
+        window=window,
+        step_seconds=step_seconds,
+        digits=digits,
+        for_time=for_time,
+    )
+    return matched
 
 
 def build_otpauth_uri(secret: str, account_email: str, issuer: str = "NetrIQ") -> str:

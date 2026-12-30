@@ -1,10 +1,11 @@
+import copy
 import time
 from typing import Dict, Any, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, status, Request
 from pydantic import BaseModel, Field
 
 from backend.utils.logger import get_logger
-from backend.auth.roles import Role, Capabilities
+from backend.auth.roles import Role, Capabilities, get_request_role
 from backend.auth.permissions import require_permission
 from backend.services.central_management_service import central_management_service
 from backend.self_defense.management_monitor import (
@@ -199,27 +200,41 @@ class RuleUpdateReq(BaseModel):
     action: Optional[str] = None
     severity: Optional[str] = None
 
+_TENANT_RULES_STORE: Dict[str, Dict[str, List[Dict[str, Any]]]] = {}
+
+
+def _get_rules_for_tenant(tenant_id: str) -> Dict[str, List[Dict[str, Any]]]:
+    tid = (tenant_id or "default").strip() or "default"
+    if tid not in _TENANT_RULES_STORE:
+        _TENANT_RULES_STORE[tid] = copy.deepcopy(DEFAULT_RULES)
+    return _TENANT_RULES_STORE[tid]
+
+
 @router.get("", dependencies=[Depends(require_permission(Capabilities.VIEW_DETECTION_RULES))])
 async def get_detection_rules(req: Request):
     """
     Returns full detection rule library:
     Suricata signatures, stateful NetrIQ heuristics, and behavioural baseline models.
     """
-    user = getattr(req.state, "user", None)
-    if isinstance(user, dict) and user.get("tenant_id") and user.get("tenant_id") != "global":
-        tenant_id = user.get("tenant_id")
+    user = getattr(req.state, "user", None) or {}
+    role = get_request_role(req)
+    user_tenant = (user.get("tenant_id") or "").strip() if isinstance(user, dict) else ""
+    if role == Role.ADMIN and (not user_tenant or user_tenant == "global"):
+        tenant_id = (req.headers.get("X-Tenant-ID") or "default").strip() or "default"
     else:
-        tenant_id = req.headers.get("X-Tenant-ID", "default")
+        tenant_id = user_tenant or "default"
+
+    rules_map = _get_rules_for_tenant(tenant_id)
     version = time.strftime("%Y.%m.%d.01", time.gmtime())
 
     total_rules = (
-        len(DEFAULT_RULES["suricata_signatures"]) +
-        len(DEFAULT_RULES["netriq_heuristics"]) +
-        len(DEFAULT_RULES["behaviour_baselines"])
+        len(rules_map["suricata_signatures"]) +
+        len(rules_map["netriq_heuristics"]) +
+        len(rules_map["behaviour_baselines"])
     )
 
     active_count = sum(
-        1 for cat in DEFAULT_RULES.values()
+        1 for cat in rules_map.values()
         for r in cat
         if r.get("enabled", True)
     )
@@ -229,9 +244,9 @@ async def get_detection_rules(req: Request):
         "manifest_version": version,
         "total_rules": total_rules,
         "active_rules": active_count,
-        "suricata_signatures": DEFAULT_RULES["suricata_signatures"],
-        "netriq_heuristics": DEFAULT_RULES["netriq_heuristics"],
-        "behaviour_baselines": DEFAULT_RULES["behaviour_baselines"]
+        "suricata_signatures": rules_map["suricata_signatures"],
+        "netriq_heuristics": rules_map["netriq_heuristics"],
+        "behaviour_baselines": rules_map["behaviour_baselines"]
     }
 
 @router.put("/{rule_id}", dependencies=[Depends(require_permission(Capabilities.MANAGE_DETECTION_RULES))])
@@ -247,10 +262,11 @@ async def update_detection_rule(rule_id: str, payload: RuleUpdateReq, req: Reque
     except ManagementSecurityError as mse:
         raise HTTPException(status_code=mse.status_code, detail=str(mse))
 
+    rules_map = _get_rules_for_tenant(tenant_id)
     # Check rule exists before audit
     target_rule = None
     for category in ["suricata_signatures", "netriq_heuristics", "behaviour_baselines"]:
-        for rule in DEFAULT_RULES.get(category, []):
+        for rule in rules_map.get(category, []):
             if rule["id"] == rule_id:
                 target_rule = rule
                 break

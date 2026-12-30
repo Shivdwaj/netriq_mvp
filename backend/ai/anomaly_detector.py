@@ -1,5 +1,6 @@
 import os
 import json
+import math
 import threading
 import joblib
 import numpy as np
@@ -105,9 +106,11 @@ class AnomalyDetector:
     def _load_model(self) -> None:
         """Loads Isolation Forest artifact and calibration parameters from models directory."""
         try:
-            model_path = os.path.join(self._models_dir, "network_traffic_IsolationForest.joblib")
+            model_file = "network_traffic_IsolationForest.joblib"
+            model_path = os.path.join(self._models_dir, model_file)
             if not os.path.exists(model_path):
-                model_path = os.path.join(self._models_dir, "isolation_forest.joblib")
+                model_file = "isolation_forest.joblib"
+                model_path = os.path.join(self._models_dir, model_file)
             metadata_path = os.path.join(self._models_dir, "metadata.json")
 
             if not os.path.exists(model_path):
@@ -118,6 +121,14 @@ class AnomalyDetector:
                     f"Run scripts/train_anomaly_detector.py to generate the artifact."
                 )
                 return
+
+            from backend.self_defense.intelligence_guard import (
+                intelligence_guard,
+                IntelligenceIntegrityError,
+            )
+            intelligence_guard.verify_file_before_deserialization(model_file, model_path)
+            if os.path.exists(metadata_path):
+                intelligence_guard.verify_file_before_deserialization("metadata.json", metadata_path)
 
             self._model = joblib.load(model_path)
             logger.info(f"[AnomalyDetector] Isolation Forest loaded successfully from {model_path}")
@@ -140,6 +151,11 @@ class AnomalyDetector:
             else:
                 logger.warning(f"[AnomalyDetector] Metadata absent at {metadata_path}. Using default calibration range.")
         except Exception as e:
+            from backend.self_defense.intelligence_guard import IntelligenceIntegrityError
+            if isinstance(e, IntelligenceIntegrityError):
+                logger.critical(f"[AnomalyDetector] Integrity violation during model load: {e}")
+                self._model = None
+                return
             logger.warning(f"[AnomalyDetector][ABSENT] Model load failed ({str(e)}). Detector disabled — scores will be 0.0.")
             self._model = None
 
@@ -159,8 +175,8 @@ class AnomalyDetector:
         This is operationally equivalent to ANOMALY_DETECTOR_ENABLED=False — check
         logs for [ABSENT] or [EXCEPTION] tags to distinguish a failure from a toggle.
         """
-        if self._model is None:
-            # Model was not loaded — [ABSENT] already logged at load time, no duplicate log here.
+        from backend.self_defense.intelligence_guard import intelligence_guard
+        if intelligence_guard.is_safe_mode_active() or self._model is None:
             return 0.0
 
         try:
@@ -172,7 +188,12 @@ class AnomalyDetector:
                     f"[AnomalyDetector][MISSING_FEATURE] {len(missing)} feature(s) absent from input dict, "
                     f"defaulting to 0.0: {missing}."
                 )
-            numeric_features = [float(features.get(k, 0.0)) for k in feature_names]
+            numeric_features = []
+            for k in feature_names:
+                val = float(features.get(k, 0.0))
+                if not math.isfinite(val):
+                    raise ValueError(f"Non-finite feature value for '{k}'.")
+                numeric_features.append(val)
 
             X = np.array([numeric_features], dtype=np.float32)
 

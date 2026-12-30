@@ -4,6 +4,7 @@ import threading
 import joblib
 from typing import Any, Dict, Optional
 from backend.ai.contracts import TrafficType
+from backend.config.security import is_production_env
 from backend.utils.logger import get_logger
 from backend.utils.exceptions import ModelLoadError
 
@@ -38,7 +39,7 @@ class ModelManager:
             if self._models and not force_reload:
                 return
 
-            env = os.getenv("ENVIRONMENT", os.getenv("ENV", "development")).lower()
+            is_prod = is_production_env()
             logger.info(f"Loading models from {self._models_dir}...")
 
             model_files = {
@@ -98,7 +99,7 @@ class ModelManager:
                     self._models.clear()
                     self._metadata.clear()
                     raise
-                if env == "production":
+                if is_prod:
                     logger.error(f"[FATAL_MODEL_LOAD_ERROR] Could not load models in production mode: {e}")
                     raise ModelLoadError(f"FATAL MODEL LOAD ERROR: {e}") from e
                 logger.warning(f"Could not load real models ({e}). Using fallback mock models.")
@@ -139,51 +140,65 @@ class ModelManager:
         self._metadata[TrafficType.SYSTEM] = {"features": ["event_sequence"], "threshold": 0.5, "dataset": "MOCK_SYSTEM"}
         self._system_vectorizer = MockVectorizer()
 
-    def get_model(self, traffic_type: TrafficType) -> Any:
+    def _assert_not_safe_mode(self, operation: str = "model_access") -> None:
         from backend.self_defense.intelligence_guard import intelligence_guard, SafeModeActiveError
         if getattr(self, "_safe_mode", False) or intelligence_guard.is_safe_mode_active():
             raise SafeModeActiveError(
-                f"Model inference disabled: Intelligence Integrity Guard Safe Mode is active for '{traffic_type}'."
+                f"ML access '{operation}' blocked: Intelligence Integrity Guard Safe Mode is active."
             )
+
+    def get_model(self, traffic_type: TrafficType) -> Any:
+        self._assert_not_safe_mode(f"get_model({traffic_type})")
         self.load_models()
-        if getattr(self, "_safe_mode", False) or intelligence_guard.is_safe_mode_active():
-            raise SafeModeActiveError(
-                f"Model inference disabled: Intelligence Integrity Guard Safe Mode is active for '{traffic_type}'."
-            )
+        self._assert_not_safe_mode(f"get_model({traffic_type})")
         if traffic_type not in self._models:
             raise ModelLoadError(f"No model found for traffic type {traffic_type}")
         return self._models[traffic_type]
 
     def get_feature_names(self, traffic_type: TrafficType) -> list:
         """Returns the exact ordered feature list this model was trained on."""
+        self._assert_not_safe_mode("get_feature_names")
         self.load_models()
+        self._assert_not_safe_mode("get_feature_names")
         return self._metadata.get(traffic_type, {}).get("features", [])
 
     def get_threshold(self, traffic_type: TrafficType) -> float:
         """Returns this model's own calibrated decision threshold (NOT a universal 0.5)."""
+        self._assert_not_safe_mode("get_threshold")
         self.load_models()
+        self._assert_not_safe_mode("get_threshold")
         if traffic_type in self._metadata and isinstance(self._metadata[traffic_type], dict):
             return self._metadata[traffic_type].get("threshold", 0.5)
         return 0.5
 
     def get_scaler(self) -> Any:
+        self._assert_not_safe_mode("get_scaler")
         self.load_models()
+        self._assert_not_safe_mode("get_scaler")
         return getattr(self, "_scaler", None)
 
     def get_encoder(self) -> Any:
+        self._assert_not_safe_mode("get_encoder")
         self.load_models()
+        self._assert_not_safe_mode("get_encoder")
         return getattr(self, "_encoder", None)
 
     def get_vectorizer(self) -> Any:
+        self._assert_not_safe_mode("get_vectorizer")
         self.load_models()
+        self._assert_not_safe_mode("get_vectorizer")
         return getattr(self, "_vectorizer", None)
 
     def get_metadata(self) -> Dict[TrafficType, Dict[str, Any]]:
+        self._assert_not_safe_mode("get_metadata")
         self.load_models()
+        self._assert_not_safe_mode("get_metadata")
         return self._metadata
 
     def get_system_vectorizer(self) -> Any:
+        self._assert_not_safe_mode("get_system_vectorizer")
         self.load_models()
+        self._assert_not_safe_mode("get_system_vectorizer")
         return getattr(self, "_system_vectorizer", None)
 
     def get_model_name(self, traffic_type: TrafficType) -> str:

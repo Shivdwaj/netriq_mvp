@@ -1,4 +1,6 @@
 from collections import OrderedDict
+import hashlib
+import json
 import time
 import uuid
 from typing import List, Dict, Any, Optional, Set, Union
@@ -638,7 +640,7 @@ async def ingest_event_batch(
 
 # --- Event Retrieval Endpoints (B. Dashboard -> Backend) ---
 
-@router.get("", dependencies=[Depends(require_permission(Capabilities.VIEW_SMART_SUMMARY))])
+@router.get("", dependencies=[Depends(require_permission(Capabilities.VIEW_RAW_LOGS))])
 async def list_events(
     req: Request,
     limit: int = 50,
@@ -676,10 +678,11 @@ async def list_events(
             filter_q["sensor_id"] = sensor_id.strip()
 
         bounded_limit = min(max(1, limit), 200)
+        bounded_offset = min(max(0, offset), 10000)
         docs = await events_repo.list(
             filter_query=filter_q,
             limit=bounded_limit,
-            skip=offset,
+            skip=bounded_offset,
             sort_by=[("timestamp", -1)]
         )
 
@@ -689,7 +692,7 @@ async def list_events(
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to retrieve events")
 
 
-@router.get("/{event_id}", dependencies=[Depends(require_permission(Capabilities.VIEW_SMART_SUMMARY))])
+@router.get("/{event_id}", dependencies=[Depends(require_permission(Capabilities.VIEW_RAW_LOGS))])
 async def get_event_detail(event_id: str, req: Request):
     """Retrieves single event details with tenant verification."""
     try:
@@ -765,7 +768,26 @@ async def ingest_external_alerts(
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication required.")
 
     tenant_id = _extract_authenticated_tenant(req)
-    sensor_id = str(auth_user.get("sensor_id") or payload.sensor_id or "external-connector")
+    auth_sensor_id = str(auth_user.get("sensor_id") or "").strip()
+    if auth_sensor_id and payload.sensor_id != "external-connector" and payload.sensor_id != auth_sensor_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Sensor identity cannot impersonate another sensor_id.",
+        )
+    sensor_id = auth_sensor_id or payload.sensor_id or "external-connector"
+    if sensor_id != "external-connector":
+        try:
+            existing_sensors = await sensors_repo.list({"sensor_id": sensor_id}, limit=1)
+            if existing_sensors and existing_sensors[0].get("tenant_id") and existing_sensors[0].get("tenant_id") != tenant_id:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Cross-tenant sensor reference prohibited.",
+                )
+        except HTTPException:
+            raise
+        except Exception as s_err:
+            logger.error(f"[EventsAPI] Failed sensor tenant verification for external alerts: {s_err}")
+            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Sensor verification store unavailable.")
 
     sev_map = {
         "CRITICAL": SeverityLevel.CRITICAL,
@@ -792,7 +814,10 @@ async def ingest_external_alerts(
 
         normalized_batch.append(
             NormalizedSecurityEvent(
-                event_id=item.external_id or f"ext-{uuid.uuid4().hex[:16]}",
+                event_id=(
+                    item.external_id
+                    or f"ext-{hashlib.sha256(f'{tenant_id}:{sensor_id}:{vendor_l}:{item.title}:{item.timestamp}:{src_ip}:{dst_ip}:{item.process_name}'.encode('utf-8')).hexdigest()[:16]}"
+                ),
                 timestamp=format_utc_timestamp(item.timestamp),
                 event_type=ev_type,
                 detection_source=DetectionSource.ENDPOINT_AGENT if vendor_l != "firewall" else DetectionSource.NETRIQ,
@@ -831,7 +856,9 @@ async def ingest_external_alerts(
             )
         )
 
-    batch_key = x_idempotency_key or f"ext:{tenant_id}:{uuid.uuid4().hex[:16]}"
+    batch_key = x_idempotency_key or (
+        f"ext:{tenant_id}:{hashlib.sha256(json.dumps([a.model_dump(mode='json') for a in payload.alerts], sort_keys=True, default=str).encode('utf-8')).hexdigest()[:20]}"
+    )
     result = await ingest_normalized_events_durable(
         tenant_id=tenant_id,
         sensor_id=sensor_id,

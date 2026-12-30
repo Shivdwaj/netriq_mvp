@@ -88,12 +88,18 @@ class BehaviourAnalyzer:
 
     def __init__(self, config: Optional[IntelligenceConfig] = None):
         self.config = config or intelligence_config
-        self._trackers: Dict[str, HostBehaviourTracker] = {}
+        self._max_trackers = 2000
+        self._trackers: collections.OrderedDict[str, HostBehaviourTracker] = collections.OrderedDict()
 
-    def _get_tracker(self, ip: str) -> HostBehaviourTracker:
-        if ip not in self._trackers:
-            self._trackers[ip] = HostBehaviourTracker(ip, self.config.window_seconds)
-        return self._trackers[ip]
+    def _get_tracker(self, ip: str, tenant_id: str = "default") -> HostBehaviourTracker:
+        key = f"{tenant_id or 'default'}:{ip}"
+        if key not in self._trackers:
+            if len(self._trackers) >= self._max_trackers:
+                self._trackers.popitem(last=False)
+            self._trackers[key] = HostBehaviourTracker(ip, self.config.window_seconds)
+        else:
+            self._trackers.move_to_end(key)
+        return self._trackers[key]
 
     def analyze(self, event: NormalizedSecurityEvent, context: EnrichedEventContext) -> BehaviourAssessment:
         """Evaluates event against host profile and returns behavioral deviation metrics."""
@@ -105,7 +111,8 @@ class BehaviourAnalyzer:
         if not src_ip or src_ip in ("0.0.0.0", "127.0.0.1", "unknown"):
             return BehaviourAssessment(source_ip=src_ip)
 
-        tracker = self._get_tracker(src_ip)
+        tenant_id = getattr(event, "tenant_id", None) or "default"
+        tracker = self._get_tracker(src_ip, tenant_id=tenant_id)
         is_warm = tracker.total_observations >= 3
 
         is_new_ip, is_new_port, current_rate = tracker.record_activity(dst_ip, dst_port, now)

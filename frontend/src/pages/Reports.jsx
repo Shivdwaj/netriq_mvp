@@ -211,29 +211,45 @@ export const Reports = () => {
         setReportSuccess(true);
         setTimeout(() => setReportSuccess(false), 3000);
       } else if (format === 'csv') {
+        const csvCell = (val) => {
+          const raw = String(val ?? '');
+          const neutralized = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
+          return `"${neutralized.replace(/"/g, '""')}"`;
+        };
         let csvContent = 'Metric,Value\n';
-        csvContent += `Generated At,${new Date().toISOString()}\n`;
-        csvContent += `Timeframe,${reportRange}\n`;
-        csvContent += `Recorded Network Flows,${reportStats.totalFlows}\n`;
-        csvContent += `Mitigated Threats,${reportStats.threatsMitigated}\n`;
-        csvContent += `Quarantined Devices,${reportStats.quarantinedCount}\n`;
-        csvContent += `Mean Time To Mitigate,${reportStats.meanTimeToMitigate}\n\n`;
+        csvContent += `Generated At,${csvCell(new Date().toISOString())}\n`;
+        csvContent += `Timeframe,${csvCell(reportRange)}\n`;
+        csvContent += `Recorded Network Flows,${csvCell(reportStats.totalFlows)}\n`;
+        csvContent += `Mitigated Threats,${csvCell(reportStats.threatsMitigated)}\n`;
+        csvContent += `Quarantined Devices,${csvCell(reportStats.quarantinedCount)}\n`;
+        csvContent += `Mean Time To Mitigate,${csvCell(reportStats.meanTimeToMitigate)}\n\n`;
         csvContent += 'Timestamp,Threat Type,Source IP,Source Hostname / DNS,Destination IP,Destination Domain / SNI,Response Action,Severity\n';
         recentIncidents.forEach((inc) => {
           const sIp = inc.source_ip || inc.src_ip || (inc.affected_assets && inc.affected_assets[0]) || 'N/A';
           const dIp = inc.destination_ip || inc.dst_ip || 'N/A';
           const sRes = resolveEndpoint(sIp, inc.src_domain || inc.source_domain, true);
           const dRes = resolveEndpoint(dIp, inc.dst_domain || inc.destination_domain || inc.domain || inc.sni, false);
-          csvContent += `"${inc.timestamp || ''}","${inc.threat_type || ''}","${sIp}","${sRes.domain || sRes.label || ''}","${dIp}","${dRes.domain || dRes.label || ''}","${inc.response_action || 'Mitigated'}","${inc.severity || 'HIGH'}"\n`;
+          csvContent += [
+            csvCell(inc.timestamp || ''),
+            csvCell(inc.threat_type || ''),
+            csvCell(sIp),
+            csvCell(sRes.domain || sRes.label || ''),
+            csvCell(dIp),
+            csvCell(dRes.domain || dRes.label || ''),
+            csvCell(inc.response_action || 'Mitigated'),
+            csvCell(inc.severity || 'HIGH'),
+          ].join(',') + '\n';
         });
 
-        const dataStr = 'data:text/csv;charset=utf-8,' + encodeURIComponent(csvContent);
+        const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+        const objectUrl = URL.createObjectURL(blob);
         const anchor = document.createElement('a');
-        anchor.setAttribute('href', dataStr);
+        anchor.setAttribute('href', objectUrl);
         anchor.setAttribute('download', `NetrIQ_Audit_Log_${reportRange}.csv`);
         document.body.appendChild(anchor);
         anchor.click();
         anchor.remove();
+        setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
         setReportSuccess(true);
         setTimeout(() => setReportSuccess(false), 3000);
       }

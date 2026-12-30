@@ -57,7 +57,7 @@ class PredictService:
         self.risk_engine = RiskEngine()
 
     async def predict_manual(
-        self, role: Role, features: Dict[str, Any], is_internal: bool = False
+        self, role: Role, features: Dict[str, Any], is_internal: bool = False, tenant_id: Optional[str] = None
     ) -> Tuple[PredictionResult, Decision, str]:
         """
         Wraps the AI engine for manual or batch inference testing.
@@ -192,8 +192,9 @@ class PredictService:
                 decision_obj.action = Action.RECOMMEND_BLOCK
                 decision_obj.reason += " (Heuristic escalation ceiling enforced: capped at RECOMMEND_BLOCK)"
 
-        # 5. Persist PredictionRecord for lazy explainability
+        # 5. Persist PredictionRecord for lazy explainability scoped to tenant
         record = {
+            "tenant_id": tenant_id or "default",
             "raw_features": features,
             "fusion_source": fusion_src,
             "model_used": model_name,
@@ -214,13 +215,13 @@ class PredictService:
         return fused_result.supervised_result, decision_obj, prediction_id
 
 
-    async def explain_prediction(self, prediction_id: str) -> ExplanationResult:
+    async def explain_prediction(self, prediction_id: str, tenant_id: Optional[str] = None) -> ExplanationResult:
         """
         On-demand explainability for a stored prediction.
         Retrieves raw features from PostgreSQL and runs ExplainabilityEngine.explain().
 
         This is deliberately NOT on the prediction hot path (latency unconstrained).
-        The ≤15ms prediction budget is unaffected.
+        The <=15ms prediction budget is unaffected.
 
         Raises:
             ExplanationNotFoundError: If prediction_id has no stored record.
@@ -232,10 +233,10 @@ class PredictService:
         from backend.ai.explainability_engine import ExplainabilityEngine, ExplanationError
         from backend.ai.anomaly_detector import EXPECTED_FEATURE_NAMES
 
-        # 1. Retrieve stored record from predictions_repo or threats_repo
+        # 1. Retrieve stored record from predictions_repo or threats_repo with tenant enforcement
         doc = None
         try:
-            doc = await predictions_repo.get_prediction(prediction_id)
+            doc = await predictions_repo.get_prediction(prediction_id, tenant_id=tenant_id)
         except DocumentNotFoundError:
             doc = None
         except Exception:
@@ -243,7 +244,10 @@ class PredictService:
 
         if not doc:
             try:
-                doc = await threats_repo.get(prediction_id)
+                if tenant_id and tenant_id != "global":
+                    doc = await threats_repo.get_by_tenant(tenant_id, prediction_id)
+                else:
+                    doc = await threats_repo.get(prediction_id)
             except Exception:
                 doc = None
 
@@ -251,6 +255,8 @@ class PredictService:
             raise ExplanationNotFoundError(
                 f"No stored detection record found for id='{prediction_id}'."
             )
+        if tenant_id and tenant_id != "global" and doc.get("tenant_id") and doc.get("tenant_id") != tenant_id:
+            raise PermissionError(f"Access denied to prediction '{prediction_id}' across tenant boundaries.")
 
         # Reconstruct raw_features if not explicitly present (threats collection records)
         raw_features: Dict[str, Any] = doc.get("raw_features", {})

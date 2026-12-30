@@ -1,3 +1,4 @@
+import re
 import time
 from typing import Dict, Any, List, Tuple, Optional
 from backend.utils.logger import get_logger
@@ -22,15 +23,17 @@ class ReportService:
         """
         Creates report record scoped to tenant and marks it completed.
         """
+        safe_type = re.sub(r"[^A-Za-z0-9_-]", "_", str(report_type or "summary"))[:48] or "summary"
+        safe_fmt = re.sub(r"[^a-z0-9]", "", str(format or "pdf").lower())[:16] or "pdf"
         record = {
-            "report_type": report_type,
+            "report_type": safe_type,
             "status": "completed",
-            "format": format.lower(),
+            "format": safe_fmt,
             "start_time": start_time,
             "end_time": end_time,
             "tenant_id": tenant_id,
             "created_at": time.time(),
-            "download_url": f"/api/v1/reports/download/{report_type}.{format.lower()}",
+            "download_url": f"/api/v1/reports/download/{safe_type}.{safe_fmt}",
         }
         report_id = await reports_repo.create(record)
         logger.info(f"Generated {format} report {report_id} for tenant '{tenant_id}' (status: completed)")
@@ -58,17 +61,18 @@ class ReportService:
         end_time = doc.get("end_time", now)
         rep_tenant = doc.get("tenant_id", tenant_id or "default")
 
-        # Query real database threats
+        # Query real database threats scoped strictly to report tenant
         recent_threats = await threats_repo.get_dashboard_stats(
             time_range_start=start_time,
             time_range_end=end_time,
-            severity=None
+            severity=None,
+            tenant_id=rep_tenant,
         )
         if rep_tenant and rep_tenant != "global":
             recent_threats = [t for t in recent_threats if t.get("tenant_id", "default") == rep_tenant]
 
-        # Get dashboard summary stats
-        summary_stats = await dashboard_service.get_summary(role)
+        # Get tenant-scoped dashboard summary stats
+        summary_stats = await dashboard_service.get_summary(role, tenant_id=rep_tenant)
 
         pdf_bytes = build_soc_pdf_report(
             report_id=report_id,
@@ -79,7 +83,9 @@ class ReportService:
             summary_stats=summary_stats,
         )
 
-        filename = f"netriq_{report_type}_{report_id[:8]}.pdf"
+        safe_rep_type = re.sub(r"[^A-Za-z0-9._-]", "_", str(report_type or "summary"))[:48] or "summary"
+        safe_rep_id = re.sub(r"[^A-Za-z0-9._-]", "_", str(report_id or "export"))[:16] or "export"
+        filename = f"netriq_{safe_rep_type}_{safe_rep_id[:8]}.pdf"
         return pdf_bytes, filename
 
 report_service = ReportService()
